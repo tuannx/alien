@@ -67,6 +67,7 @@
   (def- flat-width ((dim i64)) -> i64 (fxand (fx+ dim 8) -8))
 
   ;; Copy `dim` lanes of `v` into `dst` starting at `off` (tail-rec, zero intermediate strings).
+  ;; @opt-hot Copy dim lanes from v[i..dim) into dst[off+i..off+dim).
   (def- slab-copy-row ((v f32-vec) (i i64) (dim i64) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= i dim)
       dst
@@ -159,6 +160,7 @@
         (qforms-search mc qs dim rw (fx- i 1) (cons (qform-search mc qi dim rw (query-scale qi)) acc)))))
 
   ;; Copy n lanes of src starting at lane 0 into dst starting at off.
+  ;; @opt-hot Copy n f64 lanes from src[i..n) into dst[off+i..off+n).
   (def- f64-copy-at ((src f64-vec) (i i64) (n i64) (off i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (f64-copy-at src (fx+ i 1) n off (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)))))
 
@@ -167,6 +169,7 @@
     (f64-copy-at v 0 n 0 (f64-zeros cap)))
 
   ;; Copy n lanes of src starting at lane 0 into dst starting at off.
+  ;; @opt-hot Copy n i64 lanes from src[i..n) into dst[off+i..off+n).
   (def- i64-copy-at ((src i64-vec) (i i64) (n i64) (off i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i n) dst (i64-copy-at src (fx+ i 1) n off (i64-vec-set dst (fx+ off i) (i64-vec-ref src i)))))
 
@@ -488,7 +491,7 @@
         (flat-batch-ocs (cdr ocs) fw (fx+ pbase cn)
           (flat-chunks (flatchunk-flat ch) fw cn pbase s qs nk q0 nb 0) qs nk q0 nb))))
 
-  ;; Reset the beam blocks of queries i..nb-1 of a block (block i at 520 + i*(4+2nk), nk results, no candidates).
+  ;; @opt-hot Reset the beam blocks of queries i..nb-1 of a block (block i at 520 + i*(4+2nk), nk results, no candidates).
   (def- flat-resets ((s !f64-vec) (nk i64) (i i64) (nb i64)) -> !f64-vec
     (if (fx>= i nb) s (flat-resets (f64-beam-reset s (fx+ 520 (fx* i (fx+ 4 (fx* 2 nk)))) nk 0) nk (fx+ i 1) nb)))
 
@@ -499,7 +502,7 @@
       (flat-chunks fl rw nrows pbase (flat-qloop fl rw pbase s qs nk q0 nb start (imin 512 (fx- nrows start)) 0)
         qs nk q0 nb (fx+ start 512))))
 
-  ;; Gather-dot the chunk against query q0+i and merge it into that query's beam block, for i < nb.
+  ;; @opt-hot Gather-dot the chunk against query q0+i and merge it into that query's beam block, for i < nb.
   (def- flat-qloop ((fl f32-vec) (rw i64) (pbase i64) (s !f64-vec) (qs (vec f32-vec)) (nk i64) (q0 i64) (nb i64)
                     (start i64) (cnt i64) (i i64)) -> !f64-vec
     (if (fx>= i nb) s
@@ -1501,6 +1504,7 @@
         (f32-vec-set acc d (fmax 1.0e-12 (f64/ (f64- (f32-vec-ref hi d) (f32-vec-ref lo d)) 255.0))))))
 
   ;; SQ8-encode v: code_d = round((v_d - lo_d) / step_d) clamped to 0..255 (lanes past the trained dims stay 0).
+  ;; @opt-hot Scalar-quantize f32 vector v into u8 codes using per-dimension lo and step.
   (def- sq-encode ((v f32-vec) (lo f32-vec) (st f32-vec) (d i64) (acc !u8-vec)) -> u8-vec
     (if (or (fx>= d (f32-vec-len v)) (fx>= d (f32-vec-len lo))) acc
       (sq-encode v lo st (fx+ d 1) (u8-vec-set acc d (sq-code (f32-vec-ref v d) (f32-vec-ref lo d) (f32-vec-ref st d))))))
@@ -1952,12 +1956,16 @@
           ((and (fx> (fxmod i fw) dim) (not (f64= (f32-vec-ref fl i) 0.0))) nil)
           (t (avec-pad-zero fl dim fw (fx+ i 1) n))))
 
-  ;; Read ids i..n-1 (8-byte two's-complement words at off) into acc, rejecting values outside 61 bits.
+  ;; @opt-hot Read ids i..n-1 (8-byte two's-complement words at off) into acc, rejecting values outside 61 bits (zero Result alloc!).
   (def- avec-read-ids ((data str) (off i64) (i i64) (n i64) (acc !i64-vec)) -> (res/Result i64-vec dbt/DbErr)
     (if (fx>= i n) (res/Ok acc)
-      (match (dbt/dec-i61 data (fx+ off (fx* 8 i)))
-        ((res/Err e) (res/Err e))
-        ((res/Ok id) (avec-read-ids data off (fx+ i 1) n (i64-vec-set acc i id))))))
+      (let* ((p (fx+ off (fx* 8 i))) (lo (bytes-u32-at data p)) (hi (bytes-u32-at data (fx+ p 4)))
+             (top4 (fxand hi 4026531840))
+             (low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
+        (if (or (fx= top4 0) (fx= top4 4026531840))
+          (avec-read-ids data off (fx+ i 1) n
+            (i64-vec-set acc i (if (fx= top4 0) low60 (fx+ -1152921504606846976 low60))))
+          (dbt/db-err-range "i61 outside signed 61-bit domain")))))
 
   ;; ---------------------------------------------------------------------------
   ;; 11. Hybrid Vector + Metadata Search over DbSnap
