@@ -1,0 +1,654 @@
+;;; Pure, zero-alloc, single-pass O(n) Classic libpcap 2.4 (us/ns, LE/BE) and
+;;; PCAPNG 1.0 (SHB/IDB/EPB/SPB/ISB + Options TLV, LE/BE) Anti-CVE Checked Validator
+;;; and Canonical Classic libpcap 2.4 LE Single-Packet Encoder
+;;; (`--caps none --strict-types`, ZERO imports, Wasm32 `--wasm-no-tail-call` safe).
+;;; Honest Scope: validates classic libpcap 2.4 global headers and packet records
+;;; (microsecond & nanosecond, little-endian & big-endian) and single-section PCAPNG
+;;; 1.0 streams (SHB, IDB with O(1) per-interface snaplen table & snaplen==0
+;;; spec-unlimited bounded by max-snaplen, EPB, SPB using IDB 0's snaplen, ISB
+;;; framing/interface_id/options, obsolete Packet Block 0x00000002 rejection,
+;;; auxiliary blocks, 4-byte alignment with zero-padding verification, matching
+;;; leading/trailing block_total_len, and strict options TLV framing); deep L2-L7
+;;; protocol dissection (Ethernet/IP/TCP/UDP) and multi-section PCAPNG streaming
+;;; remain out of scope.
+;;; Vulnerability Classes Rejected: magic/endian spoofing, version downgrade, zero or
+;;; oversized classic snaplen, oversized PCAPNG IDB snaplen, non-Ethernet linktype
+;;; when required, truncated headers/payloads/ISBs, mismatched PCAPNG trailing
+;;; block_total_len, nonzero EPB/SPB/option alignment padding bytes, packet-count
+;;; storms, incl_len > snaplen, per-interface EPB/SPB snaplen bypasses,
+;;; incl_len > orig_len, forbidden packet truncation, out-of-range sub-second
+;;; timestamps, timestamp regression, invalid/OOB/negative PCAPNG section_length,
+;;; nested SHB, obsolete Packet Block (0x00000002), IDB table overflow, invalid
+;;; EPB/SPB/ISB interface_id, malformed EPB/SPB/IDB/ISB lengths, truncated/unaligned
+;;; TLV options, trailing garbage after bounded PCAPNG section_length, and encoder
+;;; dst overflow.
+;;; Flags (0..15):
+;;;   1 = PCAP-FLAG-ALLOW-PCAPNG         (permit PCAPNG 0x0A0D0D0A in addition to classic)
+;;;   2 = PCAP-FLAG-REQUIRE-ETHERNET     (strict linktype == 1 on classic & all IDBs,
+;;;                                       deliberately rejecting upper FCS/metadata bits;
+;;;                                       flags = 0 accepts any linktype incl. Ethernet+FCS)
+;;;   4 = PCAP-FLAG-REQUIRE-MONOTONIC-TS (require non-decreasing timestamps in classic pcap)
+;;;   8 = PCAP-FLAG-FORBID-TRUNCATED     (reject packets with incl_len < orig_len)
+;;; Error codes (-1..-12):
+;;;   -1  bad arguments (off, len, flags 0..15, max-packets/max-snaplen 1..MAX_FIXNUM,
+;;;       or undersized meta < 10 cleared to -1 via clear-short-meta)
+;;;   -2  unknown magic, PCAPNG without ALLOW-PCAPNG, bad PCAPNG BOM, or truncated header
+;;;   -3  unsupported version (classic != 2.4, PCAPNG != 1.0)
+;;;   -4  invalid classic snaplen (0 or > max-snaplen) or non-Ethernet linktype (!= 1)
+;;;       when PCAP-FLAG-REQUIRE-ETHERNET is set (classic or PCAPNG IDB)
+;;;   -5  truncated packet/block/ISB header or payload, bad block_total_len (< 12,
+;;;       %4 != 0, OOB, or trailing block_total_len mismatch), or nonzero EPB/SPB
+;;;       4-byte packet alignment padding bytes
+;;;   -6  packet count > max-packets, classic incl_len > snaplen, incl_len > orig_len,
+;;;       or incl_len < orig_len under FORBID-TRUNCATED (classic, EPB, SPB)
+;;;   -7  invalid classic sub-second timestamp (>= 1e6 us or >= 1e9 ns) or invalid
+;;;       PCAPNG SHB section_length (!= -1 and negative, unaligned, or OOB)
+;;;   -8  classic timestamp regression under REQUIRE-MONOTONIC-TS
+;;;   -9  malformed PCAPNG IDB/EPB/SPB (bad body len, reserved != 0, idb snaplen >
+;;;       max-snaplen, interface_id >= idb_count, cap_len > orig_len, cap_len >
+;;;       per-interface idb_snaplen, cap_len > max-snaplen, pad4 overflow)
+;;;  -10  nested PCAPNG SHB (0x0A0D0D0A), obsolete Packet Block (0x00000002), IDB
+;;;       interface-table cap exceeded (10 + idb_count >= len(meta)), invalid ISB
+;;;       interface_id, or malformed/truncated/unaligned/nonzero-padded options TLV
+;;;  -11  trailing bytes past bounded PCAPNG section_length
+;;;  -12  encoder invalid payload size (< 0 or > snaplen) or dst too small (dst untouched)
+;;; Meta !i64-vec layout (10 public slots + optional per-interface IDB snaplen table):
+;;;   [0]=end_off (or -1..-11), [1]=format (1=classic-us,2=classic-ns,3=pcapng),
+;;;   [2]=endian (0=LE,1=BE), [3]=linktype, [4]=max_eff_snaplen, [5]=packets,
+;;;   [6]=total_captured_bytes, [7]=idb_count, [8]=truncated_packets, [9]=flags_seen,
+;;;   [10..10+max_idbs-1]=O(1) per-interface IDB snaplen table (0=unlimited).
+;;;   pcap-meta-new allocates 74 slots (10 metadata + 64 IDB snaplens); callers
+;;;   needing more IDBs use (pcap-meta-new-with-idbs max-idbs) with 0 B steady-state GC.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module pcap_checked
+  (export PCAP-FLAG-ALLOW-PCAPNG PCAP-FLAG-REQUIRE-ETHERNET
+          PCAP-FLAG-REQUIRE-MONOTONIC-TS PCAP-FLAG-FORBID-TRUNCATED
+          pcap-flags-valid? pcap-meta-new pcap-meta-new-with-idbs pcap-meta-rc pcap-err-msg
+          pcap-validate-into pcap-validate pcap-valid?
+          pcap-encode-classic-size pcap-encode-classic-check
+          pcap-encode-classic-into pcap-encode-classic)
+
+  ;; 1. Constants, Overflow-Free Bounds, Readers/Writers & 10-Slot Metadata
+  (def PCAP-FLAG-ALLOW-PCAPNG () -> i64 1)
+  (def PCAP-FLAG-REQUIRE-ETHERNET () -> i64 2)
+  (def PCAP-FLAG-REQUIRE-MONOTONIC-TS () -> i64 4)
+  (def PCAP-FLAG-FORBID-TRUNCATED () -> i64 8)
+
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  (def- check-span ((n i64) (off i64) (slen i64)) -> bool
+    (and (>= n 0) (>= off 0) (<= off n) (>= slen 0) (<= slen (- n off))))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  (def- get-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  (def- get-u16 ((buf &u8-vec) (p i64) (be bool)) -> i64
+    (if be (get-be16 buf p) (get-le16 buf p)))
+
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+
+  (def- get-u32 ((buf &u8-vec) (p i64) (be bool)) -> i64
+    (if be (get-be32 buf p) (get-le32 buf p)))
+
+  (def- put-le16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255)))
+
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand v 255))
+          (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  (def- pad4 ((n i64)) -> i64
+    (* (/ (+ n 3) 4) 4))
+
+  ;; O(1) check that 1..3 alignment padding bytes after buf[start..start+n) are 0x00.
+  (def- zero-pad4-ok? ((buf &u8-vec) (start i64) (n i64)) -> bool
+    (let ((rem (mod n 4)))
+      (cond
+        ((= rem 0) t)
+        ((= rem 1)
+         (and (= (get-u8 buf (+ start n)) 0)
+              (= (get-u8 buf (+ (+ start n) 1)) 0)
+              (= (get-u8 buf (+ (+ start n) 2)) 0)))
+        ((= rem 2)
+         (and (= (get-u8 buf (+ start n)) 0)
+              (= (get-u8 buf (+ (+ start n) 1)) 0)))
+        (t (= (get-u8 buf (+ start n)) 0)))))
+
+  ;; True when flags only sets known bits 0..3 (0 <= flags <= 15).
+  (def pcap-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Allocate a reusable !i64-vec metadata buffer with 10 public slots + 64 IDB snaplen slots.
+  (def pcap-meta-new () -> !i64-vec
+    (i64-vec-make 74 -1))
+
+  ;; Allocate a reusable !i64-vec metadata buffer with 10 public slots + max-idbs IDB snaplen slots
+  ;; (clamped to [0..65536] so allocation size is always bounded and overflow-free).
+  (def pcap-meta-new-with-idbs ((max-idbs i64)) -> !i64-vec
+    (if (and (>= max-idbs 0) (<= max-idbs 65536))
+      (i64-vec-make (+ 10 max-idbs) -1)
+      (i64-vec-make 10 -1)))
+
+  ;; Read status / end_off from meta[0] without consuming meta (-1 if < 10 slots).
+  (def pcap-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Classic libpcap 2.4 Validator (us/ns, LE/BE)
+  ;; Validate one classic packet record at cur; updates meta in-place with next_cur in meta[0] or meta-fail.
+  (def- step-classic-pkt ((buf &u8-vec) (cur i64) (end i64) (be bool) (fmt i64)
+                          (flags i64) (max-pkts i64) (snaplen i64)
+                          (prev-sec i64) (prev-sub i64) (meta !i64-vec)) -> !i64-vec
+    (if (< (- end cur) 16)
+      (meta-fail meta -5)
+      (let* ((ts-sec (get-u32 buf cur be))
+             (ts-sub (get-u32 buf (+ cur 4) be))
+             (incl (get-u32 buf (+ cur 8) be))
+             (orig (get-u32 buf (+ cur 12) be))
+             (sub-lim (if (= fmt 1) 1000000 1000000000))
+             (pkts (get-i64 meta 5))
+             (cap-bytes (get-i64 meta 6))
+             (trunc-pkts (get-i64 meta 8))
+             (fseen (get-i64 meta 9))
+             (is-trunc (< incl orig)))
+        (cond
+          ((> incl (- (- end cur) 16)) (meta-fail meta -5))
+          ((or (>= pkts max-pkts)
+               (> incl snaplen)
+               (> incl orig)
+               (and is-trunc (flag-set? flags 8)))
+           (meta-fail meta -6))
+          ((>= ts-sub sub-lim) (meta-fail meta -7))
+          ((and (flag-set? flags 4)
+                (> pkts 0)
+                (or (< ts-sec prev-sec)
+                    (and (= ts-sec prev-sec) (< ts-sub prev-sub))))
+           (meta-fail meta -8))
+          (t
+           (let* (((m1 !i64-vec) (put-i64 meta 0 (+ (+ cur 16) incl)))
+                  ((m2 !i64-vec) (put-i64 (put-i64 m1 5 (+ pkts 1)) 6 (+ cap-bytes incl)))
+                  ((m3 !i64-vec) (put-i64 m2 8 (if is-trunc (+ trunc-pkts 1) trunc-pkts))))
+             (put-i64 m3 9 (if is-trunc (fxor fseen 1) fseen))))))))
+
+  ;; Walk classic packet records in [cur..end) using fuel rem = end - cur.
+  (def- scan-classic-loop ((buf &u8-vec) (cur i64) (end i64) (be bool) (fmt i64)
+                           (flags i64) (max-pkts i64) (snaplen i64)
+                           (prev-sec i64) (prev-sub i64)
+                           (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) (put-i64 meta 0 end))
+      ((<= rem 0) (meta-fail meta -5))
+      (t
+       (let* (((m1 !i64-vec) (step-classic-pkt buf cur end be fmt flags max-pkts snaplen
+                                              prev-sec prev-sub meta))
+              (ncur (get-i64 m1 0)))
+         (if (< ncur 0)
+           m1
+           (scan-classic-loop buf ncur end be fmt flags max-pkts snaplen
+                              (get-u32 buf cur be) (get-u32 buf (+ cur 4) be)
+                              m1 (- rem 1)))))))
+
+  (def- validate-classic ((buf &u8-vec) (off i64) (slen i64) (be bool) (fmt i64)
+                          (flags i64) (max-pkts i64) (max-snaplen i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (if (< slen 24)
+      (meta-fail meta -2)
+      (let* ((vmaj (get-u16 buf (+ off 4) be))
+             (vmin (get-u16 buf (+ off 6) be))
+             (snaplen (get-u32 buf (+ off 16) be))
+             (linktype (get-u32 buf (+ off 20) be))
+             (end (+ off slen))
+             (f0 (if (= fmt 2) 64 0))
+             (f1 (if be (fxor f0 128) f0)))
+        (cond
+          ((or (not (= vmaj 2)) (not (= vmin 4))) (meta-fail meta -3))
+          ((or (= snaplen 0) (> snaplen max-snaplen)) (meta-fail meta -4))
+          ((and (flag-set? flags 2) (not (= linktype 1))) (meta-fail meta -4))
+          (t
+           (let (((m0 !i64-vec) (meta-write meta (+ off 24) fmt (if be 1 0) linktype snaplen
+                                            0 0 0 0 f1)))
+             (scan-classic-loop buf (+ off 24) end be fmt flags max-pkts snaplen
+                                0 0 m0 (- slen 24))))))))
+
+  ;; 3. PCAPNG 1.0 Validator (SHB, IDB, EPB, SPB, ISB, Options TLV, LE/BE)
+  ;; Validate one PCAPNG TLV option at p within [p..opt-end); returns opt-end on valid
+  ;; opt_endofopt, next_p on valid non-zero option, or -10 on malformed/nonzero-padded TLV.
+  (def- step-option ((buf &u8-vec) (p i64) (opt-end i64) (be bool)) -> i64
+    (if (< (- opt-end p) 4)
+      -10
+      (let ((code (get-u16 buf p be))
+            (olen (get-u16 buf (+ p 2) be)))
+        (if (= code 0)
+          (if (and (= olen 0) (= (+ p 4) opt-end)) opt-end -10)
+          (let ((step (+ 4 (pad4 olen))))
+            (if (or (> step (- opt-end p)) (not (zero-pad4-ok? buf (+ p 4) olen)))
+              -10
+              (+ p step)))))))
+
+  ;; Validate PCAPNG options TLV sequence in [p..opt-end); returns 0 on OK or -10 on error.
+  (def- check-options-loop ((buf &u8-vec) (p i64) (opt-end i64) (be bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p opt-end) 0)
+      ((<= rem 0) -10)
+      (t
+       (let ((np (step-option buf p opt-end be)))
+         (cond
+           ((< np 0) -10)
+           ((>= np opt-end) 0)
+           (t (check-options-loop buf np opt-end be (- rem 1))))))))
+
+  (def- check-options ((buf &u8-vec) (p i64) (opt-end i64) (be bool)) -> i64
+    (cond
+      ((> p opt-end) -10)
+      ((= p opt-end) 0)
+      (t (check-options-loop buf p opt-end be (- opt-end p)))))
+
+  ;; Check generic PCAPNG block framing at cur within [cur..limit); returns blen or -5.
+  (def- check-block-framing ((buf &u8-vec) (cur i64) (limit i64) (be bool)) -> i64
+    (if (< (- limit cur) 12)
+      -5
+      (let ((blen (get-u32 buf (+ cur 4) be)))
+        (if (or (< blen 12)
+                (not (= (fxand blen 3) 0))
+                (> blen (- limit cur))
+                (not (= (get-u32 buf (+ cur (- blen 4)) be) blen)))
+          -5
+          blen))))
+
+  ;; Validate one PCAPNG Interface Description Block (0x00000001); returns 0 or -4/-9/-10.
+  ;; Per PCAPNG 1.0 s4.2, snaplen == 0 means unlimited (bounded by caller max-snaplen).
+  (def- check-idb ((buf &u8-vec) (cur i64) (blen i64) (be bool)
+                   (flags i64) (max-snaplen i64)) -> i64
+    (if (< blen 20)
+      -9
+      (let ((ltype (get-u16 buf (+ cur 8) be))
+            (resv (get-u16 buf (+ cur 10) be))
+            (snap (get-u32 buf (+ cur 12) be)))
+        (cond
+          ((not (= resv 0)) -9)
+          ((> snap max-snaplen) -9)
+          ((and (flag-set? flags 2) (not (= ltype 1))) -4)
+          (t (check-options buf (+ cur 16) (+ cur (- blen 4)) be))))))
+
+  ;; Validate one PCAPNG Enhanced Packet Block (0x00000006); returns cap_len >= 0 or -5/-6/-9/-10.
+  (def- check-epb ((buf &u8-vec) (cur i64) (blen i64) (be bool) (flags i64)
+                   (max-pkts i64) (max-snaplen i64) (idb-cnt i64) (idb-snap i64)
+                   (pkts i64)) -> i64
+    (if (< blen 32)
+      -9
+      (let* ((iid (get-u32 buf (+ cur 8) be))
+             (cap (get-u32 buf (+ cur 20) be))
+             (orig (get-u32 buf (+ cur 24) be))
+             (pcap (pad4 cap)))
+        (cond
+          ((>= iid idb-cnt) -9)
+          ((>= pkts max-pkts) -6)
+          ((or (< idb-snap 0)
+               (> cap orig)
+               (and (> idb-snap 0) (> cap idb-snap))
+               (> cap max-snaplen)
+               (> (+ 32 pcap) blen))
+           -9)
+          ((and (< cap orig) (flag-set? flags 8)) -6)
+          ((not (zero-pad4-ok? buf (+ cur 28) cap)) -5)
+          (t
+           (let ((orc (check-options buf (+ (+ cur 28) pcap) (+ cur (- blen 4)) be)))
+             (if (< orc 0) orc cap)))))))
+
+  ;; Validate one PCAPNG Simple Packet Block (0x00000003) against IDB 0's snaplen;
+  ;; returns cap_len >= 0 or -5/-6/-9.
+  (def- check-spb ((buf &u8-vec) (cur i64) (blen i64) (be bool) (flags i64)
+                   (max-pkts i64) (max-snaplen i64) (idb-cnt i64) (idb0-snap i64)
+                   (pkts i64)) -> i64
+    (if (or (< blen 16) (< idb-cnt 1) (< idb0-snap 0))
+      -9
+      (let* ((orig (get-u32 buf (+ cur 8) be))
+             (cap
+               (cond
+                 ((= idb0-snap 0) orig)
+                 ((< orig idb0-snap) orig)
+                 (t idb0-snap)))
+             (pcap (pad4 cap)))
+        (cond
+          ((or (> cap max-snaplen) (not (= (+ 16 pcap) blen))) -9)
+          ((>= pkts max-pkts) -6)
+          ((and (< cap orig) (flag-set? flags 8)) -6)
+          ((not (zero-pad4-ok? buf (+ cur 12) cap)) -5)
+          (t cap)))))
+
+  ;; Validate one PCAPNG Interface Statistics Block (0x00000005) per PCAPNG 1.0 s4.6;
+  ;; returns 0 on OK, -5 if truncated (< 24B), or -10 on invalid interface_id / bad options.
+  (def- check-isb ((buf &u8-vec) (cur i64) (blen i64) (be bool) (idb-cnt i64)) -> i64
+    (cond
+      ((< blen 24) -5)
+      ((or (< idb-cnt 1) (>= (get-u32 buf (+ cur 8) be) idb-cnt)) -10)
+      (t (check-options buf (+ cur 20) (+ cur (- blen 4)) be))))
+
+  ;; Validate one PCAPNG block at cur; updates meta in-place with next_cur in meta[0] or meta-fail.
+  (def- step-pcapng-block ((buf &u8-vec) (cur i64) (sec-end i64) (be bool)
+                           (flags i64) (max-pkts i64) (max-snaplen i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (let ((blen (check-block-framing buf cur sec-end be)))
+      (if (< blen 0)
+        (meta-fail meta blen)
+        (let* ((bt (get-u32 buf cur be))
+               (next-cur (+ cur blen))
+               (linktype (get-i64 meta 3))
+               (eff-snap (get-i64 meta 4))
+               (pkts (get-i64 meta 5))
+               (cap-bytes (get-i64 meta 6))
+               (idb-cnt (get-i64 meta 7))
+               (trunc-pkts (get-i64 meta 8))
+               (fseen (get-i64 meta 9)))
+          (cond
+            ((= bt 168627466) (meta-fail meta -10))
+            ((= bt 2) (meta-fail meta -10))
+            ((= bt 1)
+             (if (>= (+ 10 idb-cnt) (i64-vec-len meta))
+               (meta-fail meta -10)
+               (let ((rc (check-idb buf cur blen be flags max-snaplen)))
+                 (if (< rc 0)
+                   (meta-fail meta rc)
+                   (let* ((iltype (get-u16 buf (+ cur 8) be))
+                          (isnap (get-u32 buf (+ cur 12) be))
+                          (eff-isnap (if (= isnap 0) max-snaplen isnap))
+                          ((m0 !i64-vec) (put-i64 meta (+ 10 idb-cnt) isnap))
+                          ((m1 !i64-vec) (put-i64 m0 0 next-cur))
+                          ((m2 !i64-vec) (put-i64 m1 3 (if (= idb-cnt 0) iltype linktype)))
+                          ((m3 !i64-vec) (put-i64 m2 4 (if (> eff-isnap eff-snap) eff-isnap eff-snap))))
+                     (put-i64 (put-i64 m3 7 (+ idb-cnt 1)) 9 (fxor fseen 2)))))))
+            ((= bt 6)
+             (let* ((iid (get-u32 buf (+ cur 8) be))
+                    (idb-snap (if (< iid idb-cnt) (get-i64 meta (+ 10 iid)) -1))
+                    (cap (check-epb buf cur blen be flags max-pkts max-snaplen
+                                    idb-cnt idb-snap pkts)))
+               (if (< cap 0)
+                 (meta-fail meta cap)
+                 (let* ((orig (get-u32 buf (+ cur 24) be))
+                        (tr (< cap orig))
+                        ((m1 !i64-vec) (put-i64 meta 0 next-cur))
+                        ((m2 !i64-vec) (put-i64 (put-i64 m1 5 (+ pkts 1)) 6 (+ cap-bytes cap)))
+                        ((m3 !i64-vec) (put-i64 m2 8 (if tr (+ trunc-pkts 1) trunc-pkts))))
+                   (put-i64 m3 9 (fxor fseen (if tr 5 4)))))))
+            ((= bt 3)
+             (let* ((idb0-snap (if (>= idb-cnt 1) (get-i64 meta 10) -1))
+                    (cap (check-spb buf cur blen be flags max-pkts max-snaplen
+                                    idb-cnt idb0-snap pkts)))
+               (if (< cap 0)
+                 (meta-fail meta cap)
+                 (let* ((orig (get-u32 buf (+ cur 8) be))
+                        (tr (< cap orig))
+                        ((m1 !i64-vec) (put-i64 meta 0 next-cur))
+                        ((m2 !i64-vec) (put-i64 (put-i64 m1 5 (+ pkts 1)) 6 (+ cap-bytes cap)))
+                        ((m3 !i64-vec) (put-i64 m2 8 (if tr (+ trunc-pkts 1) trunc-pkts))))
+                   (put-i64 m3 9 (fxor fseen (if tr 9 8)))))))
+            ((= bt 5)
+             (let ((rc (check-isb buf cur blen be idb-cnt)))
+               (if (< rc 0)
+                 (meta-fail meta rc)
+                 (put-i64 (put-i64 meta 0 next-cur) 9 (fxor fseen 16)))))
+            (t
+             (put-i64 (put-i64 meta 0 next-cur) 9 (fxor fseen 16))))))))
+
+  ;; Walk PCAPNG blocks in [cur..sec-end) after SHB using fuel rem = sec-end - cur.
+  (def- scan-pcapng-loop ((buf &u8-vec) (cur i64) (sec-end i64) (end i64)
+                          (be bool) (bounded bool) (flags i64)
+                          (max-pkts i64) (max-snaplen i64)
+                          (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur sec-end)
+       (if (and bounded (< sec-end end)) (meta-fail meta -11) (put-i64 meta 0 end)))
+      ((<= rem 0) (meta-fail meta -5))
+      (t
+       (let* (((m1 !i64-vec) (step-pcapng-block buf cur sec-end be flags max-pkts max-snaplen meta))
+              (ncur (get-i64 m1 0)))
+         (if (< ncur 0)
+           m1
+           (scan-pcapng-loop buf ncur sec-end end be bounded flags
+                             max-pkts max-snaplen m1 (- rem 1)))))))
+
+  ;; Parse PCAPNG SHB 64-bit signed section_length: returns -1 (unspecified), >= 0 (valid), or -7 (bad).
+  (def- parse-shb-sec-len ((buf &u8-vec) (off i64) (be bool) (avail-after i64)) -> i64
+    (let* ((lo (get-u32 buf (if be (+ off 20) (+ off 16)) be))
+           (hi (get-u32 buf (if be (+ off 16) (+ off 20)) be)))
+      (cond
+        ((and (= hi 4294967295) (= lo 4294967295)) -1)
+        ((or (>= hi 2147483648) (> hi 268435455)) -7)
+        (t
+         (let ((seclen (+ (* hi 4294967296) lo)))
+           (if (or (not (= (mod seclen 4) 0)) (> seclen avail-after)) -7 seclen))))))
+
+  (def- validate-pcapng-body ((buf &u8-vec) (off i64) (slen i64) (be bool) (shb-len i64)
+                              (seclen i64) (flags i64) (max-pkts i64) (max-snaplen i64)
+                              (meta !i64-vec)) -> !i64-vec
+    (let* ((end (+ off slen))
+           (bounded (>= seclen 0))
+           (sec-start (+ off shb-len))
+           (sec-end (if bounded (+ sec-start seclen) end))
+           (f0 (if bounded 32 0))
+           (f1 (if be (fxor f0 128) f0)))
+      (if (< (- sec-end sec-start) 0)
+        (meta-fail meta -7)
+        (let (((m0 !i64-vec) (meta-write meta sec-start 3 (if be 1 0) 0 0 0 0 0 0 f1)))
+          (scan-pcapng-loop buf sec-start sec-end end be bounded flags
+                            max-pkts max-snaplen m0 (- sec-end sec-start))))))
+
+  (def- validate-pcapng ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                         (max-pkts i64) (max-snaplen i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((not (flag-set? flags 1)) (meta-fail meta -2))
+      ((< slen 28) (meta-fail meta -2))
+      (t
+       (let ((bom (get-be32 buf (+ off 8))))
+         (if (not (or (= bom 1295788826) (= bom 439041101)))
+           (meta-fail meta -2)
+           (let* ((be (= bom 439041101))
+                  (end (+ off slen))
+                  (shb-len (check-block-framing buf off end be)))
+             (cond
+               ((or (< shb-len 0) (< shb-len 28)) (meta-fail meta -5))
+               ((or (not (= (get-u16 buf (+ off 12) be) 1))
+                    (not (= (get-u16 buf (+ off 14) be) 0)))
+                (meta-fail meta -3))
+               (t
+                (let ((seclen (parse-shb-sec-len buf off be (- slen shb-len))))
+                  (if (= seclen -7)
+                    (meta-fail meta -7)
+                    (let ((orc (check-options buf (+ off 24) (+ off (- shb-len 4)) be)))
+                      (if (< orc 0)
+                        (meta-fail meta orc)
+                        (validate-pcapng-body buf off slen be shb-len seclen
+                                              flags max-pkts max-snaplen meta)))))))))))))
+
+  ;; 4. Public Validator APIs
+  ;; Zero-alloc libpcap / PCAPNG anti-CVE validator writing all 10 slots into meta.
+  (def pcap-validate-into ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                           (max-packets i64) (max-snaplen i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-span (u8-vec-len buf) off slen))
+           (not (pcap-flags-valid? flags))
+           (< max-packets 1) (> max-packets (max-fixnum))
+           (< max-snaplen 1) (> max-snaplen (max-fixnum)))
+       (meta-fail meta -1))
+      ((< slen 24) (meta-fail meta -2))
+      (t
+       (let ((magic (get-be32 buf off)))
+         (cond
+           ((= magic 3569595041)
+            (validate-classic buf off slen nil 1 flags max-packets max-snaplen meta))
+           ((= magic 2712847316)
+            (validate-classic buf off slen t 1 flags max-packets max-snaplen meta))
+           ((= magic 1295823521)
+            (validate-classic buf off slen nil 2 flags max-packets max-snaplen meta))
+           ((= magic 2712812621)
+            (validate-classic buf off slen t 2 flags max-packets max-snaplen meta))
+           ((= magic 168627466)
+            (validate-pcapng buf off slen flags max-packets max-snaplen meta))
+           (t (meta-fail meta -2)))))))
+
+  ;; Convenience validator returning end_off > 0 on success or exact error -1..-11.
+  (def pcap-validate ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                      (max-packets i64) (max-snaplen i64)) -> i64
+    (pcap-meta-rc
+      (pcap-validate-into buf off slen flags max-packets max-snaplen (pcap-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff buf[off..off+slen) passes pcap-validate.
+  (def pcap-valid? ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                    (max-packets i64) (max-snaplen i64)) -> bool
+    (> (pcap-validate buf off slen flags max-packets max-snaplen) 0))
+
+  ;; Human-readable diagnostic message for error codes -1..-12.
+  (def pcap-err-msg ((r i64)) -> str
+    (case r
+      (-1 "pcap: bad arguments, bounds, flags, caps, or undersized meta")
+      (-2 "pcap: unknown magic, disallowed PCAPNG, bad BOM, or truncated header")
+      (-3 "pcap: unsupported format version")
+      (-4 "pcap: invalid snaplen or disallowed linktype")
+      (-5 "pcap: truncated packet/block/ISB, bad block_total_len, or nonzero padding")
+      (-6 "pcap: packet cap exceeded, incl_len invalid, or forbidden truncation")
+      (-7 "pcap: invalid sub-second timestamp or PCAPNG section_length")
+      (-8 "pcap: timestamp regression under REQUIRE-MONOTONIC-TS")
+      (-9 "pcap: malformed PCAPNG IDB, EPB, or SPB block")
+      (-10 "pcap: nested SHB, obsolete PB, IDB table/ISB error, or bad options TLV")
+      (-11 "pcap: trailing bytes past bounded PCAPNG section_length")
+      (-12 "pcap: encoder invalid payload size or destination buffer too small")
+      (else "pcap: malformed")))
+
+  ;; 5. Canonical LE Classic libpcap 2.4 Single-Packet Encoder
+  ;; Exact encoded byte length for a single-packet classic libpcap 2.4 capture (40 + pay-len).
+  (def pcap-encode-classic-size ((pay-len i64)) -> i64
+    (if (or (< pay-len 0) (> pay-len (- (max-fixnum) 40))) -12 (+ 40 pay-len)))
+
+  ;; Validate encoder arguments and destination capacity BEFORE writing.
+  ;; Returns 40 + pay-len on success, -1 on bad args/offsets, or -12 on bad pay-len/dst capacity.
+  (def pcap-encode-classic-check ((linktype i64) (snaplen i64) (ts-sec i64) (ts-usec i64)
+                                  (payload &u8-vec) (pay-off i64) (pay-len i64)
+                                  (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (< linktype 0) (> linktype 4294967295)
+           (< snaplen 1) (> snaplen 4294967295)
+           (< ts-sec 0) (> ts-sec 4294967295)
+           (< ts-usec 0) (>= ts-usec 1000000)
+           (< dst-len 0) (< wp 0) (> wp dst-len))
+       -1)
+      ((or (< pay-len 0) (> pay-len snaplen)) -12)
+      ((not (check-span (u8-vec-len payload) pay-off pay-len)) -1)
+      ((< (- dst-len wp) (+ 40 pay-len)) -12)
+      (t (+ 40 pay-len))))
+
+  (def- copy-span-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64)
+                        (i i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-span-loop (put-u8 dst (+ dp i) (get-u8 src (+ sp i)))
+                      dp src sp (+ i 1) (- rem 1))))
+
+  ;; Zero-alloc canonical LE classic libpcap 2.4 single-packet encoder into dst[wp..wp+40+pay-len).
+  ;; Leaves dst completely untouched on invalid args (-1) or capacity/payload error (-12).
+  (def pcap-encode-classic-into ((linktype i64) (snaplen i64) (ts-sec i64) (ts-usec i64)
+                                 (payload &u8-vec) (pay-off i64) (pay-len i64)
+                                 (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (< pay-len 0)
+            (< (pcap-encode-classic-check linktype snaplen ts-sec ts-usec
+                                          payload pay-off pay-len (u8-vec-len dst) wp)
+               40))
+      dst
+      (let* (((d0 !u8-vec) (put-le32 dst wp 2712847316))
+             ((d1 !u8-vec) (put-le16 (put-le16 d0 (+ wp 4) 2) (+ wp 6) 4))
+             ((d2 !u8-vec) (put-le32 (put-le32 d1 (+ wp 8) 0) (+ wp 12) 0))
+             ((d3 !u8-vec) (put-le32 (put-le32 d2 (+ wp 16) snaplen) (+ wp 20) linktype))
+             ((d4 !u8-vec) (put-le32 (put-le32 d3 (+ wp 24) ts-sec) (+ wp 28) ts-usec))
+             ((d5 !u8-vec) (put-le32 (put-le32 d4 (+ wp 32) pay-len) (+ wp 36) pay-len)))
+        (copy-span-loop d5 (+ wp 40) payload pay-off 0 pay-len))))
+
+  ;; Allocating convenience canonical LE classic libpcap 2.4 single-packet encoder.
+  ;; Returns empty !u8-vec on invalid arguments or payload > snaplen.
+  (def pcap-encode-classic ((linktype i64) (snaplen i64) (ts-sec i64) (ts-usec i64)
+                            (payload &u8-vec) (pay-off i64) (pay-len i64)) -> !u8-vec
+    (let ((need (pcap-encode-classic-size pay-len)))
+      (if (and (>= need 0) (<= need 268435456))
+        (if (>= (pcap-encode-classic-check linktype snaplen ts-sec ts-usec
+                                           payload pay-off pay-len need 0)
+                40)
+          (pcap-encode-classic-into linktype snaplen ts-sec ts-usec
+                                    payload pay-off pay-len (u8-vec-make need 0) 0)
+          (u8-vec-make 0 0))
+        (u8-vec-make 0 0)))))

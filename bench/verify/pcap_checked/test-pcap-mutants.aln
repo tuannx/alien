@@ -1,0 +1,1351 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated property fuzzer
+;;; for `lib/pcap_checked.aln` (Classic libpcap 2.4 LE/BE us/ns & PCAPNG 1.0
+;;; SHB/IDB/EPB/SPB/Options anti-CVE checked validator + canonical classic encoder).
+;;;
+;;; 1. Runs 500,000 decorrelated (xorshift32 + splitmix avalanche rng-mix) property
+;;;    fuzz iterations across 6 zero-alloc suites (fresh independent PRNG draw per
+;;;    field, branch-local draws, rng-advance past byte-fill loops) tracking 20
+;;;    distinct scenario buckets (error codes -1..-12, short < 10-slot meta clearing,
+;;;    0xAA-filled encoder canaries at non-zero wp and non-zero src_off with exact
+;;;    payload byte identity, MAX_FIXNUM caps, classic LE/BE us/ns, and PCAPNG):
+;;;    prints exact measured popcount on short runs and asserts 20/20 (100%) on full runs.
+;;; 2. Reads bench/verify/pcap_checked/pcap_roots.txt, positive-control checks unmutated
+;;;    PcapCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem`
+;;;    declarations in one single-pass O(lines) scan stopping at `#print axioms `,
+;;;    validates catalog ID and needle uniqueness in O(M) via `(map str bool)`, injects
+;;;    100 pairwise-distinct planted faults into temp copies of lib/pcap_checked.aln,
+;;;    re-extracts PcapCheckedExtracted (--typed --import-prelude), enforces exact
+;;;    result-count == mutant-count across every phase, and asserts Lean rejects the
+;;;    SPECIFIC pinned PUBLIC `theorem` declaration across 25/25 public theorems.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import pcap_checked :as p)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/pcap_checked/pcap_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
+      (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end s (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` 1-indexed [start . end] spans,
+;; stopping cleanly at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated PRNG, Popcount, Buffer Helpers & Packet Builders
+;; ============================================================================
+
+;; 32-bit xorshift PRNG (full period 2^32 - 1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((s0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (s1 (fxxor s0 (fxand (fxshl s0 13) 4294967295)))
+         (s2 (fxxor s1 (fxshr s1 17)))
+         (s3 (fxxor s2 (fxand (fxshl s2 5) 4294967295))))
+    (fxand s3 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (odd multipliers < 2^27, strictly < 2^59).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((x0 (fxand x 4294967295))
+         (x1 (fxxor x0 (fxshr x0 16)))
+         (x2 (fxand (fx* x1 73244475) 4294967295))
+         (x3 (fxxor x2 (fxshr x2 15)))
+         (x4 (fxand (fx* x3 110351523) 4294967295)))
+    (fxxor x4 (fxshr x4 16))))
+
+;; Advance xorshift32 state cleanly by k steps (matching fill-rand-u8).
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+;; Exact popcount over bits 0..n-1 of mask.
+(def- popcount-bits ((mask i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (popcount-bits mask (fx+ i 1) n (fx+ acc (fxand (fxshr mask i) 1)))))
+
+(def- bit-set ((mask i64) (b i64)) -> i64
+  (fxor mask (fxshl 1 b)))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Fill k bytes starting at o with fresh independent PRNG draws.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- w-le16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+(def- w-be16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand (fxshr v 8) 255)) (fx+ o 1) (fxand v 255)))
+
+(def- w-u16 ((b !u8-vec) (o i64) (v i64) (be bool)) -> !u8-vec
+  (if be (w-be16 b o v) (w-le16 b o v)))
+
+(def- w-le32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+      (fx+ o 2) (fxand (fxshr v 16) 255))
+    (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+(def- w-be32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand (fxshr v 24) 255)) (fx+ o 1) (fxand (fxshr v 16) 255))
+      (fx+ o 2) (fxand (fxshr v 8) 255))
+    (fx+ o 3) (fxand v 255)))
+
+(def- w-u32 ((b !u8-vec) (o i64) (v i64) (be bool)) -> !u8-vec
+  (if be (w-be32 b o v) (w-le32 b o v)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- bytes-eq-span? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (bytes-eq-span? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- meta-eq? ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 10) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (meta-eq? a b (fx+ i 1)))))
+
+;; Build a valid 2-packet classic capture at buf[pos..pos+64) (24B hdr + two 20B packets).
+(def- build-classic-2pkt ((b !u8-vec) (pos i64) (be bool) (ns bool) (snap i64) (ltype i64)
+                          (sec1 i64) (sub1 i64) (sec2 i64) (sub2 i64)) -> !u8-vec
+  (let* ((magic (cond ((and (not be) (not ns)) 3569595041)
+                      ((and be (not ns)) 2712847316)
+                      ((and (not be) ns) 1295823521)
+                      (t 2712812621)))
+         ((b0 !u8-vec) (fill-u8 b pos 64 0))
+         ((b1 !u8-vec) (w-u16 (w-u16 (w-be32 b0 pos magic) (fx+ pos 4) 2 be) (fx+ pos 6) 4 be))
+         ((b2 !u8-vec) (w-u32 (w-u32 b1 (fx+ pos 16) snap be) (fx+ pos 20) ltype be))
+         ((b3 !u8-vec) (w-u32 (w-u32 (w-u32 (w-u32 b2 (fx+ pos 24) sec1 be)
+                                            (fx+ pos 28) sub1 be)
+                                     (fx+ pos 32) 4 be)
+                              (fx+ pos 36) 4 be))
+         ((b4 !u8-vec) (w-u32 (w-u32 (w-u32 (w-u32 b3 (fx+ pos 44) sec2 be)
+                                            (fx+ pos 48) sub2 be)
+                                     (fx+ pos 52) 4 be)
+                              (fx+ pos 56) 4 be)))
+    b4))
+
+;; Build a valid 128-byte PCAPNG stream at buf[pos..pos+128):
+;; SHB(28B) + IDB(20B) + EPB(36B, cap=4, orig=4) + SPB(20B, orig=4) + ISB(24B, iid=0).
+(def- build-pcapng-128 ((b !u8-vec) (pos i64) (be bool) (bounded bool) (snap i64) (ltype i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b pos 136 0))
+         ((b1 !u8-vec) (w-u32 (w-u32 (w-u32 b0 pos 168627466 be) (fx+ pos 4) 28 be)
+                              (fx+ pos 8) 439041101 be))
+         ((b2 !u8-vec) (w-u16 (w-u16 b1 (fx+ pos 12) 1 be) (fx+ pos 14) 0 be))
+         (lo (if bounded 100 4294967295))
+         (hi (if bounded 0 4294967295))
+         ((b3 !u8-vec) (w-u32 (w-u32 (w-u32 b2 (if be (fx+ pos 20) (fx+ pos 16)) lo be)
+                                     (if be (fx+ pos 16) (fx+ pos 20)) hi be)
+                              (fx+ pos 24) 28 be))
+         ((b4 !u8-vec) (w-u32 (w-u32 (w-u16 (w-u16 (w-u32 (w-u32 b3 (fx+ pos 28) 1 be)
+                                                          (fx+ pos 32) 20 be)
+                                                   (fx+ pos 36) ltype be)
+                                            (fx+ pos 38) 0 be)
+                                     (fx+ pos 40) snap be)
+                              (fx+ pos 44) 20 be))
+         ((b5 !u8-vec) (w-u32 (w-u32 (w-u32 (w-u32 (w-u32 (w-u32 b4 (fx+ pos 48) 6 be)
+                                                          (fx+ pos 52) 36 be)
+                                                   (fx+ pos 56) 0 be)
+                                            (fx+ pos 68) 4 be)
+                                     (fx+ pos 72) 4 be)
+                              (fx+ pos 80) 36 be))
+         ((b6 !u8-vec) (w-u32 (w-u32 (w-u32 (w-u32 b5 (fx+ pos 84) 3 be) (fx+ pos 88) 20 be)
+                                     (fx+ pos 92) 4 be)
+                              (fx+ pos 100) 20 be)))
+    (w-u32 (w-u32 (w-u32 (w-u32 b6 (fx+ pos 104) 5 be) (fx+ pos 108) 24 be)
+                  (fx+ pos 112) 0 be)
+           (fx+ pos 124) 24 be)))
+
+;; ============================================================================
+;; 3. 500,000-Iteration Decorrelated Property Fuzzer (6 Suites, 28 Scenario Buckets)
+;; ============================================================================
+
+;; Suite 1: pcap-flags-valid?, pcap-err-msg, MAX_FIXNUM cap & encoder-size boundaries.
+(def- fuzz-api-caps-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (fl (fx- (fxmod (rng-mix s1) 26) 4))
+           (ec (fx- 0 (fx+ 1 (fxmod (rng-mix s2) 12))))
+           (maxfx 1152921504606846975)
+           (cap-hi (fx- maxfx (fxmod (rng-mix s3) 8)))
+           (pos (fxmod (rng-mix s4) 12))
+           (sz-mode (fxmod (rng-mix s5) 4))
+           ((w0 !u8-vec) (build-classic-2pkt work pos nil nil 64 1 10 100 10 200))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+           ((m1 !i64-vec) (p/pcap-validate-into w0 pos 64 0 cap-hi cap-hi m0))
+           (sz-ok (cond
+                    ((fx= sz-mode 0) (fx= (p/pcap-encode-classic-size -1) -12))
+                    ((fx= sz-mode 1) (fx= (p/pcap-encode-classic-size (fx- maxfx 40)) maxfx))
+                    ((fx= sz-mode 2) (fx= (p/pcap-encode-classic-size (fx- maxfx 39)) -12))
+                    (t (fx= (p/pcap-encode-classic-size 64) 104))))
+           (ok (and (equal (p/pcap-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 15)))
+                    (fx> (len (p/pcap-err-msg ec)) 0)
+                    (not (equal (p/pcap-err-msg ec) (p/pcap-err-msg 0)))
+                    (fx= (p/pcap-meta-rc m1) (fx+ pos 64))
+                    (fx= (p/pcap-validate w0 pos 64 0 cap-hi cap-hi) (fx+ pos 64))
+                    (p/pcap-valid? w0 pos 64 0 cap-hi cap-hi)
+                    sz-ok))
+           (cov1 (if (fx= sz-mode 1) (bit-set cov 19) (bit-set cov 18))))
+      (if ok
+        (fuzz-api-caps-loop (fx- rem 1) s5 w0 m1 cov1)
+        (values 1 s5 cov)))))
+
+;; Suite 2: 0xAA-filled encoder canaries at non-zero wp & non-zero src_off + exact payload byte identity.
+(def- fuzz-encoder-loop ((rem i64) (s i64) (pay !u8-vec) (dst !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (s7 (rng-next s6))
+           (s8 (rng-next s7))
+           (ltype (fxmod (rng-mix s1) 256))
+           (pay-len (fxmod (rng-mix s2) 49))
+           (snap (fx+ pay-len (fx+ 1 (fxmod (rng-mix s3) 200))))
+           (ts-sec (fxmod (rng-mix s4) 1000000))
+           (ts-usec (fxmod (rng-mix s5) 1000000))
+           (src-off (fx+ 1 (fxmod (rng-mix s6) 15)))
+           (wp (fx+ 1 (fxmod (rng-mix s7) 19)))
+           (mode (fxmod (rng-mix s8) 6))
+           ((p1 !u8-vec) (fill-rand-u8 pay 0 64 s8))
+           (s9 (rng-advance s8 64))
+           ((d0 !u8-vec) (fill-u8 dst 0 128 170))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 888)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s10 (rng-next s9))
+                (bad-wp (fx- 128 (fx+ 39 pay-len)))
+                (chk (p/pcap-encode-classic-check ltype snap ts-sec ts-usec p1 src-off pay-len 128 bad-wp))
+                ((d1 !u8-vec) (p/pcap-encode-classic-into ltype snap ts-sec ts-usec p1 src-off pay-len d0 bad-wp))
+                (chk2 (if (fx= (fxand (rng-mix s10) 1) 0)
+                        (p/pcap-encode-classic-check ltype pay-len ts-sec ts-usec p1 src-off (fx+ pay-len 1) 128 wp)
+                        chk)))
+           (if (and (fx= chk -12) (or (fx= pay-len 0) (fx= chk2 -12)) (all-u8-eq? d1 0 128 170))
+             (fuzz-encoder-loop (fx- rem 1) s10 p1 d1 m0 (bit-set cov 16))
+             (values 2 s10 cov))))
+        ((fx= mode 1)
+         (let* ((s10 (rng-next s9))
+                (pick (fxmod (rng-mix s10) 4))
+                (bu (if (fx= pick 0) 1000000 ts-usec))
+                (bs (if (fx= pick 1) 0 snap))
+                (bl (if (fx= pick 2) -1 ltype))
+                (bo (if (fx= pick 3) 65 src-off))
+                (chk (p/pcap-encode-classic-check bl bs ts-sec bu p1 bo pay-len 128 wp))
+                ((d1 !u8-vec) (p/pcap-encode-classic-into bl bs ts-sec bu p1 bo pay-len d0 wp))
+                (alloc-bad (p/pcap-encode-classic bl bs ts-sec bu p1 bo pay-len)))
+           (if (and (fx= chk -1) (all-u8-eq? d1 0 128 170) (fx= (u8-vec-len alloc-bad) 0))
+             (fuzz-encoder-loop (fx- rem 1) s10 p1 d1 m0 (bit-set cov 17))
+             (values 3 s10 cov))))
+        (t
+         (let* ((need (fx+ 40 pay-len))
+                (chk (p/pcap-encode-classic-check ltype snap ts-sec ts-usec p1 src-off pay-len 128 wp))
+                ((d1 !u8-vec) (p/pcap-encode-classic-into ltype snap ts-sec ts-usec p1 src-off pay-len d0 wp))
+                ((m1 !i64-vec) (p/pcap-validate-into d1 wp need 0 10 snap m0))
+                (ok (and (fx= chk need)
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp need) 128 170)
+                         (bytes-eq-span? d1 (fx+ wp 40) p1 src-off pay-len)
+                         (fx= (p/pcap-meta-rc m1) (fx+ wp need))
+                         (fx= (i64-vec-ref m1 1) 1) (fx= (i64-vec-ref m1 2) 0)
+                         (fx= (i64-vec-ref m1 3) ltype) (fx= (i64-vec-ref m1 4) snap)
+                         (fx= (i64-vec-ref m1 5) 1) (fx= (i64-vec-ref m1 6) pay-len))))
+           (if ok
+             (fuzz-encoder-loop (fx- rem 1) s9 p1 d1 m1 (bit-set cov 3))
+             (values 4 s9 cov))))))))
+
+;; Suite 3: Classic libpcap 2.4 LE/BE us/ns valid streams + error codes -1..-5 & short meta.
+(def- fuzz-classic-low-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (pos (fxmod (rng-mix s1) 16))
+           (be (fx= (fxand (rng-mix s2) 1) 1))
+           (ns (fx= (fxand (rng-mix s3) 1) 1))
+           (snap (fx+ 8 (fxmod (rng-mix s4) 500)))
+           (mode (fxmod (rng-mix s5) 7))
+           (sub (rng-mix s6))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+           ((w0 !u8-vec) (build-classic-2pkt work pos be ns snap 1 100 200 100 300)))
+      (cond
+        ((fx= mode 0)
+         (let* (((m1 !i64-vec) (p/pcap-validate-into w0 pos 64 14 10 snap m0))
+                (exp-fmt (if ns 2 1))
+                (exp-fseen (fxor (if ns 64 0) (if be 128 0)))
+                (ok (and (fx= (p/pcap-meta-rc m1) (fx+ pos 64))
+                         (fx= (i64-vec-ref m1 1) exp-fmt) (fx= (i64-vec-ref m1 2) (if be 1 0))
+                         (fx= (i64-vec-ref m1 5) 2) (fx= (i64-vec-ref m1 6) 8)
+                         (fx= (i64-vec-ref m1 9) exp-fseen))))
+           (if ok
+             (let ((b (cond ((and (not be) (not ns)) 0) (be 1) (t 2))))
+               (fuzz-classic-low-loop (fx- rem 1) s6 w0 m1 (bit-set cov b)))
+             (values 10 s6 cov))))
+        ((fx= mode 1)
+         (let* ((mlen (fxmod sub 10))
+                ((sm0 !i64-vec) (i64-vec-make mlen 999))
+                ((sm1 !i64-vec) (p/pcap-validate-into w0 pos 64 0 10 snap sm0)))
+           (if (and (fx= (i64-vec-len sm1) mlen) (fx= (p/pcap-meta-rc sm1) -1) (all-i64-eq? sm1 0 mlen -1))
+             (fuzz-classic-low-loop (fx- rem 1) s6 w0 m0 (bit-set cov 5))
+             (values 11 s6 cov))))
+        ((fx= mode 2)
+         (let* ((k (fxmod sub 4))
+                (fl (if (fx= k 0) 16 0))
+                (mp (if (fx= k 1) 0 10))
+                (ms (if (fx= k 2) 0 snap))
+                (off (if (fx= k 3) -1 pos))
+                ((m1 !i64-vec) (p/pcap-validate-into w0 off 64 fl mp ms m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-classic-low-loop (fx- rem 1) s6 w0 m1 (bit-set cov 4))
+             (values 12 s6 cov))))
+        ((fx= mode 3)
+         (let* ((k (fxmod sub 2))
+                ((w1 !u8-vec) (if (fx= k 0) (w-be32 w0 pos 123456) w0))
+                (slen (if (fx= k 1) 23 64))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos slen 0 10 snap m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-classic-low-loop (fx- rem 1) s6 w1 m1 (bit-set cov 6))
+             (values 13 s6 cov))))
+        ((fx= mode 4)
+         (let* (((w1 !u8-vec) (if (fx= (fxand sub 1) 0) (w-u16 w0 (fx+ pos 4) 1 be) (w-u16 w0 (fx+ pos 6) 3 be)))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 64 0 10 snap m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-classic-low-loop (fx- rem 1) s6 w1 m1 (bit-set cov 7))
+             (values 14 s6 cov))))
+        ((fx= mode 5)
+         (let* ((k (fxmod sub 3))
+                ((w1 !u8-vec) (cond ((fx= k 0) (w-u32 w0 (fx+ pos 16) 0 be))
+                                    ((fx= k 1) (w-u32 w0 (fx+ pos 20) 2 be))
+                                    (t w0)))
+                (ms (if (fx= k 2) (fx- snap 1) snap))
+                (fl (if (fx= k 1) 2 0))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 64 fl 10 ms m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-classic-low-loop (fx- rem 1) s6 w1 m1 (bit-set cov 8))
+             (values 15 s6 cov))))
+        (t
+         (let* ((slen (if (fx= (fxand sub 1) 0) 39 43))
+                ((m1 !i64-vec) (p/pcap-validate-into w0 pos slen 0 10 snap m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-classic-low-loop (fx- rem 1) s6 w0 m1 (bit-set cov 9))
+             (values 16 s6 cov))))))))
+
+;; Suite 4: Classic libpcap 2.4 error codes -6, -7, -8 (caps, truncation, timestamps, monotonicity).
+(def- fuzz-classic-high-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (pos (fxmod (rng-mix s1) 16))
+           (be (fx= (fxand (rng-mix s2) 1) 1))
+           (ns (fx= (fxand (rng-mix s3) 1) 1))
+           (mode (fxmod (rng-mix s4) 3))
+           (sub (rng-mix s5))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 888))
+           ((w0 !u8-vec) (build-classic-2pkt work pos be ns 64 1 100 500 100 600)))
+      (cond
+        ((fx= mode 0)
+         (let* ((k (fxmod sub 4))
+                ((w1 !u8-vec) (cond ((fx= k 0) (w-u32 w0 (fx+ pos 16) 3 be))
+                                    ((fx= k 1) (w-u32 w0 (fx+ pos 36) 3 be))
+                                    ((fx= k 2) (w-u32 w0 (fx+ pos 36) 8 be))
+                                    (t w0)))
+                (mp (if (fx= k 3) 1 10))
+                (fl (if (fx= k 2) 8 0))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 64 fl mp 64 m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-classic-high-loop (fx- rem 1) s5 w1 m1 (bit-set cov 10))
+             (values 20 s5 cov))))
+        ((fx= mode 1)
+         (let* ((bad-sub (if ns 1000000000 1000000))
+                ((w1 !u8-vec) (w-u32 w0 (fx+ pos 28) bad-sub be))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 64 0 10 64 m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-classic-high-loop (fx- rem 1) s5 w1 m1 (bit-set cov 11))
+             (values 21 s5 cov))))
+        (t
+         (let* (((w1 !u8-vec) (if (fx= (fxand sub 1) 0)
+                                (w-u32 w0 (fx+ pos 44) 99 be)
+                                (w-u32 w0 (fx+ pos 48) 499 be)))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 64 4 10 64 m0))
+                (rc1 (p/pcap-meta-rc m1))
+                (cl1 (all-i64-eq? m1 1 10 -1))
+                ((m2 !i64-vec) (p/pcap-validate-into w1 pos 64 0 10 64 m1)))
+           (if (and (fx= rc1 -8) cl1 (fx= (p/pcap-meta-rc m2) (fx+ pos 64)))
+             (fuzz-classic-high-loop (fx- rem 1) s5 w1 m2 (bit-set cov 12))
+             (values 22 s5 cov))))))))
+
+;; Suite 5: PCAPNG 1.0 LE/BE valid streams (incl. IDB snaplen==0) + SHB/framing/seclen/trailing errors (-2,-3,-5,-7,-11).
+(def- fuzz-pcapng-shb-loop ((rem i64) (s i64) (work !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (pos (fxmod (rng-mix s1) 12))
+           (be (fx= (fxand (rng-mix s2) 1) 1))
+           (bounded (fx= (fxand (rng-mix s3) 1) 1))
+           (mode (fxmod (rng-mix s4) 7))
+           (sub (rng-mix s5))
+           ((w0 !u8-vec) (build-pcapng-128 work pos be bounded 64 1))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777)))
+      (cond
+        ((fx= mode 0)
+         (let* (((m1 !i64-vec) (p/pcap-validate-into w0 pos 128 11 10 64 m0))
+                (exp-fseen (fxor 30 (fxor (if bounded 32 0) (if be 128 0))))
+                (ok (and (fx= (p/pcap-meta-rc m1) (fx+ pos 128))
+                         (fx= (i64-vec-ref m1 1) 3) (fx= (i64-vec-ref m1 2) (if be 1 0))
+                         (fx= (i64-vec-ref m1 5) 2) (fx= (i64-vec-ref m1 6) 8)
+                         (fx= (i64-vec-ref m1 7) 1) (fx= (i64-vec-ref m1 9) exp-fseen))))
+           (if ok
+             (fuzz-pcapng-shb-loop (fx- rem 1) s5 w0 m1 (bit-set cov (if be 21 20)))
+             (values 30 s5 cov))))
+        ((fx= mode 1)
+         (let* ((k (fxmod sub 3))
+                ((w1 !u8-vec) (if (fx= k 0) (w-be32 w0 (fx+ pos 8) 99999) w0))
+                (fl (if (fx= k 1) 0 1))
+                (slen (if (fx= k 2) 27 128))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos slen fl 10 64 m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-pcapng-shb-loop (fx- rem 1) s5 w1 m1 (bit-set cov 6))
+             (values 31 s5 cov))))
+        ((fx= mode 2)
+         (let* (((w1 !u8-vec) (if (fx= (fxand sub 1) 0) (w-u16 w0 (fx+ pos 12) 2 be) (w-u16 w0 (fx+ pos 14) 1 be)))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 128 1 10 64 m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-pcapng-shb-loop (fx- rem 1) s5 w1 m1 (bit-set cov 7))
+             (values 32 s5 cov))))
+        ((fx= mode 3)
+         (let* (((w1 !u8-vec) (w-u32 w0 (fx+ pos 124) 99 be))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 128 1 10 64 m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-pcapng-shb-loop (fx- rem 1) s5 w1 m1 (bit-set cov 9))
+             (values 33 s5 cov))))
+        ((fx= mode 4)
+         (let* ((k (fxmod sub 3))
+                (lo-off (if be (fx+ pos 20) (fx+ pos 16)))
+                (hi-off (if be (fx+ pos 16) (fx+ pos 20)))
+                ((w1 !u8-vec) (cond ((fx= k 0) (w-u32 (w-u32 w0 lo-off 98 be) hi-off 0 be))
+                                    ((fx= k 1) (w-u32 (w-u32 w0 lo-off 104 be) hi-off 0 be))
+                                    (t (w-u32 (w-u32 w0 lo-off 0 be) hi-off 2147483648 be))))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 128 1 10 64 m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-pcapng-shb-loop (fx- rem 1) s5 w1 m1 (bit-set cov 11))
+             (values 34 s5 cov))))
+        ((fx= mode 5)
+         ;; IDB snaplen == 0 (spec-unlimited, bounded by max-snaplen)
+         (let* (((w1 !u8-vec) (build-pcapng-128 w0 pos be bounded 0 1))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 128 11 10 64 m0))
+                (rc-ok (p/pcap-meta-rc m1))
+                ((m2 !i64-vec) (p/pcap-validate-into w1 pos 128 11 10 3 m1)))
+           (if (and (fx= rc-ok (fx+ pos 128)) (fx= (p/pcap-meta-rc m2) -9))
+             (fuzz-pcapng-shb-loop (fx- rem 1) s5 w1 m2 (bit-set cov 22))
+             (values 36 s5 cov))))
+        (t
+         (let* (((w1 !u8-vec) (build-pcapng-128 w0 pos be t 64 1))
+                ((m1 !i64-vec) (p/pcap-validate-into w1 pos 132 1 10 64 m0)))
+           (if (and (fx= (p/pcap-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))
+             (fuzz-pcapng-shb-loop (fx- rem 1) s5 w1 m1 (bit-set cov 15))
+             (values 35 s5 cov))))))))
+
+;; Suite 6: PCAPNG 1.0 IDB/EPB/SPB/ISB/PB0x02/Per-IDB-Snaps/Zero-Pad/Options faults & cap monotonicity.
+(def- fuzz-pcapng-blocks-loop ((rem i64) (s i64) (work !u8-vec) (m1 !i64-vec) (m2 !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (pos (fxmod (rng-mix s1) 12))
+           (be (fx= (fxand (rng-mix s2) 1) 1))
+           (mode (fxmod (rng-mix s3) 9))
+           (sub (rng-mix s4))
+           (mp1 (fx+ 1 (fxmod (rng-mix s5) 4)))
+           ((w0 !u8-vec) (build-pcapng-128 work pos be nil 64 1))
+           ((mt0 !i64-vec) (dirty-i64 m1 0 10 666)))
+      (cond
+        ((fx= mode 0)
+         (let* (((w1 !u8-vec) (w-u16 w0 (fx+ pos 36) 2 be))
+                ((r1 !i64-vec) (p/pcap-validate-into w1 pos 128 3 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) -4) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w1 r1 m2 (bit-set cov 8))
+             (values 40 s5 cov))))
+        ((fx= mode 1)
+         (let* (((w1 !u8-vec) (w-u32 w0 (fx+ pos 72) 6 be))
+                ((r1 !i64-vec) (p/pcap-validate-into w1 pos 128 9 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) -6) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w1 r1 m2 (bit-set cov 10))
+             (values 41 s5 cov))))
+        ((fx= mode 2)
+         (let* ((k (fxmod sub 4))
+                ((w1 !u8-vec) (cond ((fx= k 0) (w-u16 w0 (fx+ pos 38) 1 be))
+                                    ((fx= k 1) (w-u32 w0 (fx+ pos 56) 1 be))
+                                    ((fx= k 2) (w-u32 w0 (fx+ pos 68) 5 be))
+                                    (t (w-u32 (w-u32 w0 (fx+ pos 88) 24 be) (fx+ pos 104) 24 be))))
+                (slen (if (fx= k 3) 108 128))
+                ((r1 !i64-vec) (p/pcap-validate-into w1 pos slen 1 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) -9) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w1 r1 m2 (bit-set cov 13))
+             (values 42 s5 cov))))
+        ((fx= mode 3)
+         (let* ((k (fxmod sub 2))
+                ((w1 !u8-vec) (if (fx= k 0)
+                                (w-u32 w0 (fx+ pos 104) 168627466 be)
+                                (w-u16 (w-u16 (w-u32 (w-u32 w0 (fx+ pos 4) 32 be) (fx+ pos 28) 32 be)
+                                              (fx+ pos 24) 0 be)
+                                       (fx+ pos 26) 4 be)))
+                (slen (if (fx= k 0) 128 32))
+                ((r1 !i64-vec) (p/pcap-validate-into w1 pos slen 1 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) -10) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w1 r1 m2 (bit-set cov 14))
+             (values 43 s5 cov))))
+        ((fx= mode 4)
+         ;; Multi-IDB per-interface snaplen: IDB0 snap=4, IDB1 snap=64, 8B EPB on iid=0 MUST FAIL (-9)!
+         (let* (((w1 !u8-vec) (fill-u8 w0 pos 116 0))
+                ((w2 !u8-vec) (w-u32 (w-u32 (w-u32 w1 pos 168627466 be) (fx+ pos 4) 28 be) (fx+ pos 8) 439041101 be))
+                ((w3 !u8-vec) (w-u32 (w-u32 (w-u32 (w-u16 (w-u16 w2 (fx+ pos 12) 1 be) (fx+ pos 14) 0 be)
+                                                   (fx+ pos 16) 4294967295 be) (fx+ pos 20) 4294967295 be) (fx+ pos 24) 28 be))
+                ((w4 !u8-vec) (w-u32 (w-u32 (w-u16 (w-u32 (w-u32 w3 (fx+ pos 28) 1 be) (fx+ pos 32) 20 be)
+                                                   (fx+ pos 36) 1 be) (fx+ pos 40) 4 be) (fx+ pos 44) 20 be))
+                ((w5 !u8-vec) (w-u32 (w-u32 (w-u16 (w-u32 (w-u32 w4 (fx+ pos 48) 1 be) (fx+ pos 52) 20 be)
+                                                   (fx+ pos 56) 1 be) (fx+ pos 60) 64 be) (fx+ pos 64) 20 be))
+                ((w6 !u8-vec) (w-u32 (w-u32 (w-u32 (w-u32 (w-u32 (w-u32 w5 (fx+ pos 68) 6 be) (fx+ pos 72) 40 be)
+                                                          (fx+ pos 76) 0 be) (fx+ pos 88) 8 be)
+                                            (fx+ pos 92) 8 be) (fx+ pos 104) 40 be))
+                ((r1 !i64-vec) (p/pcap-validate-into w6 pos 108 1 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) -9) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w6 r1 m2 (bit-set cov 23))
+             (values 45 s5 cov))))
+        ((fx= mode 5)
+         ;; ISB invalid: truncated 16B (-5) or bad iid=1 (-10)
+         (let* ((k (fxmod sub 2))
+                ((w1 !u8-vec) (if (fx= k 0)
+                                (w-u32 (w-u32 w0 (fx+ pos 108) 16 be) (fx+ pos 116) 16 be)
+                                (w-u32 w0 (fx+ pos 112) 1 be)))
+                (slen (if (fx= k 0) 120 128))
+                (exp (if (fx= k 0) -5 -10))
+                ((r1 !i64-vec) (p/pcap-validate-into w1 pos slen 1 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) exp) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w1 r1 m2 (bit-set cov 24))
+             (values 46 s5 cov))))
+        ((fx= mode 6)
+         ;; Obsolete Packet Block 0x00000002 -> -10
+         (let* (((w1 !u8-vec) (w-u32 w0 (fx+ pos 104) 2 be))
+                ((r1 !i64-vec) (p/pcap-validate-into w1 pos 128 1 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) -10) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w1 r1 m2 (bit-set cov 25))
+             (values 47 s5 cov))))
+        ((fx= mode 7)
+         ;; Nonzero 4-byte alignment padding in EPB (cap=3, pad byte @pos+79 = 1 -> -5) or option (-10)
+         (let* ((k (fxmod sub 2))
+                ((w1 !u8-vec) (if (fx= k 0)
+                                (u8-vec-set (w-u32 (w-u32 w0 (fx+ pos 68) 3 be) (fx+ pos 72) 3 be) (fx+ pos 79) 1)
+                                (u8-vec-set (w-u16 (w-u16 (w-u32 (w-u32 w0 (fx+ pos 4) 36 be) (fx+ pos 32) 36 be)
+                                                          (fx+ pos 24) 1 be) (fx+ pos 26) 3 be)
+                                            (fx+ pos 31) 1)))
+                (slen (if (fx= k 0) 128 36))
+                (exp (if (fx= k 0) -5 -10))
+                ((r1 !i64-vec) (p/pcap-validate-into w1 pos slen 1 10 64 mt0)))
+           (if (and (fx= (p/pcap-meta-rc r1) exp) (all-i64-eq? r1 1 10 -1))
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w1 r1 m2 (bit-set cov 26))
+             (values 48 s5 cov))))
+        (t
+         (let* (((r1 !i64-vec) (p/pcap-validate-into w0 pos 128 1 mp1 64 mt0))
+                ((r2 !i64-vec) (p/pcap-validate-into w0 pos 128 1 (fx+ mp1 4) 128 m2))
+                (rc1 (p/pcap-meta-rc r1))
+                (mono-ok (if (fx> rc1 0) (meta-eq? r1 r2 0) t)))
+           (if mono-ok
+             (fuzz-pcapng-blocks-loop (fx- rem 1) s5 w0 r1 r2 (bit-set cov 27))
+             (values 44 s5 cov))))))))
+
+;; Run all 6 fuzz suites totaling `total-iters` iterations and check 28 independent scenario buckets.
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 6))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 5)))
+         (total-buckets 28))
+    (bind ((e1 i64) (s1 i64) (c1 i64))
+      (fuzz-api-caps-loop per 2463534242 (u8-vec-make 96 0) (p/pcap-meta-new) 0)
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] pcap fuzz suite 1 (api-caps) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64) (c2 i64))
+          (fuzz-encoder-loop per s1 (u8-vec-make 64 0) (u8-vec-make 128 170) (p/pcap-meta-new) c1)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] pcap fuzz suite 2 (encoder) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64) (c3 i64))
+              (fuzz-classic-low-loop per s2 (u8-vec-make 96 0) (p/pcap-meta-new) c2)
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] pcap fuzz suite 3 (classic-low) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64) (c4 i64))
+                  (fuzz-classic-high-loop per s3 (u8-vec-make 96 0) (p/pcap-meta-new) c3)
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] pcap fuzz suite 4 (classic-high) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64) (c5 i64))
+                      (fuzz-pcapng-shb-loop per s4 (u8-vec-make 160 0) (p/pcap-meta-new) c4)
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] pcap fuzz suite 5 (pcapng-shb) violation code=" (str e5))) 1)
+                        (bind ((e6 i64) (s6 i64) (c6 i64))
+                          (fuzz-pcapng-blocks-loop rem-last s5 (u8-vec-make 160 0) (p/pcap-meta-new) (p/pcap-meta-new) c5)
+                          (if (not (fx= e6 0))
+                            (progn (print-err (cat "[FAIL] pcap fuzz suite 6 (pcapng-blocks) violation code=" (str e6))) 1)
+                            (let ((hits (popcount-bits c6 0 total-buckets 0)))
+                              (if (and (fx>= total-iters 10000) (not (fx= hits total-buckets)))
+                                (progn
+                                  (print-err (cat "[FAIL] pcap fuzzer: scenario buckets hit " (str hits)
+                                                  "/" (str total-buckets) " (mask=" (str c6) ")"))
+                                  1)
+                                (progn
+                                  (print (cat "[PASS] pcap decorrelated property fuzzer: " (str total-iters)
+                                              " iterations, 0 violations, scenario buckets hit: " (str hits)
+                                              "/" (str total-buckets) " (popcount=" (str hits)
+                                              ", seed_out=" (str s6) ")"))
+                                  0)))))))))))))))))
+
+;; ============================================================================
+;; 4. 100 Strictly Non-Equivalent, Pairwise-Distinct Real-Production Mutants
+;;    Covering 100% (25/25) of Public Theorems in PcapCheckedProof.lean
+;; ============================================================================
+
+;; Catalog A: Flags/Constants, ErrMsg, Short Meta & Bad Args/Caps (23 mutants: P001..P023).
+(def- pcap-mutants-a () -> (list (list str))
+  (list
+    (list "P001_flag_allow_pcapng" "pcap_checked.aln" "pcap_flags_and_constants_universal"
+          "(def PCAP-FLAG-ALLOW-PCAPNG () -> i64 1)"
+          "(def PCAP-FLAG-ALLOW-PCAPNG () -> i64 3)")
+    (list "P002_flag_require_eth" "pcap_checked.aln" "pcap_flags_and_constants_universal"
+          "(def PCAP-FLAG-REQUIRE-ETHERNET () -> i64 2)"
+          "(def PCAP-FLAG-REQUIRE-ETHERNET () -> i64 6)")
+    (list "P003_flag_require_mono" "pcap_checked.aln" "pcap_flags_and_constants_universal"
+          "(def PCAP-FLAG-REQUIRE-MONOTONIC-TS () -> i64 4)"
+          "(def PCAP-FLAG-REQUIRE-MONOTONIC-TS () -> i64 12)")
+    (list "P004_flag_forbid_trunc" "pcap_checked.aln" "pcap_flags_and_constants_universal"
+          "(def PCAP-FLAG-FORBID-TRUNCATED () -> i64 8)"
+          "(def PCAP-FLAG-FORBID-TRUNCATED () -> i64 16)")
+    (list "P005_flags_valid_hi14" "pcap_checked.aln" "pcap_flags_and_constants_universal"
+          "(<= flags 15)"
+          "(<= flags 14)")
+    (list "P006_flags_valid_lo1" "pcap_checked.aln" "pcap_flags_and_constants_universal"
+          "(>= flags 0)"
+          "(>= flags 1)")
+    (list "P007_pad4_plus2" "pcap_checked.aln" "pcap_flags_and_constants_universal"
+          "(* (/ (+ n 3) 4) 4)"
+          "(* (/ (+ n 2) 4) 4)")
+    (list "P008_errmsg_neg1_empty" "pcap_checked.aln" "pcap_err_msg_complete_universal"
+          "(-1 \"pcap: bad arguments, bounds, flags, caps, or undersized meta\")"
+          "(-1 \"\")")
+    (list "P009_errmsg_neg5_dup" "pcap_checked.aln" "pcap_err_msg_complete_universal"
+          "(-5 \"pcap: truncated packet/block/ISB, bad block_total_len, or nonzero padding\")"
+          "(-5 \"pcap: malformed\")")
+    (list "P010_opt_skip_zero_pad" "pcap_checked.aln" "pcapng_check_options_tlv_universal"
+          "(not (zero-pad4-ok? buf (+ p 4) olen))"
+          "nil")
+    (list "P011_obsolete_pb_err9" "pcap_checked.aln" "pcapng_trailing_bytes_and_nested_shb_universal"
+          "((= bt 2) (meta-fail meta -10))"
+          "((= bt 2) (meta-fail meta -9))")
+    (list "P012_errmsg_neg12_empty" "pcap_checked.aln" "pcap_err_msg_complete_universal"
+          "(-12 \"pcap: encoder invalid payload size or destination buffer too small\")"
+          "(-12 \"\")")
+    (list "P013_meta_rc_short_ret0" "pcap_checked.aln" "pcap_validate_short_meta_cleared_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (list "P014_short_meta_thresh9" "pcap_checked.aln" "pcap_validate_short_meta_cleared_universal"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((< (i64-vec-len meta) 9) (clear-short-meta meta))")
+    (list "P015_span_slen_neg1" "pcap_checked.aln" "pcap_validate_bad_args_and_caps_universal"
+          "(>= slen 0)"
+          "(>= slen -1)")
+    (list "P016_enc_chk_ltype_neg1" "pcap_checked.aln" "pcap_encode_classic_size_and_check_universal"
+          "(< linktype 0)"
+          "(< linktype -1)")
+    (list "P017_span_off_neg1" "pcap_checked.aln" "pcap_validate_bad_args_and_caps_universal"
+          "(>= off 0)"
+          "(>= off -1)")
+    (list "P018_span_slen_plus1" "pcap_checked.aln" "pcap_validate_bad_args_and_caps_universal"
+          "(<= slen (- n off))"
+          "(<= slen (+ (- n off) 1))")
+    (list "P019_max_pkts_allow0" "pcap_checked.aln" "pcap_validate_bad_args_and_caps_universal"
+          "(< max-packets 1)"
+          "(< max-packets 0)")
+    (list "P020_max_snap_allow0" "pcap_checked.aln" "pcap_validate_bad_args_and_caps_universal"
+          "(< max-snaplen 1)"
+          "(< max-snaplen 0)")
+    (list "P021_skip_flags_check" "pcap_checked.aln" "pcap_validate_bad_args_and_caps_universal"
+          "(not (pcap-flags-valid? flags))"
+          "nil")
+    (list "P022_bad_args_err_neg2" "pcap_checked.aln" "pcap_validate_bad_args_and_caps_universal"
+          "(meta-fail meta -1)"
+          "(meta-fail meta -2)")
+    (list "P023_enc_chk_snap_allow0" "pcap_checked.aln" "pcap_encode_classic_size_and_check_universal"
+          "(< snaplen 1)"
+          "(< snaplen 0)")))
+
+;; Catalog B: Magic Dispatch & Classic Header/Packet Guards (25 mutants: P024..P048).
+(def- pcap-mutants-b () -> (list (list str))
+  (list
+    (list "P024_short_slen_err5" "pcap_checked.aln" "pcap_validate_short_or_bad_magic_universal"
+          "((< slen 24) (meta-fail meta -2))"
+          "((< slen 24) (meta-fail meta -5))")
+    (list "P025_magic_classic_le_us" "pcap_checked.aln" "pcap_validate_short_or_bad_magic_universal"
+          "(= magic 3569595041)"
+          "(= magic 3569595042)")
+    (list "P026_magic_classic_be_us" "pcap_checked.aln" "pcap_validate_short_or_bad_magic_universal"
+          "(= magic 2712847316)"
+          "(= magic 2712847317)")
+    (list "P027_magic_classic_le_ns" "pcap_checked.aln" "pcap_validate_short_or_bad_magic_universal"
+          "(= magic 1295823521)"
+          "(= magic 1295823522)")
+    (list "P028_magic_classic_be_ns" "pcap_checked.aln" "pcap_validate_short_or_bad_magic_universal"
+          "(= magic 2712812621)"
+          "(= magic 2712812622)")
+    (list "P029_magic_pcapng" "pcap_checked.aln" "pcap_validate_short_or_bad_magic_universal"
+          "(= magic 168627466)"
+          "(= magic 168627467)")
+    (list "P030_bad_magic_err3" "pcap_checked.aln" "pcap_validate_short_or_bad_magic_universal"
+          "(t (meta-fail meta -2))"
+          "(t (meta-fail meta -3))")
+    (list "P031_classic_slen_lt25" "pcap_checked.aln" "pcap_classic_header_version_and_snaplen_guards_universal"
+          "(if (< slen 24)\n      (meta-fail meta -2)"
+          "(if (< slen 25)\n      (meta-fail meta -2)")
+    (list "P032_classic_vmaj_1" "pcap_checked.aln" "pcap_classic_header_version_and_snaplen_guards_universal"
+          "(not (= vmaj 2))"
+          "(not (= vmaj 1))")
+    (list "P033_classic_vmin_3" "pcap_checked.aln" "pcap_classic_header_version_and_snaplen_guards_universal"
+          "(not (= vmin 4))"
+          "(not (= vmin 3))")
+    (list "P034_isb_blen_lt20" "pcap_checked.aln" "pcapng_check_isb_and_zero_pad4_universal"
+          "((< blen 24) -5)"
+          "((< blen 20) -5)")
+    (list "P035_classic_snap_allow0" "pcap_checked.aln" "pcap_classic_header_version_and_snaplen_guards_universal"
+          "(= snaplen 0)"
+          "(< snaplen 0)")
+    (list "P036_classic_snap_over1" "pcap_checked.aln" "pcap_classic_header_version_and_snaplen_guards_universal"
+          "(> snaplen max-snaplen)"
+          "(> snaplen (+ max-snaplen 1))")
+    (list "P037_classic_eth_err3" "pcap_checked.aln" "pcap_classic_header_version_and_snaplen_guards_universal"
+          "((and (flag-set? flags 2) (not (= linktype 1))) (meta-fail meta -4))"
+          "((and (flag-set? flags 2) (not (= linktype 1))) (meta-fail meta -3))")
+    (list "P038_classic_pkt_hdr_err2" "pcap_checked.aln" "pcap_step_classic_pkt_bounds_and_caps_universal"
+          "(if (< (- end cur) 16)\n      (meta-fail meta -5)"
+          "(if (< (- end cur) 16)\n      (meta-fail meta -2)")
+    (list "P039_classic_pkt_incl_oob1" "pcap_checked.aln" "pcap_step_classic_pkt_bounds_and_caps_universal"
+          "((> incl (- (- end cur) 16)) (meta-fail meta -5))"
+          "((> incl (- (- end cur) 15)) (meta-fail meta -5))")
+    (list "P040_classic_max_pkts_gt" "pcap_checked.aln" "pcap_step_classic_pkt_bounds_and_caps_universal"
+          "((or (>= pkts max-pkts)\n               (> incl snaplen)"
+          "((or (> pkts max-pkts)\n               (> incl snaplen)")
+    (list "P041_classic_incl_snap_p1" "pcap_checked.aln" "pcap_step_classic_pkt_bounds_and_caps_universal"
+          "(> incl snaplen)"
+          "(> incl (+ snaplen 1))")
+    (list "P042_classic_incl_orig_p1" "pcap_checked.aln" "pcap_step_classic_pkt_bounds_and_caps_universal"
+          "(> incl orig)"
+          "(> incl (+ orig 1))")
+    (list "P043_classic_ignore_ftrunc" "pcap_checked.aln" "pcap_step_classic_pkt_bounds_and_caps_universal"
+          "(and is-trunc (flag-set? flags 8))"
+          "nil")
+    (list "P044_classic_us_lim_p1" "pcap_checked.aln" "pcap_step_classic_pkt_timestamp_guards_universal"
+          "(if (= fmt 1) 1000000 1000000000)"
+          "(if (= fmt 1) 1000001 1000000000)")
+    (list "P045_classic_sub_gt_lim" "pcap_checked.aln" "pcap_step_classic_pkt_timestamp_guards_universal"
+          "((>= ts-sub sub-lim) (meta-fail meta -7))"
+          "((> ts-sub sub-lim) (meta-fail meta -7))")
+    (list "P046_classic_mono_skip_sec" "pcap_checked.aln" "pcap_step_classic_pkt_timestamp_guards_universal"
+          "(< ts-sec prev-sec)"
+          "nil")
+    (list "P047_classic_mono_skip_sub" "pcap_checked.aln" "pcap_step_classic_pkt_timestamp_guards_universal"
+          "(and (= ts-sec prev-sec) (< ts-sub prev-sub))"
+          "nil")
+    (list "P048_classic_mono_err7" "pcap_checked.aln" "pcap_step_classic_pkt_timestamp_guards_universal"
+          "(meta-fail meta -8)"
+          "(meta-fail meta -7)")))
+
+;; Catalog C: Classic Accept/Scan + PCAPNG Options, Framing, SHB & Trailing (29 mutants: P049..P077).
+(def- pcap-mutants-c () -> (list (list str))
+  (list
+    (list "P049_classic_next_orig" "pcap_checked.aln" "pcap_step_classic_pkt_accept_slots_universal"
+          "(put-i64 meta 0 (+ (+ cur 16) incl))"
+          "(put-i64 meta 0 (+ (+ cur 16) orig))")
+    (list "P050_classic_pkts_plus2" "pcap_checked.aln" "pcap_step_classic_pkt_accept_slots_universal"
+          "(put-i64 (put-i64 m1 5 (+ pkts 1)) 6 (+ cap-bytes incl))"
+          "(put-i64 (put-i64 m1 5 (+ pkts 2)) 6 (+ cap-bytes incl))")
+    (list "P051_classic_cap_orig" "pcap_checked.aln" "pcap_step_classic_pkt_accept_slots_universal"
+          "6 (+ cap-bytes incl)"
+          "6 (+ cap-bytes orig)")
+    (list "P052_classic_trunc_nocnt" "pcap_checked.aln" "pcap_step_classic_pkt_accept_slots_universal"
+          "(if is-trunc (+ trunc-pkts 1) trunc-pkts)"
+          "trunc-pkts")
+    (list "P053_classic_trunc_nofseen" "pcap_checked.aln" "pcap_step_classic_pkt_accept_slots_universal"
+          "(if is-trunc (fxor fseen 1) fseen)"
+          "fseen")
+    (list "P054_classic_end_off_m1" "pcap_checked.aln" "pcap_scan_classic_loop_and_valid_iff_universal"
+          "((>= cur end) (put-i64 meta 0 end))"
+          "((>= cur end) (put-i64 meta 0 (- end 1)))")
+    (list "P055_valid_p_allow_neg1" "pcap_checked.aln" "pcap_scan_classic_loop_and_valid_iff_universal"
+          "(> (pcap-validate buf off slen flags max-packets max-snaplen) 0)"
+          "(>= (pcap-validate buf off slen flags max-packets max-snaplen) -1)")
+    (list "P056_opt_hdr_lt8" "pcap_checked.aln" "pcapng_check_options_tlv_universal"
+          "(if (< (- opt-end p) 4)\n      -10"
+          "(if (< (- opt-end p) 8)\n      -10")
+    (list "P057_opt_eoo_len_le4" "pcap_checked.aln" "pcapng_check_options_tlv_universal"
+          "(= olen 0)"
+          "(<= olen 4)")
+    (list "P058_opt_eoo_trailing" "pcap_checked.aln" "pcapng_check_options_tlv_universal"
+          "(= (+ p 4) opt-end)"
+          "(<= (+ p 4) opt-end)")
+    (list "P059_opt_step_oob4" "pcap_checked.aln" "pcapng_check_options_tlv_universal"
+          "(> step (- opt-end p))"
+          "(> step (+ (- opt-end p) 4))")
+    (list "P060_opt_no_pad4" "pcap_checked.aln" "pcapng_check_options_tlv_universal"
+          "(let ((step (+ 4 (pad4 olen))))"
+          "(let ((step (+ 4 olen)))")
+    (list "P061_blk_limit_err9" "pcap_checked.aln" "pcapng_check_block_framing_universal"
+          "(if (< (- limit cur) 12)\n      -5"
+          "(if (< (- limit cur) 12)\n      -9")
+    (list "P062_blk_blen_lt8" "pcap_checked.aln" "pcapng_check_block_framing_universal"
+          "(< blen 12)"
+          "(< blen 8)")
+    (list "P063_blk_skip_align4" "pcap_checked.aln" "pcapng_check_block_framing_universal"
+          "(not (= (fxand blen 3) 0))"
+          "nil")
+    (list "P064_blk_blen_oob4" "pcap_checked.aln" "pcapng_check_block_framing_universal"
+          "(> blen (- limit cur))"
+          "(> blen (+ (- limit cur) 4))")
+    (list "P065_blk_skip_trail_len" "pcap_checked.aln" "pcapng_check_block_framing_universal"
+          "(not (= (get-u32 buf (+ cur (- blen 4)) be) blen))"
+          "nil")
+    (list "P066_shb_unspec_lo" "pcap_checked.aln" "pcapng_parse_shb_sec_len_universal"
+          "(and (= hi 4294967295) (= lo 4294967295))"
+          "(and (= hi 4294967295) (= lo 4294967294))")
+    (list "P067_shb_hi_ret_unspec" "pcap_checked.aln" "pcapng_parse_shb_sec_len_universal"
+          "((or (>= hi 2147483648) (> hi 268435455)) -7)"
+          "((or (>= hi 2147483648) (> hi 268435455)) -1)")
+    (list "P068_shb_seclen_align_drop" "pcap_checked.aln" "pcapng_parse_shb_sec_len_universal"
+          "(not (= (mod seclen 4) 0))"
+          "nil")
+    (list "P069_shb_seclen_oob4" "pcap_checked.aln" "pcapng_parse_shb_sec_len_universal"
+          "(> seclen avail-after)"
+          "(> seclen (+ avail-after 4))")
+    (list "P070_shb_ignore_flag1" "pcap_checked.aln" "pcapng_shb_entry_guards_universal"
+          "((not (flag-set? flags 1)) (meta-fail meta -2))"
+          "(nil (meta-fail meta -2))")
+    (list "P071_shb_slen_lt27" "pcap_checked.aln" "pcapng_shb_entry_guards_universal"
+          "((< slen 28) (meta-fail meta -2))"
+          "((< slen 27) (meta-fail meta -2))")
+    (list "P072_shb_le_bom_corrupt" "pcap_checked.aln" "pcapng_shb_entry_guards_universal"
+          "(= bom 1295788826)"
+          "(= bom 1295788827)")
+    (list "P073_shb_vmaj_2" "pcap_checked.aln" "pcapng_shb_entry_guards_universal"
+          "(not (= (get-u16 buf (+ off 12) be) 1))"
+          "(not (= (get-u16 buf (+ off 12) be) 2))")
+    (list "P074_shb_vmin_1" "pcap_checked.aln" "pcapng_shb_entry_guards_universal"
+          "(not (= (get-u16 buf (+ off 14) be) 0))"
+          "(not (= (get-u16 buf (+ off 14) be) 1))")
+    (list "P075_pcapng_allow_trailing" "pcap_checked.aln" "pcapng_trailing_bytes_and_nested_shb_universal"
+          "(if (and bounded (< sec-end end)) (meta-fail meta -11) (put-i64 meta 0 end))"
+          "(if nil (meta-fail meta -11) (put-i64 meta 0 end))")
+    (list "P076_pcapng_trailing_err5" "pcap_checked.aln" "pcapng_trailing_bytes_and_nested_shb_universal"
+          "(meta-fail meta -11)"
+          "(meta-fail meta -5)")
+    (list "P077_pcapng_nested_shb_err9" "pcap_checked.aln" "pcapng_trailing_bytes_and_nested_shb_universal"
+          "((= bt 168627466) (meta-fail meta -10))"
+          "((= bt 168627466) (meta-fail meta -9))")))
+
+;; Catalog D: PCAPNG IDB/EPB/SPB/Dispatch, Meta-Len, Encoder & Both Witnesses (23 mutants: P078..P100).
+(def- pcap-mutants-d () -> (list (list str))
+  (list
+    (list "P078_idb_blen_lt16" "pcap_checked.aln" "pcapng_check_idb_guards_universal"
+          "(< blen 20)"
+          "(< blen 16)")
+    (list "P079_idb_allow_resv" "pcap_checked.aln" "pcapng_check_idb_guards_universal"
+          "((not (= resv 0)) -9)"
+          "(nil -9)")
+    (list "P080_idb_snap_over1" "pcap_checked.aln" "pcapng_check_idb_guards_universal"
+          "((> snap max-snaplen) -9)"
+          "((> snap (+ max-snaplen 1)) -9)")
+    (list "P081_idb_eth_err9" "pcap_checked.aln" "pcapng_check_idb_guards_universal"
+          "((and (flag-set? flags 2) (not (= ltype 1))) -4)"
+          "((and (flag-set? flags 2) (not (= ltype 1))) -9)")
+    (list "P082_epb_blen_err5" "pcap_checked.aln" "pcapng_check_epb_guards_universal"
+          "(if (< blen 32)\n      -9"
+          "(if (< blen 32)\n      -5")
+    (list "P083_epb_cap_orig_p1" "pcap_checked.aln" "pcapng_check_epb_guards_universal"
+          "(> cap orig)"
+          "(> cap (+ orig 1))")
+    (list "P084_epb_per_idb_snap_drop" "pcap_checked.aln" "pcapng_check_epb_guards_universal"
+          "(and (> idb-snap 0) (> cap idb-snap))"
+          "nil")
+    (list "P085_epb_pad4_room28" "pcap_checked.aln" "pcapng_check_epb_guards_universal"
+          "(> (+ 32 pcap) blen)"
+          "(> (+ 28 pcap) blen)")
+    (list "P086_epb_skip_zero_pad" "pcap_checked.aln" "pcapng_check_epb_guards_universal"
+          "((not (zero-pad4-ok? buf (+ cur 28) cap)) -5)"
+          "(nil -5)")
+    (list "P087_spb_ignore_ftrunc" "pcap_checked.aln" "pcapng_check_spb_guards_universal"
+          "((and (< cap orig) (flag-set? flags 8)) -6)\n          ((not (zero-pad4-ok? buf (+ cur 12) cap)) -5)"
+          "(nil -6)\n          ((not (zero-pad4-ok? buf (+ cur 12) cap)) -5)")
+    (list "P088_spb_allow_oversized" "pcap_checked.aln" "pcapng_check_spb_guards_universal"
+          "((or (> cap max-snaplen) (not (= (+ 16 pcap) blen))) -9)"
+          "((or (> cap max-snaplen) (> (+ 16 pcap) blen)) -9)")
+    (list "P089_spb_ignore_idb0_snap" "pcap_checked.aln" "pcapng_check_spb_guards_universal"
+          "(cap\n               (cond\n                 ((= idb0-snap 0) orig)\n                 ((< orig idb0-snap) orig)\n                 (t idb0-snap)))"
+          "(cap orig)")
+    (list "P090_idb_table_cap_drop" "pcap_checked.aln" "pcapng_step_block_dispatch_and_aux_universal"
+          "(if (>= (+ 10 idb-cnt) (i64-vec-len meta))\n               (meta-fail meta -10)"
+          "(if nil\n               (meta-fail meta -10)")
+    (list "P091_isb_iid_check_drop" "pcap_checked.aln" "pcapng_check_isb_and_zero_pad4_universal"
+          "((or (< idb-cnt 1) (>= (get-u32 buf (+ cur 8) be) idb-cnt)) -10)"
+          "((< idb-cnt 1) -10)")
+    (list "P092_short_meta_replaces_len" "pcap_checked.aln" "pcap_validate_into_meta_len_preserved_universal"
+          "(clear-short-meta meta)"
+          "(pcap-meta-new)")
+    (list "P093_enc_size_39" "pcap_checked.aln" "pcap_encode_classic_size_and_check_universal"
+          "(if (or (< pay-len 0) (> pay-len (- (max-fixnum) 40))) -12 (+ 40 pay-len))"
+          "(if (or (< pay-len 0) (> pay-len (- (max-fixnum) 40))) -12 (+ 39 pay-len))")
+    (list "P094_enc_chk_usec_gt" "pcap_checked.aln" "pcap_encode_classic_size_and_check_universal"
+          "(>= ts-usec 1000000)"
+          "(> ts-usec 1000000)")
+    (list "P095_enc_chk_dst_39" "pcap_checked.aln" "pcap_encode_classic_size_and_check_universal"
+          "((< (- dst-len wp) (+ 40 pay-len)) -12)"
+          "((< (- dst-len wp) (+ 39 pay-len)) -12)")
+    (list "P096_enc_into_clobber_err" "pcap_checked.aln" "pcap_encode_classic_into_fail_and_canary_universal"
+          "payload pay-off pay-len (u8-vec-len dst) wp)\n               40))\n      dst"
+          "payload pay-off pay-len (u8-vec-len dst) wp)\n               40))\n      (put-u8 dst wp 0)")
+    (list "P097_enc_copy_drop_payoff" "pcap_checked.aln" "pcap_encode_classic_into_fail_and_canary_universal"
+          "(copy-span-loop d5 (+ wp 40) payload pay-off 0 pay-len)"
+          "(copy-span-loop d5 (+ wp 40) payload 0 0 pay-len)")
+    (list "P098_classic_le_us_flip_be" "pcap_checked.aln" "pcap_encode_classic_roundtrip_universal"
+          "(validate-classic buf off slen nil 1 flags max-packets max-snaplen meta)"
+          "(validate-classic buf off slen t 1 flags max-packets max-snaplen meta)")
+    (list "P099_classic_ns_fseen_drop" "pcap_checked.aln" "pcap_classic_witness_be_ns_and_monotonic_end_to_end"
+          "(f0 (if (= fmt 2) 64 0))"
+          "(f0 (if (= fmt 2) 0 0))")
+    (list "P100_pcapng_bounded_fseen_drop" "pcap_checked.aln" "pcapng_witness_le_shb_idb_epb_spb_isb_end_to_end"
+          "(f0 (if bounded 32 0))"
+          "(f0 (if bounded 0 0))")))
+
+;; Full mutant catalog: 100 strictly non-equivalent, pairwise-distinct planted faults.
+(def- pcap-mutants () -> (list (list str))
+  (append (pcap-mutants-a) (append (pcap-mutants-b) (append (pcap-mutants-c) (pcap-mutants-d)))))
+
+(def- expected-mutant-count () -> i64 100)
+(def- expected-public-theorem-count () -> i64 26)
+
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+(def- find-dup-needle ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (id (car m))
+           (needle (nth 3 m)))
+      (if (not (null (get seen needle))) id (find-dup-needle (cdr ms) (put seen needle t))))))
+
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (tcnt (count-unique-targets ms (make-map) 0))
+        (texp (expected-public-theorem-count))
+        (dup-id (find-dup-id ms (make-map)))
+        (dup-ndl (find-dup-needle ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] pcap mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= tcnt texp))
+       (progn (print-err (cat "[FAIL] pcap mutants: expected " (str texp) " unique public theorems, found " (str tcnt))) nil))
+      ((fx> (len dup-id) 0)
+       (progn (print-err (cat "[FAIL] pcap mutants: duplicate mutant id " dup-id)) nil))
+      ((fx> (len dup-ndl) 0)
+       (progn (print-err (cat "[FAIL] pcap mutants: duplicate needle in mutant " dup-ndl)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] pcap mutants: target theorem not public in proof file: " miss)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "PCAP_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 6) 6 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean + AlienTypedPrelude.olean + unmutated PcapCheckedExtracted.olean
+;; and verify PcapCheckedProof.lean compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "PcapCheckedExtracted.olean")
+                                  "bench/verify/pcap_checked/PcapCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated PcapCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/pcap_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "pcap_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "pcap_checked.aln"))
+           (expanded (sh/path-join mdir "PcapCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "PcapCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "PcapCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "PcapCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (pcap-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "pcap-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated PcapCheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/pcap_checked/pcap_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "PcapCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/pcap_checked/PcapCheckedProof.lean")
+              (ms (pcap-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] pcap mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] pcap mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] pcap mutants: missing PcapCheckedExtracted in pcap_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] pcap mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production pcap mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))

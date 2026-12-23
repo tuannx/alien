@@ -1,0 +1,456 @@
+;;; tests/pcap_checked_test.aln -- Classic libpcap & PCAPNG Anti-CVE Checked Codec
+;;; Validator, Canonical LE Classic Encoder, 0xAA-Canary Non-Zero-wp Safety,
+;;; Zero-Alloc Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import pcap_checked :as pc)
+
+(def- max-fx () -> i64 1152921504606846975)
+
+(def- set-le16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255)))
+
+(def- set-be16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+
+(def- set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand v 255))
+        (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+(def- set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand (fxshr v 24) 255))
+        (fx+ p 1) (fxand (fxshr v 16) 255))
+      (fx+ p 2) (fxand (fxshr v 8) 255))
+    (fx+ p 3) (fxand v 255)))
+
+(def- set-u16 ((out !u8-vec) (p i64) (v i64) (be bool)) -> !u8-vec
+  (if be (set-be16 out p v) (set-le16 out p v)))
+
+(def- set-u32 ((out !u8-vec) (p i64) (v i64) (be bool)) -> !u8-vec
+  (if be (set-be32 out p v) (set-le32 out p v)))
+
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src (fx+ sp i))) dp src sp (fx+ i 1) n)))
+
+(def- clone-u8 ((src &u8-vec)) -> !u8-vec
+  (copy-bytes (u8-vec-make (u8-vec-len src) 0) 0 src 0 0 (u8-vec-len src)))
+
+(def- u8-span-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ao i)) (u8-vec-ref b (fx+ bo i)))) nil)
+    (t (u8-span-eq? a ao b bo (fx+ i 1) n))))
+
+(def- u8-all-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (u8-all-eq? v (fx+ i 1) end val))))
+
+(def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (i64-all-eq? v (fx+ i 1) n val))))
+
+(def- make-payload ((n i64) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= i n) dst (make-payload n (fx+ i 1) (u8-vec-set dst i (fxand (fx+ (fx* i 37) 11) 255)))))
+
+;; Build a classic libpcap 2.4 file with 2 packets (LE or BE, us or ns).
+(def- build-classic-2pkt ((be bool) (ns bool) (snaplen i64) (linktype i64)
+                          (s1 i64) (u1 i64) (i1 i64) (o1 i64)
+                          (s2 i64) (u2 i64) (i2 i64) (o2 i64)) -> !u8-vec
+  (let* ((total (fx+ (fx+ 24 (fx+ 16 i1)) (fx+ 16 i2)))
+         (magic (if ns 2712812621 2712847316))
+         ((b0 !u8-vec) (u8-vec-make total 0))
+         ((b1 !u8-vec) (set-u32 b0 0 magic be))
+         ((b2 !u8-vec) (set-u16 (set-u16 b1 4 2 be) 6 4 be))
+         ((b3 !u8-vec) (set-u32 (set-u32 b2 16 snaplen be) 20 linktype be))
+         ((b4 !u8-vec) (set-u32 (set-u32 (set-u32 (set-u32 b3 24 s1 be) 28 u1 be) 32 i1 be) 36 o1 be))
+         (p2 (fx+ 40 i1)))
+    (set-u32 (set-u32 (set-u32 (set-u32 b4 p2 s2 be) (fx+ p2 4) u2 be) (fx+ p2 8) i2 be) (fx+ p2 12) o2 be)))
+
+;; Write a PCAPNG SHB at offset p with optional 8-byte option (if with-opt) and section_length (hi, lo).
+(def- write-shb ((dst !u8-vec) (p i64) (be bool) (shb-len i64) (hi i64) (lo i64)) -> !u8-vec
+  (let* (((d1 !u8-vec) (set-u32 (set-u32 dst p 168627466 be) (fx+ p 4) shb-len be))
+         ((d2 !u8-vec) (set-u32 d1 (fx+ p 8) 439041101 be))
+         ((d3 !u8-vec) (set-u16 (set-u16 d2 (fx+ p 12) 1 be) (fx+ p 14) 0 be))
+         ((d4 !u8-vec) (if be
+                         (set-be32 (set-be32 d3 (fx+ p 16) hi) (fx+ p 20) lo)
+                         (set-le32 (set-le32 d3 (fx+ p 16) lo) (fx+ p 20) hi))))
+    (set-u32 d4 (fx+ p (fx- shb-len 4)) shb-len be)))
+
+;; Write a PCAPNG IDB (20B base + extra-opt bytes) at offset p.
+(def- write-idb ((dst !u8-vec) (p i64) (be bool) (blen i64) (ltype i64) (snap i64)) -> !u8-vec
+  (let* (((d1 !u8-vec) (set-u32 (set-u32 dst p 1 be) (fx+ p 4) blen be))
+         ((d2 !u8-vec) (set-u16 (set-u16 d1 (fx+ p 8) ltype be) (fx+ p 10) 0 be))
+         ((d3 !u8-vec) (set-u32 d2 (fx+ p 12) snap be)))
+    (set-u32 d3 (fx+ p (fx- blen 4)) blen be)))
+
+;; Write a PCAPNG EPB at offset p.
+(def- write-epb ((dst !u8-vec) (p i64) (be bool) (blen i64) (iid i64) (cap i64) (orig i64)) -> !u8-vec
+  (let* (((d1 !u8-vec) (set-u32 (set-u32 dst p 6 be) (fx+ p 4) blen be))
+         ((d2 !u8-vec) (set-u32 d1 (fx+ p 8) iid be))
+         ((d3 !u8-vec) (set-u32 (set-u32 d2 (fx+ p 20) cap be) (fx+ p 24) orig be)))
+    (set-u32 d3 (fx+ p (fx- blen 4)) blen be)))
+
+;; Write a PCAPNG SPB at offset p.
+(def- write-spb ((dst !u8-vec) (p i64) (be bool) (blen i64) (orig i64)) -> !u8-vec
+  (let* (((d1 !u8-vec) (set-u32 (set-u32 dst p 3 be) (fx+ p 4) blen be))
+         ((d2 !u8-vec) (set-u32 d1 (fx+ p 8) orig be)))
+    (set-u32 d2 (fx+ p (fx- blen 4)) blen be)))
+
+;; Write a PCAPNG ISB (24B base + optional options) at offset p.
+(def- write-isb ((dst !u8-vec) (p i64) (be bool) (blen i64) (iid i64)) -> !u8-vec
+  (let* (((d1 !u8-vec) (set-u32 (set-u32 dst p 5 be) (fx+ p 4) blen be))
+         ((d2 !u8-vec) (set-u32 d1 (fx+ p 8) iid be)))
+    (set-u32 d2 (fx+ p (fx- blen 4)) blen be)))
+
+;; Build a rich valid PCAPNG LE stream: SHB(40B w/ opt+endofopt) + IDB(28B w/ opt) + EPB(48B, cap=5, pad=8, opt=8B) + SPB(24B, orig=8) + ISB(32B, iid=0, opt=8B) = 172B.
+(def- build-pcapng-rich-le () -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 172 0))
+         ;; SHB @0..40: section_length=-1, opt(code=1,len=3,pad4=4 -> 8B) @24..32, endofopt(0,0) @32..36
+         ((b1 !u8-vec) (write-shb b0 0 nil 40 4294967295 4294967295))
+         ((b2 !u8-vec) (set-le16 (set-le16 b1 24 1) 26 3))
+         ((b3 !u8-vec) (set-le16 (set-le16 b2 32 0) 34 0))
+         ;; IDB @40..68 (28B): linktype=1, snap=65535, opt(code=2,len=4 -> 8B) @56..64
+         ((b4 !u8-vec) (write-idb b3 40 nil 28 1 65535))
+         ((b5 !u8-vec) (set-le16 (set-le16 b4 56 2) 58 4))
+         ;; EPB @68..116 (48B): iid=0, cap=5, orig=10 (truncated!), pad4(5)=8, opt(code=1,len=1,pad4=4 -> 8B) @104..112
+         ((b6 !u8-vec) (write-epb b5 68 nil 48 0 5 10))
+         ((b7 !u8-vec) (set-le16 (set-le16 b6 104 1) 106 1))
+         ;; SPB @116..140 (24B): orig=8 -> cap=8, 16+8=24
+         ((b8 !u8-vec) (write-spb b7 116 nil 24 8))
+         ;; ISB @140..172 (32B): iid=0, opt(code=2,len=2,pad4=4 -> 8B) @160..168
+         ((b9 !u8-vec) (write-isb b8 140 nil 32 0)))
+    (set-le16 (set-le16 b9 160 2) 162 2)))
+
+;; Build a bounded PCAPNG BE stream: SHB(28B, section_length=60) + IDB(20B) + EPB(40B, cap=6, orig=6) = 88B.
+(def- build-pcapng-be-bounded () -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 88 0))
+         ((b1 !u8-vec) (write-shb b0 0 t 28 0 60))
+         ((b2 !u8-vec) (write-idb b1 28 t 20 1 1500)))
+    (write-epb b2 48 t 40 0 6 6)))
+
+;; Verify undersized meta lengths 0..9 filled with 777 are cleared to -1 while pcap-meta-rc returns -1.
+(def- check-short-meta-loop ((n i64) (buf &u8-vec)) -> bool
+  (if (fx>= n 10)
+    t
+    (let* (((m0 !i64-vec) (pc/pcap-validate-into buf 0 (u8-vec-len buf) 0 100 65535 (i64-vec-make n 777)))
+           (ok (and (fx= (i64-vec-len m0) n)
+                    (fx= (pc/pcap-meta-rc m0) -1)
+                    (i64-all-eq? m0 0 n -1))))
+      (and ok (check-short-meta-loop (fx+ n 1) buf)))))
+
+;; 1. Test flag constants, error messages, and valid classic LE/BE + us/ns + PCAPNG LE/BE captures.
+(def- test-valid-classic-and-pcapng () -> bool
+  (let* ((c-us-le (build-classic-2pkt nil nil 65535 1 100 500 10 10 100 500 12 20))
+         (c-us-be (build-classic-2pkt t nil 65535 1 100 500 10 10 101 0 12 12))
+         (c-ns-le (build-classic-2pkt nil t 65535 1 200 999999999 4 4 201 0 4 4))
+         (c-ns-be (build-classic-2pkt t t 65535 101 300 123456789 8 8 300 123456790 8 8))
+         ((c-empty !u8-vec) (u8-vec-make 24 0))
+         ((c-e1 !u8-vec) (set-le32 (set-le16 (set-le16 (set-le32 c-empty 0 2712847316) 4 2) 6 4) 16 65535))
+         ((c-e2 !u8-vec) (set-le32 c-e1 20 1))
+         (ng-le (build-pcapng-rich-le))
+         (ng-be (build-pcapng-be-bounded))
+         ((m !i64-vec) (pc/pcap-meta-new))
+         ((m1 !i64-vec) (pc/pcap-validate-into c-us-le 0 (u8-vec-len c-us-le) 7 100 65535 m))
+         (ok-us-le (and (fx= (pc/pcap-meta-rc m1) 78) (fx= (i64-vec-ref m1 1) 1)
+                        (fx= (i64-vec-ref m1 2) 0) (fx= (i64-vec-ref m1 3) 1)
+                        (fx= (i64-vec-ref m1 4) 65535) (fx= (i64-vec-ref m1 5) 2)
+                        (fx= (i64-vec-ref m1 6) 22) (fx= (i64-vec-ref m1 7) 0)
+                        (fx= (i64-vec-ref m1 8) 1) (fx= (i64-vec-ref m1 9) 1)))
+         ((m2 !i64-vec) (pc/pcap-validate-into c-us-be 0 (u8-vec-len c-us-be) 15 100 65535 m1))
+         (ok-us-be (and (fx= (pc/pcap-meta-rc m2) 78) (fx= (i64-vec-ref m2 1) 1)
+                        (fx= (i64-vec-ref m2 2) 1) (fx= (i64-vec-ref m2 5) 2)
+                        (fx= (i64-vec-ref m2 8) 0) (fx= (i64-vec-ref m2 9) 128)))
+         ((m3 !i64-vec) (pc/pcap-validate-into c-ns-le 0 (u8-vec-len c-ns-le) 15 100 65535 m2))
+         (ok-ns-le (and (fx= (pc/pcap-meta-rc m3) 64) (fx= (i64-vec-ref m3 1) 2)
+                        (fx= (i64-vec-ref m3 2) 0) (fx= (i64-vec-ref m3 9) 64)))
+         ((m4 !i64-vec) (pc/pcap-validate-into c-ns-be 0 (u8-vec-len c-ns-be) 12 100 65535 m3))
+         (ok-ns-be (and (fx= (pc/pcap-meta-rc m4) 72) (fx= (i64-vec-ref m4 1) 2)
+                        (fx= (i64-vec-ref m4 2) 1) (fx= (i64-vec-ref m4 3) 101)
+                        (fx= (i64-vec-ref m4 9) 192)))
+         ((m5 !i64-vec) (pc/pcap-validate-into ng-le 0 172 7 100 65535 m4))
+         (ok-ng-le (and (fx= (pc/pcap-meta-rc m5) 172) (fx= (i64-vec-ref m5 1) 3)
+                        (fx= (i64-vec-ref m5 2) 0) (fx= (i64-vec-ref m5 3) 1)
+                        (fx= (i64-vec-ref m5 4) 65535) (fx= (i64-vec-ref m5 5) 2)
+                        (fx= (i64-vec-ref m5 6) 13) (fx= (i64-vec-ref m5 7) 1)
+                        (fx= (i64-vec-ref m5 8) 1) (fx= (i64-vec-ref m5 9) 31)))
+         ((m6 !i64-vec) (pc/pcap-validate-into ng-be 0 88 15 100 65535 m5))
+         (ok-ng-be (and (fx= (pc/pcap-meta-rc m6) 88) (fx= (i64-vec-ref m6 1) 3)
+                        (fx= (i64-vec-ref m6 2) 1) (fx= (i64-vec-ref m6 3) 1)
+                        (fx= (i64-vec-ref m6 4) 1500) (fx= (i64-vec-ref m6 5) 1)
+                        (fx= (i64-vec-ref m6 6) 6) (fx= (i64-vec-ref m6 7) 1)
+                        (fx= (i64-vec-ref m6 8) 0) (fx= (i64-vec-ref m6 9) 166))))
+    (and
+      (fx= (pc/PCAP-FLAG-ALLOW-PCAPNG) 1)
+      (fx= (pc/PCAP-FLAG-REQUIRE-ETHERNET) 2)
+      (fx= (pc/PCAP-FLAG-REQUIRE-MONOTONIC-TS) 4)
+      (fx= (pc/PCAP-FLAG-FORBID-TRUNCATED) 8)
+      (pc/pcap-flags-valid? 0) (pc/pcap-flags-valid? 15)
+      (not (pc/pcap-flags-valid? -1)) (not (pc/pcap-flags-valid? 16))
+      (> (len (pc/pcap-err-msg -1)) 0) (> (len (pc/pcap-err-msg -12)) 0) (> (len (pc/pcap-err-msg -99)) 0)
+      ok-us-le ok-us-be ok-ns-le ok-ns-be ok-ng-le ok-ng-be
+      (fx= (pc/pcap-validate c-e2 0 24 15 100 65535) 24)
+      (pc/pcap-valid? c-e2 0 24 15 100 65535)
+      ;; MAX_FIXNUM caps pass without 61-bit overflow!
+      (fx= (pc/pcap-validate c-us-le 0 (u8-vec-len c-us-le) 7 (max-fx) (max-fx)) 78)
+      (fx= (pc/pcap-validate ng-le 0 172 7 (max-fx) (max-fx)) 172))))
+
+;; 2. Test error codes -1 through -8 (args, magic/header, version, snaplen/linktype, trunc, caps, ts, mono).
+(def- test-errors-1-to-8 () -> bool
+  (let* ((ok (build-classic-2pkt nil nil 1500 1 100 500 10 10 101 0 12 12))
+         (bad-magic (set-le32 (clone-u8 ok) 0 123456))
+         (bad-vmaj (set-le16 (clone-u8 ok) 4 3))
+         (bad-vmin (set-le16 (clone-u8 ok) 6 3))
+         (snap0 (set-le32 (clone-u8 ok) 16 0))
+         (snap-big (set-le32 (clone-u8 ok) 16 2000))
+         (non-eth (set-le32 (clone-u8 ok) 20 101))
+         (incl-gt-snap (set-le32 (set-le32 (clone-u8 ok) 16 8) 32 10))
+         (incl-gt-orig (set-le32 (clone-u8 ok) 36 9))
+         (trunc-pkt (set-le32 (clone-u8 ok) 36 20))
+         (bad-us (set-le32 (clone-u8 ok) 28 1000000))
+         (ns-ok (build-classic-2pkt nil t 1500 1 100 999999999 4 4 101 0 4 4))
+         (bad-ns (set-le32 (clone-u8 ns-ok) 28 1000000000))
+         (reg-sec (build-classic-2pkt nil nil 1500 1 100 500 4 4 99 999 4 4))
+         (reg-sub (build-classic-2pkt nil nil 1500 1 100 500 4 4 100 499 4 4))
+         (ng (build-pcapng-be-bounded))
+         (ng-bad-bom (set-be32 (clone-u8 ng) 8 111111))
+         (ng-bad-ver (set-be16 (clone-u8 ng) 12 2))
+         (ng-bad-tr (set-be32 (clone-u8 ng) 24 32))
+         (ng-neg-sec (write-shb (clone-u8 ng) 0 t 28 4294967295 4294967294))
+         (ng-unalign-sec (write-shb (clone-u8 ng) 0 t 28 0 61))
+         (ng-oob-sec (write-shb (clone-u8 ng) 0 t 28 0 64)))
+    (and
+      ;; -1 bad args/bounds/flags/caps/short-meta
+      (fx= (pc/pcap-validate ok -1 78 0 100 1500) -1)
+      (fx= (pc/pcap-validate ok 0 -1 0 100 1500) -1)
+      (fx= (pc/pcap-validate ok 1 78 0 100 1500) -1)
+      (fx= (pc/pcap-validate ok 0 78 -1 100 1500) -1)
+      (fx= (pc/pcap-validate ok 0 78 16 100 1500) -1)
+      (fx= (pc/pcap-validate ok 0 78 0 0 1500) -1)
+      (fx= (pc/pcap-validate ok 0 78 0 100 0) -1)
+      (check-short-meta-loop 0 ok)
+      ;; -2 unknown magic / truncated / PCAPNG disallowed / bad BOM
+      (fx= (pc/pcap-validate ok 0 23 0 100 1500) -2)
+      (fx= (pc/pcap-validate bad-magic 0 78 0 100 1500) -2)
+      (fx= (pc/pcap-validate ng 0 88 0 100 1500) -2)
+      (fx= (pc/pcap-validate ng 0 27 1 100 1500) -2)
+      (fx= (pc/pcap-validate ng-bad-bom 0 88 1 100 1500) -2)
+      ;; -3 unsupported version
+      (fx= (pc/pcap-validate bad-vmaj 0 78 0 100 1500) -3)
+      (fx= (pc/pcap-validate bad-vmin 0 78 0 100 1500) -3)
+      (fx= (pc/pcap-validate ng-bad-ver 0 88 1 100 1500) -3)
+      ;; -4 invalid snaplen or disallowed linktype
+      (fx= (pc/pcap-validate snap0 0 78 0 100 1500) -4)
+      (fx= (pc/pcap-validate snap-big 0 78 0 100 1500) -4)
+      (fx= (pc/pcap-validate non-eth 0 78 2 100 1500) -4)
+      (fx= (pc/pcap-validate non-eth 0 78 0 100 1500) 78)
+      ;; -5 truncated classic hdr/payload & PCAPNG trailer mismatch
+      (fx= (pc/pcap-validate ok 0 39 0 100 1500) -5)
+      (fx= (pc/pcap-validate ok 0 45 0 100 1500) -5)
+      (fx= (pc/pcap-validate ng-bad-tr 0 88 1 100 1500) -5)
+      ;; -6 packet cap / incl>snap / incl>orig / forbidden truncation
+      (fx= (pc/pcap-validate ok 0 78 0 1 1500) -6)
+      (fx= (pc/pcap-validate incl-gt-snap 0 78 0 100 1500) -6)
+      (fx= (pc/pcap-validate incl-gt-orig 0 78 0 100 1500) -6)
+      (fx= (pc/pcap-validate trunc-pkt 0 78 8 100 1500) -6)
+      (fx= (pc/pcap-validate trunc-pkt 0 78 0 100 1500) 78)
+      ;; -7 invalid sub-second ts & PCAPNG section_length
+      (fx= (pc/pcap-validate bad-us 0 78 0 100 1500) -7)
+      (fx= (pc/pcap-validate bad-ns 0 64 0 100 1500) -7)
+      (fx= (pc/pcap-validate ng-neg-sec 0 88 1 100 1500) -7)
+      (fx= (pc/pcap-validate ng-unalign-sec 0 88 1 100 1500) -7)
+      (fx= (pc/pcap-validate ng-oob-sec 0 88 1 100 1500) -7)
+      ;; -8 timestamp regression under REQUIRE-MONOTONIC-TS
+      (fx= (pc/pcap-validate reg-sec 0 64 4 100 1500) -8)
+      (fx= (pc/pcap-validate reg-sub 0 64 4 100 1500) -8)
+      (fx= (pc/pcap-validate reg-sec 0 64 0 100 1500) 64))))
+
+;; 3. Test error codes -9, -10, -11 (PCAPNG IDB/EPB/SPB/ISB, obsolete PB 0x02, per-IDB snaps, snaplen==0, zero padding).
+(def- test-errors-9-to-11 () -> bool
+  (let* ((ng-le (build-pcapng-rich-le))
+         (ng-be (build-pcapng-be-bounded))
+         ;; -4 on IDB non-Ethernet under REQUIRE-ETHERNET
+         (idb-non-eth (set-be16 (clone-u8 ng-be) 36 101))
+         ;; -9: IDB reserved != 0, IDB snaplen > max-snaplen; IDB snaplen == 0 is spec-unlimited!
+         (idb-resv (set-be16 (clone-u8 ng-be) 38 1))
+         (idb-snap0 (set-be32 (clone-u8 ng-be) 40 0))
+         ;; -9: EPB interface_id >= idb_count, cap > orig, cap > snaplen, pad4 overflow
+         (epb-bad-iid (set-be32 (clone-u8 ng-be) 56 1))
+         (epb-cap-gt-orig (set-be32 (clone-u8 ng-be) 68 7))
+         (epb-pad-oob (set-be32 (set-be32 (clone-u8 ng-be) 68 9) 72 9))
+         ;; -9: SPB wrong block len (orig=9 -> cap=9, pad4=12, 16+12=28 != 24)
+         (spb-bad-len (set-le32 (clone-u8 ng-le) 124 9))
+         ;; -9: SPB before any IDB (SHB 28B + SPB 20B)
+         ((spb-no-idb0 !u8-vec) (write-shb (u8-vec-make 48 0) 0 nil 28 4294967295 4294967295))
+         (spb-no-idb (write-spb spb-no-idb0 28 nil 20 4))
+         ;; -10: nested SHB (replace ISB @140 with SHB type 0x0A0D0D0A)
+         (nested-shb (set-le32 (clone-u8 ng-le) 140 168627466))
+         ;; -10: obsolete Packet Block 0x00000002 (replace ISB @140 with bt=2)
+         (obsolete-pb (set-le32 (clone-u8 ng-le) 140 2))
+         ;; -10: malformed options TLV in SHB (opt_code=0, opt_len=4), IDB (opt_len OOB), EPB (trailing after endofopt), ISB (opt_len OOB)
+         (shb-bad-eoo (set-le16 (clone-u8 ng-le) 34 4))
+         (idb-opt-oob (set-le16 (clone-u8 ng-le) 58 8))
+         (epb-opt-trail (set-le16 (set-le16 (clone-u8 ng-le) 104 0) 106 0))
+         (isb-opt-oob (set-le16 (clone-u8 ng-le) 162 8))
+         ;; -10: ISB invalid interface_id (iid=1 when idb_count=1) & ISB before any IDB
+         (isb-bad-iid (set-le32 (clone-u8 ng-le) 148 1))
+         ((isb-no-idb0 !u8-vec) (write-shb (u8-vec-make 52 0) 0 nil 28 4294967295 4294967295))
+         (isb-no-idb (write-isb isb-no-idb0 28 nil 24 0))
+         ;; -5: truncated ISB (16B < 24B)
+         ((isb-trunc0 !u8-vec) (write-shb (u8-vec-make 64 0) 0 nil 28 4294967295 4294967295))
+         ((isb-trunc1 !u8-vec) (write-idb isb-trunc0 28 nil 20 1 65535))
+         ((isb-trunc2 !u8-vec) (set-le32 (set-le32 isb-trunc1 48 5) 52 16))
+         (isb-trunc (set-le32 isb-trunc2 60 16))
+         ;; -10: nonzero option alignment padding byte (SHB opt @24 has olen=3 -> pad byte at 31)
+         (opt-nz-pad (u8-vec-set (clone-u8 ng-le) 31 1))
+         ;; -5: nonzero EPB packet alignment padding byte (EPB @68 has cap=5 -> data @96..100, pad @101..103)
+         (epb-nz-pad (u8-vec-set (clone-u8 ng-le) 101 1))
+         ;; -5: nonzero SPB packet alignment padding byte (SHB 28 + IDB 20 + SPB 24 with orig=5 -> data @60..64, pad @65..67)
+         ((spb-pad0 !u8-vec) (write-shb (u8-vec-make 72 0) 0 nil 28 4294967295 4294967295))
+         ((spb-pad1 !u8-vec) (write-idb spb-pad0 28 nil 20 1 65535))
+         (spb-pad-ok (write-spb spb-pad1 48 nil 24 5))
+         (spb-nz-pad (u8-vec-set (clone-u8 spb-pad-ok) 65 255))
+         ;; -11: trailing garbage after bounded section_length (append 4 bytes to 88B bounded BE stream)
+         ((ng-trail !u8-vec) (copy-bytes (u8-vec-make 92 0) 0 ng-be 0 0 88)))
+    (and
+      (fx= (pc/pcap-validate idb-non-eth 0 88 3 100 1500) -4)
+      (fx= (pc/pcap-validate idb-resv 0 88 1 100 1500) -9)
+      ;; IDB snaplen == 0 is spec-unlimited, bounded by caller max-snaplen!
+      (fx= (pc/pcap-validate idb-snap0 0 88 1 100 1500) 88)
+      (fx= (pc/pcap-validate idb-snap0 0 88 1 100 5) -9)
+      (fx= (pc/pcap-validate ng-be 0 88 1 100 1499) -9)
+      (fx= (pc/pcap-validate epb-bad-iid 0 88 1 100 1500) -9)
+      (fx= (pc/pcap-validate epb-cap-gt-orig 0 88 1 100 1500) -9)
+      (fx= (pc/pcap-validate epb-pad-oob 0 88 1 100 1500) -9)
+      (fx= (pc/pcap-validate spb-bad-len 0 172 1 100 65535) -9)
+      (fx= (pc/pcap-validate spb-no-idb 0 48 1 100 65535) -9)
+      ;; -6 in PCAPNG
+      (fx= (pc/pcap-validate ng-le 0 172 1 1 65535) -6)
+      (fx= (pc/pcap-validate ng-le 0 172 9 100 65535) -6)
+      ;; -10 nested SHB, obsolete PB 0x02, ISB errors & options TLV
+      (fx= (pc/pcap-validate nested-shb 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate obsolete-pb 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate shb-bad-eoo 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate idb-opt-oob 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate epb-opt-trail 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate isb-opt-oob 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate isb-bad-iid 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate isb-no-idb 0 52 1 100 65535) -10)
+      (fx= (pc/pcap-validate isb-trunc 0 64 1 100 65535) -5)
+      ;; Zero alignment padding enforcement
+      (fx= (pc/pcap-validate opt-nz-pad 0 172 1 100 65535) -10)
+      (fx= (pc/pcap-validate epb-nz-pad 0 172 1 100 65535) -5)
+      (fx= (pc/pcap-validate spb-pad-ok 0 72 1 100 65535) 72)
+      (fx= (pc/pcap-validate spb-nz-pad 0 72 1 100 65535) -5)
+      ;; -11 trailing bytes past bounded section_length
+      (fx= (pc/pcap-validate ng-trail 0 92 1 100 1500) -11))))
+
+;; 3b. Test O(1) per-interface IDB snaplen table (EPB + SPB), IDB table cap, IDB snaplen==0,
+;; and classic Ethernet+FCS strict linktype == 1 policy.
+(def- test-multi-idb-and-policy () -> bool
+  (let* (;; Counterexample 1: IDB0 snaplen=80, IDB1 snaplen=16; 60B EPB on iid=0 OK, iid=1 MUST FAIL (-9)!
+         ((cx1-0 !u8-vec) (write-shb (u8-vec-make 160 0) 0 nil 28 4294967295 4294967295))
+         ((cx1-1 !u8-vec) (write-idb cx1-0 28 nil 20 1 80))
+         ((cx1-2 !u8-vec) (write-idb cx1-1 48 nil 20 1 16))
+         (cx1-ok (write-epb (clone-u8 cx1-2) 68 nil 92 0 60 60))
+         (cx1-bad (write-epb (clone-u8 cx1-2) 68 nil 92 1 60 60))
+         ;; Counterexample 2: IDB0 snaplen=64, IDB1 snaplen=65535:
+         ;;   - 100B EPB on iid=0 MUST FAIL (-9), on iid=1 PASSES
+         ;;   - SPB (orig=100, cap=64, blen=80) PASSES, SPB (orig=100, blen=116) MUST FAIL (-9)
+         ((cx2-0 !u8-vec) (write-shb (u8-vec-make 200 0) 0 nil 28 4294967295 4294967295))
+         ((cx2-1 !u8-vec) (write-idb cx2-0 28 nil 20 1 64))
+         ((cx2-2 !u8-vec) (write-idb cx2-1 48 nil 20 1 65535))
+         (cx2-epb0-bad (write-epb (clone-u8 cx2-2) 68 nil 132 0 100 100))
+         (cx2-epb1-ok (write-epb (clone-u8 cx2-2) 68 nil 132 1 100 100))
+         ((cx2-spb-ok0 !u8-vec) (copy-bytes (u8-vec-make 148 0) 0 cx2-2 0 0 68))
+         (cx2-spb-ok (write-spb cx2-spb-ok0 68 nil 80 100))
+         ((cx2-spb-bad0 !u8-vec) (copy-bytes (u8-vec-make 184 0) 0 cx2-2 0 0 68))
+         (cx2-spb-bad (write-spb cx2-spb-bad0 68 nil 116 100))
+         ;; IDB table cap exceeded (-10) with custom-sized meta (pcap-meta-new-with-idbs)
+         ((m-1idb !i64-vec) (pc/pcap-validate-into cx1-ok 0 160 1 100 65535 (pc/pcap-meta-new-with-idbs 1)))
+         ((m-2idb !i64-vec) (pc/pcap-validate-into cx1-ok 0 160 1 100 65535 (pc/pcap-meta-new-with-idbs 2)))
+         ;; IDB0 snaplen=0 (unlimited) + SPB orig=100, blen=116
+         ((s0-0 !u8-vec) (write-shb (u8-vec-make 164 0) 0 nil 28 4294967295 4294967295))
+         ((s0-1 !u8-vec) (write-idb s0-0 28 nil 20 1 0))
+         (s0-spb (write-spb s0-1 48 nil 116 100))
+         ;; Classic Ethernet with FCS upper bits (0x10000001 = 268435457):
+         ;; rejected (-4) under strict PCAP-FLAG-REQUIRE-ETHERNET (flags=2), accepted under flags=0!
+         (eth-fcs (build-classic-2pkt nil nil 1500 268435457 100 0 10 10 101 0 10 10)))
+    (and
+      (fx= (pc/pcap-validate cx1-ok 0 160 1 100 65535) 160)
+      (fx= (pc/pcap-validate cx1-bad 0 160 1 100 65535) -9)
+      (fx= (pc/pcap-validate cx2-epb0-bad 0 200 1 100 65535) -9)
+      (fx= (pc/pcap-validate cx2-epb1-ok 0 200 1 100 65535) 200)
+      (fx= (pc/pcap-validate cx2-spb-ok 0 148 1 100 65535) 148)
+      (fx= (pc/pcap-validate cx2-spb-ok 0 148 9 100 65535) -6)
+      (fx= (pc/pcap-validate cx2-spb-bad 0 184 1 100 65535) -9)
+      (fx= (pc/pcap-meta-rc m-1idb) -10)
+      (fx= (pc/pcap-meta-rc m-2idb) 160)
+      (fx= (pc/pcap-validate s0-spb 0 164 1 100 1500) 164)
+      (fx= (pc/pcap-validate s0-spb 0 164 1 100 99) -9)
+      (fx= (pc/pcap-validate eth-fcs 0 76 2 100 1500) -4)
+      (fx= (pc/pcap-validate eth-fcs 0 76 0 100 1500) 76))))
+
+;; 4. Test encoder (-12, -1), 0xAA canary non-zero-wp safety, payload byte verification & roundtrip.
+(def- test-encoder-and-canary () -> bool
+  (let* ((pay (make-payload 80 0 (u8-vec-make 80 0)))
+         ;; Encode 60 bytes from pay[5..65) at wp=17 into 140-byte 0xAA canary buffer (out_len=100 -> [17..117))
+         ((dst0 !u8-vec) (u8-vec-make 140 170))
+         ((dst1 !u8-vec) (pc/pcap-encode-classic-into 1 65535 1700000000 123456 pay 5 60 dst0 17))
+         ;; Validate encoded slice at off=17, len=100 with ALL flags=15
+         ((m0 !i64-vec) (pc/pcap-validate-into dst1 17 100 15 10 65535 (pc/pcap-meta-new)))
+         (ok-val (and (fx= (pc/pcap-meta-rc m0) 117) (fx= (i64-vec-ref m0 1) 1)
+                      (fx= (i64-vec-ref m0 2) 0) (fx= (i64-vec-ref m0 3) 1)
+                      (fx= (i64-vec-ref m0 4) 65535) (fx= (i64-vec-ref m0 5) 1)
+                      (fx= (i64-vec-ref m0 6) 60) (fx= (i64-vec-ref m0 8) 0)))
+         ;; Verify 0xAA canaries outside [17..117) untouched AND payload bytes at [57..117) == pay[5..65)
+         (ok-canary (and (u8-all-eq? dst1 0 17 170)
+                         (u8-all-eq? dst1 117 140 170)
+                         (u8-span-eq? dst1 57 pay 5 0 60)))
+         ;; Error -12 leaves dst completely untouched (all 0xAA)
+         ((short-dst !u8-vec) (pc/pcap-encode-classic-into 1 65535 100 0 pay 0 60 (u8-vec-make 99 170) 0))
+         ((over-snap !u8-vec) (pc/pcap-encode-classic-into 1 50 100 0 pay 0 60 (u8-vec-make 120 170) 0))
+         ((bad-ts !u8-vec) (pc/pcap-encode-classic-into 1 65535 100 1000000 pay 0 60 (u8-vec-make 120 170) 0))
+         ;; Allocating convenience encoder
+         (enc (pc/pcap-encode-classic 1 65535 1700000000 123456 pay 5 60))
+         (enc-bad (pc/pcap-encode-classic 1 50 1700000000 123456 pay 5 60)))
+    (and
+      (fx= (pc/pcap-encode-classic-size 60) 100)
+      (fx= (pc/pcap-encode-classic-size -1) -12)
+      (fx= (pc/pcap-encode-classic-check 1 65535 100 0 pay 0 60 100 0) 100)
+      (fx= (pc/pcap-encode-classic-check 1 65535 100 0 pay 0 60 99 0) -12)
+      (fx= (pc/pcap-encode-classic-check 1 50 100 0 pay 0 60 120 0) -12)
+      (fx= (pc/pcap-encode-classic-check 1 65535 100 0 pay 0 -1 120 0) -12)
+      (fx= (pc/pcap-encode-classic-check 1 65535 100 1000000 pay 0 60 120 0) -1)
+      (fx= (pc/pcap-encode-classic-check 1 0 100 0 pay 0 0 120 0) -1)
+      ok-val ok-canary
+      (u8-all-eq? short-dst 0 99 170)
+      (u8-all-eq? over-snap 0 120 170)
+      (u8-all-eq? bad-ts 0 120 170)
+      (fx= (u8-vec-len enc) 100)
+      (u8-span-eq? enc 0 dst1 17 0 100)
+      (fx= (u8-vec-len enc-bad) 0))))
+
+(def main () -> str
+  (cond
+    ((not (test-valid-classic-and-pcapng)) (error "pcap_checked_test: valid classic/pcapng failed"))
+    ((not (test-errors-1-to-8)) (error "pcap_checked_test: errors -1..-8 failed"))
+    ((not (test-errors-9-to-11)) (error "pcap_checked_test: errors -9..-11 failed"))
+    ((not (test-multi-idb-and-policy)) (error "pcap_checked_test: multi-IDB & policy failed"))
+    ((not (test-encoder-and-canary)) (error "pcap_checked_test: encoder/canary failed"))
+    (t "PCAP_CHECKED_OK ALL_TESTS_PASSED")))
