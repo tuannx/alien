@@ -2843,3 +2843,150 @@
                (e (xav-amir-check-isr-edges insts (str (car f)) 0 0 imap llbls isr-set local-jtbls)))
           (if (not (null e)) e (xav-amir-check-isr-graph (cdr mir-fns) isr-set)))
         (xav-amir-check-isr-graph (cdr mir-fns) isr-set)))))
+
+;;; ============================================================================
+;;; Typed Alien-S Cross-Module `extern-leaf` IR-Verifier Allowlist Helpers
+;;; ============================================================================
+
+;; Extract optional `--allow-extern-leaf` map `{sym -> ngpr}` (`-1` when `:ngpr` omitted) from `rt-tbls`, or nil.
+(def xav-rt-ext-leaves ((rt-tbls any)) -> any
+  (cond
+    ((vecp rt-tbls) (if (fx> (vec-len rt-tbls) 29) (at rt-tbls 29) nil))
+    ((pairp rt-tbls)
+     (xav-list-fold (lambda (acc x) (if (and (pairp x) (eq (car x) 'allow-extern-leaf) (mapp (cdr x))) (cdr x) acc))
+       nil rt-tbls))
+    (t nil)))
+
+;; Attach `--allow-extern-leaf` map `{sym -> ngpr}` onto list `rt-tbls`.
+(def xav-rt-with-ext-leaves ((rt-tbls list) (ext-map map)) -> list
+  (if (or (null ext-map) (fx= (map-len ext-map) 0)) rt-tbls (append rt-tbls (list (cons 'allow-extern-leaf ext-map)))))
+
+;; Return true when `tgt` is in `rt-tbls`'s `--allow-extern-leaf` map (on a raw Alien-S dump).
+(def xav-rt-ext-leaf-p ((rt-tbls any) (tgt any)) -> bool
+  (let ((em (xav-rt-ext-leaves rt-tbls))) (and (stringp tgt) (mapp em) (has em tgt))))
+
+;; SysV AMD64 argument GPR bitmask for `ngpr` flattened integer args (`-1` defaults conservatively to all 6 `rdi..r9` = 966).
+(def- xav-x64-ngpr-mask ((ngpr i64)) -> i64
+  (cond
+    ((fx< ngpr 0) 966) ((fx= ngpr 0) 0) ((fx= ngpr 1) 128) ((fx= ngpr 2) 192)
+    ((fx= ngpr 3) 196) ((fx= ngpr 4) 198) ((fx= ngpr 5) 454) (t 966)))
+
+;; Argument GPR mask for x86-64 user/external callee `tgt` when absent from `amap`: exact SysV arg mask for allowlisted
+;; external leaves in raw `x64-alien-s` dumps, else conservative all-GPR mask `53199`.
+(def xav-rt-x64-ext-arg-mask (tgt (rt-tbls any)) -> i64
+  (let ((em (if (xav-rt-raw-s-p rt-tbls) (xav-rt-ext-leaves rt-tbls) nil)))
+    (if (and (stringp tgt) (mapp em) (has em tgt)) (xav-x64-ngpr-mask (xav-ext-val-ngpr (get em tgt))) 53199)))
+
+;; Seed x86-64 interproc `masks` with exact SysV arg GPR masks for allowlisted `extern-leaf`s (zero `r10` false positive).
+(def xav-x64-seed-ext-amasks (ext-m) -> xai-str-int-map
+  (if (or (not (mapp ext-m)) (fx= (map-len ext-m) 0))
+    (map)
+    (map-fold (lambda ((acc xai-str-int-map) (k str) (v i64)) -> xai-str-int-map (put acc k (xav-x64-ngpr-mask (xav-ext-val-ngpr v)))) (map) ext-m)))
+
+;; Seed AArch64 interproc `masks` with exact AAPCS64 arg GPR masks (`x0..x{min(ngpr,8)-1}`) for allowlisted `extern-leaf`s.
+(def xav-a64-seed-ext-amasks (ext-m) -> xai-str-int-map
+  (if (or (not (mapp ext-m)) (fx= (map-len ext-m) 0))
+    (map)
+    (map-fold (lambda ((acc xai-str-int-map) (k str) (v i64)) -> xai-str-int-map
+                (let* ((ng (xav-ext-val-ngpr v)) (n (cond ((fx< ng 0) 8) ((fx> ng 8) 8) (t ng))))
+                  (put acc k (if (fx<= n 0) 0 (fx- (fxshl 1 n) 1))))) (map) ext-m)))
+
+;; Seed AArch64 `t2-pm` with exact AAPCS64 argument GPR masks (`x0..x{min(ngpr,8)-1}`) for allowlisted `extern-leaf`s.
+(def xav-a64-seed-ext-t2-pm (t2-pm (rt-tbls any) s-sum) -> any
+  (let ((em (if (null s-sum) nil (xav-rt-ext-leaves rt-tbls))))
+    (if (or (null em) (fx= (map-len em) 0))
+      t2-pm
+      (map-fold (lambda ((acc map) (k str) (v i64)) -> map
+                  (let* ((ng (xav-ext-val-ngpr v)) (n (cond ((fx< ng 0) 8) ((fx> ng 8) 8) (t ng)))
+                         (m (if (fx<= n 0) 0 (fx- (fxshl 1 n) 1))))
+                    (if (has acc k) acc (put acc k m))))
+        (if (mapp t2-pm) t2-pm (map)) em))))
+
+;; Return `strict-noalloc` extended with allowlisted `extern-leaf` targets ONLY for verified raw `a64-alien-s` dumps.
+(def xav-rt-strict-noalloc-with-ext ((rt-tbls any) s-sum) -> xai-str-set
+  (let ((sn (xav-rt-strict-noalloc-set)) (em (if (null s-sum) nil (xav-rt-ext-leaves rt-tbls))))
+    (if (or (null em) (fx= (map-len em) 0))
+      sn
+      (map-fold (lambda ((acc xai-str-set) (k str) _v) -> xai-str-set (put acc k t)) sn em))))
+
+;; True when AArch64 `bl tgt` targets an allowlisted `extern-leaf` inside a verified raw `a64-alien-s` dump (inner `ctx[14]=s-sum`, `ctx[16]=ext-m`).
+(def xav-a64-ext-leaf-ok-p (tgt (ctx vec)) -> bool
+  (and (stringp tgt) (fx> (vec-len ctx) 16) (not (null (at ctx 14)))
+       (let ((em (at ctx 16))) (and (mapp em) (has em tgt)))))
+
+;; True when string `s` is a valid non-reserved C/linker identifier `[A-Za-z][A-Za-z0-9_]*`.
+(def- xav-ext-leaf-sym-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (byte s i)))
+      (if (if (fx= i 0)
+            (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)))
+            (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+        (xav-ext-leaf-sym-chars-p s (fx+ i 1) n) nil))))
+
+(def- xav-ext-leaf-sym-ok-p ((s str)) -> bool
+  (and (fx> (len s) 0) (xav-ext-leaf-sym-chars-p s 0 (len s))
+       (not (string-eq-at s 0 "rt_")) (not (string-eq-at s 0 "_"))
+       (not (string-eq-at s 0 "xa_")) (not (string-eq-at s 0 "m4b_"))
+       (not (string-eq-at s 0 "acr_")) (not (string-eq-at s 0 "xfn_"))
+       (not (string-eq-at s 0 "xfn:")) (not (string-eq-at s 0 "alien_"))
+       (not (string-eq-at s 0 "xbx_")) (not (string-eq-at s 0 "xjtbl_"))
+       (not (string-eq-at s 0 "xstr_")) (not (string-eq-at s 0 "xglb_"))
+       (not (string-eq-at s 0 "xpc_")) (not (string-eq-at s 0 "l_xa_"))
+       (not (equal s "main"))))
+
+;; Parse unsigned decimal integer in `[0, 16]` from `s[i..n)`, returning `-1` on invalid digit or out-of-range.
+(def- xav-ext-leaf-parse-ngpr ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i n) (if (and (fx>= acc 0) (fx<= acc 16)) acc -1))
+    (t (let ((c (byte s i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+             (if (fx> nv 16) -1 (xav-ext-leaf-parse-ngpr s (fx+ i 1) n nv)))
+           -1)))))
+
+;; Find first byte `b` in `s[i..n)`, or `-1`.
+(def- xav-ext-leaf-find-byte ((s str) (i i64) (n i64) (b i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (byte s i) b) i) (t (xav-ext-leaf-find-byte s (fx+ i 1) n b))))
+
+;; Parse one `sym[:ngpr[:gpr|fp|f32|f64]]` entry and insert packed value into `m`, returning `(cons t m')` or `(cons nil err)`.
+(def- xav-ext-leaf-add-one ((tok str) (m map)) -> (pair bool any)
+  (let* ((n (len tok)) (col (xav-ext-leaf-find-byte tok 0 n 58)))
+    (cond
+      ((fx= n 0) (cons nil "invalid --allow-extern-leaf: empty symbol entry"))
+      ((fx>= col 0)
+       (let* ((sym (sub tok 0 col))
+              (col2 (xav-ext-leaf-find-byte tok (fx+ col 1) n 58))
+              (ns (sub tok (fx+ col 1) (if (fx< col2 0) n col2)))
+              (rs (if (fx< col2 0) "" (sub tok (fx+ col2 1) n)))
+              (r-ok (or (fx< col2 0) (equal rs "gpr") (equal rs "fp") (equal rs "f32") (equal rs "f64")))
+              (fp-p (or (equal rs "fp") (equal rs "f32") (equal rs "f64"))))
+         (if (or (fx= (len ns) 0) (not r-ok) (not (xav-ext-leaf-sym-ok-p sym)))
+           (cons nil (cat "invalid --allow-extern-leaf entry: " tok))
+           (let ((ng (xav-ext-leaf-parse-ngpr ns 0 (len ns) 0)))
+             (cond
+               ((fx< ng 0) (cons nil (cat "invalid --allow-extern-leaf GPR count (expected 0..16): " tok)))
+               (t (let ((pv (xav-ext-val-pack ng fp-p)))
+                    (if (and (has m sym) (not (fx= (get m sym) pv)))
+                      (cons nil (cat "conflicting --allow-extern-leaf spec for: " sym))
+                      (cons t (put m sym pv))))))))))
+      ((not (xav-ext-leaf-sym-ok-p tok)) (cons nil (cat "invalid or reserved --allow-extern-leaf symbol: " tok)))
+      (t (let ((pv (xav-ext-val-pack -1 nil)))
+           (if (and (has m tok) (not (fx= (get m tok) pv)))
+             (cons nil (cat "conflicting --allow-extern-leaf entry for: " tok))
+             (cons t (put m tok pv))))))))
+
+;; Parse comma-separated `--allow-extern-leaf <sym[:ngpr],...>` list into `m`, failing closed on empty/bad/reserved entries.
+(def- xav-parse-allow-extern-loop ((s str) (i i64) (n i64) (m map)) -> (pair bool any)
+  (let* ((c (xav-ext-leaf-find-byte s i n 44))
+         (tok (sub s i (if (fx< c 0) n c)))
+         (r (xav-ext-leaf-add-one tok m)))
+    (cond
+      ((not (car r)) r)
+      ((fx< c 0) r)
+      (t (xav-parse-allow-extern-loop s (fx+ c 1) n (cdr r))))))
+
+(def xav-parse-allow-extern-leaf ((spec str) (cur any)) -> (pair bool any)
+  (if (or (not (stringp spec)) (fx= (len spec) 0))
+    (cons nil "missing or empty value for --allow-extern-leaf")
+    (xav-parse-allow-extern-loop spec 0 (len spec) (if (mapp cur) cur (map)))))

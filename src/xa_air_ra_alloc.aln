@@ -2408,9 +2408,10 @@
         t
         (xa-air-ra-blks-may-stage-p blks (fx+ i 1) n)))))
 
-;; Returns true if the MIR function contains ops that may stage through root-reserved areas.
+;; Returns true if the MIR function contains ops that may stage through GC root-reserved areas (always nil for Typed Alien-S leaves).
 (def- xa-air-ra-mfn-may-stage-p (mfn)
-  (let ((blks (vec-ref mfn 3))) (xa-air-ra-blks-may-stage-p blks 0 (vec-len blks))))
+  (if (xa-air-ra-s-leaf-p (vec-ref mfn 0) (vec-ref mfn 6)) nil
+    (let ((blks (vec-ref mfn 3))) (xa-air-ra-blks-may-stage-p blks 0 (vec-len blks)))))
 
 ;; True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
 (def- xa-air-ra-minsts-no-live-in-p (minsts i n defs)
@@ -2655,7 +2656,7 @@
            (or (and (equal (car args) (car a2)) (equal (nth 1 args) (nth 1 a2)))
                (and (equal (car args) (nth 1 a2)) (equal (nth 1 args) (car a2))))))))
 ;; Single-pass `!map` block+inst scanner for `xa-air-ra-remat-scan-blks` (zero persistent HAMT churn).
-(def- xa-air-ra-remat-scan-loop ((blocks vec) (b i64) (nb i64) (i i64) insts (ni i64) tname x64-p (defs !map) (bad !map))
+(def- xa-air-ra-remat-scan-loop ((blocks vec) (b i64) (nb i64) (i i64) insts (ni i64) tname x64-p s-leaf-p (defs !map) (bad !map))
   (cond
     ((fx< i ni)
      (let* ((ins (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))
@@ -2669,22 +2670,30 @@
             (fvars (if (null facts) nil (xa-air-ra-remat-fact-vars facts nil)))
             (pvars (if pinned (xa-air-ra-remat-arg-vars args nil) nil))
             ((bad1 !map) (if (and (null fvars) (null pvars)) bad (xa-air-ra-remat-mark-bad-u fvars pvars bad)))
+            (sym-def (cond
+                       ((not (and s-leaf-p x64-p (fx= c0 108) (pairp dsts) (null (cdr dsts)) (pairp args) (null (cdr args)))) nil)
+                       ((and (equal op "l.sym.addr") (eq (xa-air-v-op-tag (car args)) 'imm-sym)) ins)
+                       ((and (equal op "l.i64.to.ptr") (eq (xa-air-v-op-tag (car args)) 'var) (has defs (nth 1 (car args))))
+                        (let ((si (get defs (nth 1 (car args)))))
+                          (if (equal (str (xa-air-inst-op si)) "l.sym.addr")
+                            (xa-air-mk-inst dsts "l.sym.addr" (xa-air-inst-args si) nil nil nil) nil)))
+                       (t nil)))
             (cand (cond
                     ((fx= c0 104)
                      (and (equal op "h.const") (pairp dsts) (null (cdr dsts))
                           (let ((dt (nth 1 (car dsts)))) (if (stringp dt) (equal dt "val") (equal (str dt) "val")))
                           (pairp args) (null (cdr args)) (xa-air-ra-remat-imm-p (car args) tname)))
                     ((fx= c0 108)
-                     (or (xa-air-ra-remat-f64-p op dsts args tname) (xa-air-ra-remat-i64-p op dsts args tname)))
+                     (or (not (null sym-def)) (xa-air-ra-remat-f64-p op dsts args tname) (xa-air-ra-remat-i64-p op dsts args tname)))
                     (t nil)))
             (dn (if cand (car (car dsts)) nil))
             (dup (and cand (has defs dn))))
-       (xa-air-ra-remat-scan-loop blocks b nb (fx+ i 1) insts ni tname x64-p
-         (if (and cand (not dup)) (put defs dn ins) defs)
+       (xa-air-ra-remat-scan-loop blocks b nb (fx+ i 1) insts ni tname x64-p s-leaf-p
+         (if (and cand (not dup)) (put defs dn (if (not (null sym-def)) sym-def ins)) defs)
          (if dup (put bad1 dn t) bad1))))
     ((fx< b nb)
      (let ((is (vec-ref (vec-ref blocks b) 4)))
-       (xa-air-ra-remat-scan-loop blocks (fx+ b 1) nb 0 is (vec-len is) tname x64-p defs bad)))
+       (xa-air-ra-remat-scan-loop blocks (fx+ b 1) nb 0 is (vec-len is) tname x64-p s-leaf-p defs bad)))
     (t (list defs bad))))
 ;; Variable names mentioned by `len-of` facts.
 (def- xa-air-ra-remat-fact-vars (facts acc)
@@ -2703,7 +2712,7 @@
 (def xa-air-ra-remat-scan-blks (blocks (b i64) (nb i64) tname defs bad)
   (let (((d0 !map) (if (fx= (map-len defs) 0) (map) (xa-air-copy-to-umap (map-keys defs) defs (map))))
         ((b0 !map) (if (fx= (map-len bad) 0) (map) (xa-air-copy-to-umap (map-keys bad) bad (map)))))
-    (xa-air-ra-remat-scan-loop blocks b nb 0 nil 0 tname (equal tname "x86-64") d0 b0)))
+    (xa-air-ra-remat-scan-loop blocks b nb 0 nil 0 tname (equal tname "x86-64") nil d0 b0)))
 ;; Names of spilled vregs (stack-slot locations in `loc-map`) that are rematerializable constants.
 (def xa-air-ra-remat-spilled (vregs (i i64) (n i64) loc-map defs bad (acc !map)) -> map
   (if (fx>= i n)
@@ -2749,11 +2758,20 @@
     (t
      (let* ((vn (car vns))
             (ci (get defs vn))
-            (nn (xa-air-ra-remat-fresh vn 0 valtbl taken))
-            (clone (xa-air-mk-inst (list (list nn (nth 1 (car (xa-air-inst-dsts ci))))) (xa-air-inst-op ci)
-                     (xa-air-inst-args ci) (xa-air-inst-facts ci)
-                     (xa-air-inst-src ci) (xa-air-inst-attrs ci))))
-       (xa-air-ra-remat-clones (cdr vns) split defs valtbl (put taken nn t) (cons clone acc) (put cm vn nn))))))
+            (dty (nth 1 (car (xa-air-inst-dsts ci))))
+            (sym-ptr-p (and (equal (str (xa-air-inst-op ci)) "l.sym.addr") (equal (str dty) "ptr"))))
+       (if sym-ptr-p
+         (let* ((sn (xa-air-ra-remat-fresh (cat vn "_sa") 0 valtbl taken))
+                (t1 (put taken sn t))
+                (nn (xa-air-ra-remat-fresh vn 0 valtbl t1))
+                (c1 (xa-air-mk-inst (list (list sn "i64")) "l.sym.addr" (xa-air-inst-args ci) nil nil nil))
+                (c2 (xa-air-mk-inst (list (list nn "ptr")) "l.i64.to.ptr" (list (list 'var sn)) nil nil nil)))
+           (xa-air-ra-remat-clones (cdr vns) split defs valtbl (put t1 nn t) (cons c2 (cons c1 acc)) (put cm vn nn)))
+         (let* ((nn (xa-air-ra-remat-fresh vn 0 valtbl taken))
+                (clone (xa-air-mk-inst (list (list nn dty)) (xa-air-inst-op ci)
+                         (xa-air-inst-args ci) (xa-air-inst-facts ci)
+                         (xa-air-inst-src ci) (xa-air-inst-attrs ci))))
+           (xa-air-ra-remat-clones (cdr vns) split defs valtbl (put taken nn t) (cons clone acc) (put cm vn nn))))))))
 
 ;; Fresh clone name `vn_rmK` absent from the value table and from names already taken.
 (def- xa-air-ra-remat-fresh (vn (k i64) valtbl taken)
@@ -2812,10 +2830,11 @@
 ;; returns the split function when spilled remat constants (or x86-64 split-reg `(l.val.bits fix)` copies in
 ;; `i64`-spilling arena-free loops) fit the retry cost bound xa-air-ra-remat-vregs-per-slot, else nil.
 (def xa-air-ra-remat-fn (air-fn mfn ra-res target)
-  (let* ((vregs (vec-ref mfn 2)) (loc-map (xa-air-ra-res-loc-map ra-res)))
-    (if (not (xa-air-ra-remat-any-val-slot-p vregs 0 (vec-len vregs) loc-map)) nil
+  (let* ((vregs (vec-ref mfn 2)) (loc-map (xa-air-ra-res-loc-map ra-res))
+         (s-leaf-p (xa-air-ra-s-leaf-p (xa-air-fn-name air-fn) (xa-air-fn-attrs air-fn))))
+    (if (not (xa-air-ra-remat-any-val-slot-p vregs 0 (vec-len vregs) loc-map s-leaf-p)) nil
       (let* ((blocks (xa-air-fn-blocks air-fn)) (nb (vec-len blocks)) (tname (xa-air-ra-tgt-name target))
-             (sc (xa-air-ra-remat-scan-blks blocks 0 nb tname (map) (map)))
+             (sc (xa-air-ra-remat-scan-loop blocks 0 nb 0 nil 0 tname (equal tname "x86-64") s-leaf-p (map) (map)))
              (split0 (if (fx= (map-len (nth 0 sc)) 0) (map)
                        (xa-air-ra-remat-spilled vregs 0 (vec-len vregs) loc-map (nth 0 sc) (nth 1 sc) (map))))
              (bi0 (xa-air-fn-blkidx air-fn))
@@ -2830,6 +2849,7 @@
              (ns (map-len split)) (nv (vec-len vregs))
              (cap-ok (and (fx> ns 0)
                           (or (fx<= nv (fx* (xa-air-ra-remat-vregs-per-slot) ns))
+                              (xa-air-ra-remat-any-sym-p (map-keys split) defs)
                               (and has-loop (fx<= nv 4096) (fx<= nv (fx* 1024 ns)))))))
         (if (not cap-ok) nil
           (xa-air-opt-rebuild-fn air-fn
@@ -2837,13 +2857,13 @@
 ;; Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time).
 (def- xa-air-ra-remat-vregs-per-slot () -> i64 48)
 ;; True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
-(def- xa-air-ra-remat-any-val-slot-p (vregs (i i64) (n i64) loc-map)
+(def- xa-air-ra-remat-any-val-slot-p (vregs (i i64) (n i64) loc-map s-leaf-p)
   (cond
     ((fx>= i n) nil)
     ((let ((rep (vec-ref (vec-ref vregs i) 2)))
-       (and (or (equal rep "val") (equal rep "f64") (equal rep "i64"))
+       (and (or (equal rep "val") (equal rep "f64") (equal rep "i64") (and s-leaf-p (equal rep "ptr")))
             (xa-air-ra-any-slot-p (get loc-map (vec-ref (vec-ref vregs i) 0))))) t)
-    (t (xa-air-ra-remat-any-val-slot-p vregs (fx+ i 1) n loc-map))))
+    (t (xa-air-ra-remat-any-val-slot-p vregs (fx+ i 1) n loc-map s-leaf-p))))
 ;; True when the rematerialized allocation `ra1` is no worse than `ra0`: a frame no larger (fewer slots).
 (def xa-air-ra-remat-better-p (ra0 ra1)
   (fx<= (xa-air-ra-res-total-frame-bytes ra1) (xa-air-ra-res-total-frame-bytes ra0)))

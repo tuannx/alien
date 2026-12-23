@@ -1,0 +1,1113 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_xmod_call_leaf_test.aln
+;;; Comprehensive multi-target cross-module Typed Alien-S `call-leaf` (`extern-leaf`) test suite:
+;;;   1. Separate compilation of Module A + prefixed Module A2 (`--sym-prefix ModA_`) + Module B
+;;;      across freestanding `--target x86-64-none --caps none` and hosted `--alien-s --target x86-64-linux`
+;;;      `--hidden`, `--emit-header`, `--emit-symmap`, `--verify-ir`, `--allow-extern-leaf`:
+;;;      0..10 args, `(ptr u32|u64|i64|f64 [mut])`, `(slice u8|f32 [mut])`, `i64`/`u64`/`f32`/`f64`,
+;;;      mut-to-ro narrowing, frameless tail-call wrapper, nested calls with live callee-saved scalars &
+;;;      borrowed pointers, `local-buf`/`const-table` live across `extern-leaf`, `-O2` guarded `if` calls,
+;;;      unused `extern-leaf` (0 bogus `UND`), `--quoted-def`, C99 & C++20 dual-header hygiene, direct link +
+;;;      `ar` static archive link, link-time ABI signature enforcement, and live native x86-64 execution.
+;;;   2. Separate compilation & ELF64 audit (`R_AARCH64_CALL26`, `R_AARCH64_NONE` ABI sigs, `STV_HIDDEN` defs,
+;;;      `UND` externs, 0 x18/x28) on `--target aarch64-none --caps none`, `--alien-s --target aarch64-linux`,
+;;;      and `--alien-s --target aarch64-linux-android` at `-O1/-O2/-Os`, linked via `ld.lld` (+ `ar` archive)
+;;;      and executed live under `qemu-aarch64`.
+;;;   3. Apple Mach-O64 (`aarch64-apple-none`, `aarch64-apple-darwin`, `aarch64-apple-ios --minos 15.0`)
+;;;      relocation & symbol-table audit (`ARM64_RELOC_BRANCH26`, `N_UNDF|N_EXT` `_<sym>`, `N_PEXT` on
+;;;      `--hidden` defs, 0 bogus unused externs, 0 x18/x28, `--verify-ir`, live `ld64.lld` link & sig check).
+;;;   4. Win64 COFF (`x86-64-windows`) & `wasm32-none`: fail-closed `--alien-s`/Win64 & `wasm32-none`
+;;;      `extern-leaf` rejection, plus hosted `--lib` Win64 COFF `extern-c` regression check.
+;;;   5. Exhaustive fail-closed compile-time negatives (arity/type/mutability/alias/ABI/ISR/all reserved
+;;;      prefixes/non-C identifiers/collision/`--out-elf`/`--out-bin`/`--lean`), CLI `--allow-extern-leaf`
+;;;      opt-in & single-snapshot TOCTOU consistency tests, link-time ABI signature mismatch checks, and
+;;;      independent Tier-B `alien-ir-verify --strict-unpriv` negatives (non-raw dump, mode-gate, unframed +
+;;;      framed SP alignment, ngpr=2 mask, XMM caller-saved liveness & return-class binding, AArch64 + x86-64
+;;;      `.rodata` reg/stack/wrapper non-escape, local cs-tainted callee preserving `ed611fa788` `x28` mask).
+
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Test Harness & Binary Parsing Helpers
+;; ---------------------------------------------------------------------------
+
+(def- xm-check ((label str) (ok bool)) -> bool (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (error (cat "[FAIL] " label))))
+
+(def- xm-skip-or-fail ((req-all bool) (label str) (reason str) (skips i64)) -> i64 (!io)
+  (if req-all
+    (error (cat "[FAIL] " label ": required tool missing (" reason ")"))
+    (progn (print (cat "[SKIP] " label ": " reason)) (fx+ skips 1))))
+
+(def- xm-has-arg-p ((av (list str)) (want str)) -> bool
+  (cond ((null av) nil) ((equal (car av) want) t) (t (xm-has-arg-p (cdr av) want))))
+
+(def- mod-b-allow-spec () -> str
+  (cat "moda_magic:0:gpr,moda_add2:2:gpr,moda_sum6:6:gpr,moda_sum7:7:gpr,moda_sum9:9:gpr,moda_sum10:10:gpr,"
+       "moda_rw_u32:4:gpr,moda_rw_u64:4:gpr,moda_xor_slice:5:gpr,moda_f32_scale:0:fp,moda_f64_mix:1:fp,"
+       "moda_slice_f32_dot:4:fp,ModA_tagged_sum:3:gpr,never_called_ext:1:gpr,dead_only_ext:1:gpr"))
+
+(def- xm-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+(def- xm-find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "qemu-aarch64"))
+         (home (sh/getenv-or "HOME" ""))
+         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
+      (t nil))))
+
+(def- xm-find-lld () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "ld.lld"))
+         (home (sh/getenv-or "HOME" ""))
+         (lb (if (fx> (len home) 0) (sh/path-join home ".local/opt/lean-4.36.0-linux/bin/ld.lld") ""))
+         (rb (if (fx> (len home) 0)
+               (sh/path-join home ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")
+               "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((and (fx> (len lb) 0) (sh/exec-p lb)) lb)
+      ((and (fx> (len rb) 0) (sh/exec-p rb)) rb)
+      (t nil))))
+
+(def- xm-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (xm-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+(def- xm-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (xm-check label t)))))
+
+(def- rd-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+(def- rd-u32 ((b str) (p i64)) -> i64 (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
+(def- rd-u64 ((b str) (p i64)) -> i64 (fxor (rd-u32 b p) (fxshl (rd-u32 b (fx+ p 4)) 32)))
+(def- rd-i64 ((b str) (p i64)) -> i64
+  (let ((lo (rd-u32 b p)) (hi (rd-u32 b (fx+ p 4))))
+    (if (fx= hi 4294967295) (fx- lo 4294967296) (fxor lo (fxshl hi 32)))))
+(def- rd-cstr-end ((b str) (p i64) (lim i64)) -> i64
+  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (rd-cstr-end b (fx+ p 1) lim))))
+(def- rd-cstr ((b str) (p i64) (lim i64)) -> str
+  (if (or (fx< p 0) (fx>= p lim)) "" (sub b p (rd-cstr-end b p lim))))
+
+;; Pure-Alien AArch64 0-x18 / 0-x28 instruction-word audit.
+(def- a64-word-uses-reg-p ((w i64) (r i64)) -> bool
+  (let* ((rd (fxand w 31)) (rn (fxand (fxshr w 5) 31)) (rm (fxand (fxshr w 16) 31))
+         (ra (fxand (fxshr w 10) 31)) (op4 (fxand (fxshr w 25) 15)))
+    (cond
+      ((or (fx= w 3573751839) (fx= w 3596551104)
+           (fx= (fxand w 4292870175) 3558866944)
+           (fx= (fxand w 4227858432) 335544320)
+           (fx= (fxand w 4227858432) 2483027968)
+           (fx= (fxand w 4278190096) 1409286144)
+           (fx= (fxand w 4294963231) 3573755935)) nil)
+      ((or (fx= (fxand w 2113929216) 872415232) (fx= (fxand w 2113929216) 905969664)
+           (fx= (fxand w 2139095040) 1384120320)) (fx= rd r))
+      ((or (fx= (fxand op4 14) 8) (fx= (fxand w 2130706432) 285212672)) (or (fx= rd r) (fx= rn r)))
+      ((fx= (fxand op4 7) 5)
+       (if (fx= (fxand w 2130706432) 452984832)
+         (or (fx= rd r) (fx= rn r) (fx= rm r) (fx= ra r))
+         (or (fx= rd r) (fx= rn r) (fx= rm r))))
+      ((fx= (fxand w 989855744) 687865856) (or (fx= rd r) (fx= rn r) (fx= ra r)))
+      ((fx= (fxand op4 5) 4)
+       (if (fx= (fxand w 991952896) 941621248)
+         (or (fx= rd r) (fx= rn r) (fx= rm r))
+         (or (fx= rd r) (fx= rn r))))
+      (t nil))))
+
+(def- a64-scan-words-clean-p ((b str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((w (rd-u32 b i)))
+      (if (or (a64-word-uses-reg-p w 18) (a64-word-uses-reg-p w 28))
+        nil
+        (a64-scan-words-clean-p b (fx+ i 4) n)))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien ELF64, Mach-O64, and Win64 COFF Structural Auditors
+;; ---------------------------------------------------------------------------
+
+(def- elf-index-shdrs ((b str) (shoff i64) (shent i64) (i i64) (n i64) (shstr-off i64) (m (map str any))) -> (map str any)
+  (if (fx>= i n)
+    m
+    (let* ((p (fx+ shoff (fx* i shent)))
+           (nm (rd-cstr b (fx+ shstr-off (rd-u32 b p)) (len b)))
+           (off (rd-u64 b (fx+ p 24)))
+           (sz (rd-u64 b (fx+ p 32))))
+      (elf-index-shdrs b shoff shent (fx+ i 1) n shstr-off (put m nm (vec off sz))))))
+
+;; Parse ELF64 `.symtab` into map `sym-name -> #(bind type vis shndx size)` (excluding empty index 0).
+(def- elf-scan-syms ((b str) (off i64) (end i64) (str-off i64) (m (map str any))) -> (map str any)
+  (if (fx>= off end)
+    m
+    (let* ((st-name (rd-u32 b off))
+           (info (byte b (fx+ off 4)))
+           (vis (fxand (byte b (fx+ off 5)) 3))
+           (shndx (rd-u16 b (fx+ off 6)))
+           (val (rd-u64 b (fx+ off 8)))
+           (sz (rd-u64 b (fx+ off 16)))
+           (nm (if (fx= st-name 0) "" (rd-cstr b (fx+ str-off st-name) (len b)))))
+      (elf-scan-syms b (fx+ off 24) end str-off
+        (if (fx> (len nm) 0) (put m nm (vec (fxshr info 4) (fxand info 15) vis shndx sz val)) m)))))
+
+;; Parse ELF64 `.rela.text` into list of `#(r-off r-type sym-name r-addend)`.
+(def- elf-scan-relas ((b str) (off i64) (end i64) (sym-off i64) (str-off i64) (acc (list any))) -> (list any)
+  (if (fx>= off end)
+    (reverse acc)
+    (let* ((roff (rd-u64 b off))
+           (rt (rd-u32 b (fx+ off 8)))
+           (rsym (rd-u32 b (fx+ off 12)))
+           (radd (rd-i64 b (fx+ off 16)))
+           (stn (rd-u32 b (fx+ sym-off (fx* rsym 24))))
+           (nm (rd-cstr b (fx+ str-off stn) (len b))))
+      (elf-scan-relas b (fx+ off 24) end sym-off str-off (cons (vec roff rt nm radd) acc)))))
+
+(def- elf-relas-have-p ((rs (list any)) (sym str) (want-rt i64) (want-add i64)) -> bool
+  (cond
+    ((null rs) nil)
+    ((let ((r (car rs)))
+       (and (equal (at r 2) sym) (fx= (at r 1) want-rt) (= (at r 3) want-add)))
+     t)
+    (t (elf-relas-have-p (cdr rs) sym want-rt want-add))))
+
+(def- check-str-list-in-syms ((label str) (syms (map str any)) (names (list str)) (want-shndx i64) (want-vis i64)) -> bool (!io)
+  (if (null names)
+    t
+    (let* ((nm (car names)) (e (get syms nm))
+           (ok (and (vecp e) (fx= (at e 0) 1) (fx= (at e 2) want-vis)
+                    (if (fx= want-shndx 0) (fx= (at e 3) 0) (fx> (at e 3) 0)))))
+      (xm-check (cat label " ELF sym " nm) ok)
+      (check-str-list-in-syms label syms (cdr names) want-shndx want-vis))))
+
+(def- check-relas-list ((label str) (relas (list any)) (names (list str)) (want-rt i64) (want-add i64)) -> bool (!io)
+  (if (null names)
+    t
+    (progn
+      (xm-check (cat label " reloc -> " (car names)) (elf-relas-have-p relas (car names) want-rt want-add))
+      (check-relas-list label relas (cdr names) want-rt want-add))))
+
+(def- audit-elf-b-obj ((label str) (obj-path str) (is-x64 bool) (hidden-p bool)) -> bool (!io !fs-ro)
+  (let* ((b (read-file obj-path))
+         (shoff (rd-u64 b 40)) (shent (rd-u16 b 58)) (shnum (rd-u16 b 60)) (shstr (rd-u16 b 62))
+         (shstr-off (rd-u64 b (fx+ (fx+ shoff (fx* shstr shent)) 24)))
+         (sm (elf-index-shdrs b shoff shent 0 shnum shstr-off (map)))
+         (tsec (get sm ".text")) (rsec (get sm ".rela.text"))
+         (symsec (get sm ".symtab")) (strsec (get sm ".strtab"))
+         (syms (elf-scan-syms b (at symsec 0) (fx+ (at symsec 0) (at symsec 1)) (at strsec 0) (map)))
+         (relas (elf-scan-relas b (at rsec 0) (fx+ (at rsec 0) (at rsec 1)) (at symsec 0) (at strsec 0) nil))
+         (want-rt (if is-x64 4 283))
+         (want-add (if is-x64 -4 0))
+         (ext-syms (list "moda_magic" "moda_add2" "moda_sum6" "moda_sum7" "moda_sum9" "moda_sum10"
+                         "moda_rw_u32" "moda_rw_u64" "moda_xor_slice" "moda_f32_scale" "moda_f64_mix"
+                         "moda_slice_f32_dot" "ModA_tagged_sum"))
+         (def-syms (list "modb_zero_wrap" "modb_wrap_tail" "modb_chain10" "modb_slice_narrow" "modb_fp_chain")))
+    (check-str-list-in-syms label syms ext-syms 0 0)
+    (check-str-list-in-syms label syms def-syms 1 (if hidden-p 2 0))
+    (xm-check (cat label " unused extern-leaf omitted from .symtab") (not (has syms "never_called_ext")))
+    (xm-check (cat label " dead-branch extern-leaf omitted from .symtab")
+      (if (s/contains label "-O1") t (not (has syms "dead_only_ext"))))
+    (check-relas-list label relas ext-syms want-rt want-add)
+    (if is-x64
+      (let* ((tail-sym (get syms "modb_wrap_tail"))
+             (tbytes (sub b (at tsec 0) (fx+ (at tsec 0) (at tsec 1)))))
+        (xm-check (cat label " x64 modb_wrap_tail 5-byte sibling jmp (0xE9)")
+          (and (vecp tail-sym) (fx= (at tail-sym 4) 5) (fx= (byte tbytes (at tail-sym 5)) 233))))
+      (let ((tbytes (sub b (at tsec 0) (fx+ (at tsec 0) (at tsec 1)))))
+        (xm-check (cat label " AArch64 .text 0 x18 / 0 x28 machine words")
+          (a64-scan-words-clean-p tbytes 0 (len tbytes)))))
+    t))
+
+;; Pure-Alien Mach-O64 parser for Suite 3 (`ARM64_RELOC_BRANCH26`, `N_UNDF|N_EXT`, `N_PEXT`).
+(def- macho-walk-lcs ((b str) (pos i64) (rem i64) (tsec any) (sv any)) -> (pair any any)
+  (if (fx<= rem 0)
+    (cons tsec sv)
+    (let ((cmd (rd-u32 b pos)) (csz (rd-u32 b (fx+ pos 4))))
+      (cond
+        ((fx= cmd 25)
+         (let ((ts (vec (rd-u32 b (fx+ pos 120)) (rd-u32 b (fx+ pos 112))
+                        (rd-u32 b (fx+ pos 128)) (rd-u32 b (fx+ pos 132)))))
+           (macho-walk-lcs b (fx+ pos csz) (fx- rem 1) ts sv)))
+        ((fx= cmd 2)
+         (let ((s (vec (rd-u32 b (fx+ pos 8)) (rd-u32 b (fx+ pos 12))
+                       (rd-u32 b (fx+ pos 16)) (rd-u32 b (fx+ pos 20)))))
+           (macho-walk-lcs b (fx+ pos csz) (fx- rem 1) tsec s)))
+        (t (macho-walk-lcs b (fx+ pos csz) (fx- rem 1) tsec sv))))))
+
+(def- macho-scan-syms ((b str) (symoff i64) (stroff i64) (strend i64) (i i64) (n i64)
+                       (by-name (map str any)) (by-idx (map i64 str))) -> (pair (map str any) (map i64 str))
+  (if (fx>= i n)
+    (cons by-name by-idx)
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (stx (rd-u32 b e)) (nty (byte b (fx+ e 4))) (nsc (byte b (fx+ e 5)))
+           (nm (rd-cstr b (fx+ stroff stx) strend)))
+      (macho-scan-syms b symoff stroff strend (fx+ i 1) n
+        (put by-name nm (vec nty nsc (rd-u64 b (fx+ e 8))))
+        (put by-idx i nm)))))
+
+(def- macho-scan-b26 ((b str) (reloff i64) (i i64) (n i64) (by-idx (map i64 str)) (m (map str i64))) -> (map str i64)
+  (if (fx>= i n)
+    m
+    (let* ((p (fx+ reloff (fx* i 8)))
+           (w1 (rd-u32 b (fx+ p 4)))
+           (sidx (fxand w1 16777215))
+           (pcrel (fxand (fxshr w1 24) 1))
+           (rlen (fxand (fxshr w1 25) 3))
+           (ext (fxand (fxshr w1 27) 1))
+           (rt (fxand (fxshr w1 28) 15))
+           (nm (if (has by-idx sidx) (get by-idx sidx) "")))
+      (macho-scan-b26 b reloff (fx+ i 1) n by-idx
+        (if (and (fx= rt 2) (fx= pcrel 1) (fx= rlen 2) (fx= ext 1))
+          (put m nm (fx+ (if (has m nm) (get m nm) 0) 1))
+          m)))))
+
+(def- check-macho-exts ((label str) (syms (map str any)) (b26 (map str i64)) (names (list str))) -> bool (!io)
+  (if (null names)
+    t
+    (let* ((nm (cat "_" (car names))) (se (get syms nm))
+           (ok-sym (and (vecp se) (fx= (at se 0) 1) (fx= (at se 1) 0) (fx= (at se 2) 0)))
+           (ok-rel (and (has b26 nm) (fx> (get b26 nm) 0))))
+      (xm-check (cat label " Mach-O UND + ARM64_RELOC_BRANCH26 " nm) (and ok-sym ok-rel))
+      (check-macho-exts label syms b26 (cdr names)))))
+
+(def- check-macho-defs ((label str) (syms (map str any)) (names (list str)) (hidden-p bool)) -> bool (!io)
+  (if (null names)
+    t
+    (let* ((nm (cat "_" (car names))) (se (get syms nm))
+           (want-ty (if hidden-p 31 15))
+           (ok (and (vecp se) (fx= (at se 0) want-ty) (fx= (at se 1) 1))))
+      (xm-check (cat label " Mach-O def " nm (if hidden-p " (N_PEXT)" " (N_EXT)")) ok)
+      (check-macho-defs label syms (cdr names) hidden-p))))
+
+(def- audit-macho-b-obj ((label str) (obj-path str) (hidden-p bool)) -> bool (!io !fs-ro)
+  (let* ((b (read-file obj-path))
+         (_hdr (xm-check (cat label " MH_MAGIC_64 + CPU_TYPE_ARM64 + MH_OBJECT")
+                 (and (fx>= (len b) 32) (fx= (rd-u32 b 0) 4277009103)
+                      (fx= (rd-u32 b 4) 16777228) (fx= (rd-u32 b 12) 1))))
+         (ncmds (rd-u32 b 16))
+         (lc (macho-walk-lcs b 32 ncmds nil nil))
+         (tsec (car lc)) (sv (cdr lc))
+         (tbytes (sub b (at tsec 0) (fx+ (at tsec 0) (at tsec 1))))
+         (sr (macho-scan-syms b (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) (map) (map)))
+         (syms (car sr)) (by-idx (cdr sr))
+         (b26 (macho-scan-b26 b (at tsec 2) 0 (at tsec 3) by-idx (map)))
+         (ext-syms (list "moda_magic" "moda_add2" "moda_sum6" "moda_sum7" "moda_sum9" "moda_sum10"
+                         "moda_rw_u32" "moda_rw_u64" "moda_xor_slice" "moda_f32_scale" "moda_f64_mix"
+                         "moda_slice_f32_dot" "ModA_tagged_sum"))
+         (def-syms (list "modb_zero_wrap" "modb_wrap_tail" "modb_chain10" "modb_slice_narrow" "modb_fp_chain")))
+    (check-macho-exts label syms b26 ext-syms)
+    (check-macho-defs label syms def-syms hidden-p)
+    (xm-check (cat label " Mach-O omits unused _never_called_ext") (not (has syms "_never_called_ext")))
+    (xm-check (cat label " Mach-O __text 0 x18 / 0 x28 machine words")
+      (a64-scan-words-clean-p tbytes 0 (len tbytes)))
+    t))
+
+;; Pure-Alien Win64 COFF `.obj` parser verifying `IMAGE_FILE_MACHINE_AMD64`, `UND` symbols, and `IMAGE_REL_AMD64_REL32`.
+(def- coff-sym-name ((b str) (e i64) (str-base i64)) -> str
+  (if (fx= (rd-u32 b e) 0)
+    (rd-cstr b (fx+ str-base (rd-u32 b (fx+ e 4))) (len b))
+    (rd-cstr b e (fx+ e 8))))
+
+(def- coff-scan-syms ((b str) (sym-base i64) (str-base i64) (i i64) (n i64)
+                      (by-name (map str any)) (by-idx (map i64 str))) -> (pair (map str any) (map i64 str))
+  (if (fx>= i n)
+    (cons by-name by-idx)
+    (let* ((e (fx+ sym-base (fx* i 18)))
+           (nm (coff-sym-name b e str-base))
+           (sec (rd-u16 b (fx+ e 12)))
+           (scl (byte b (fx+ e 16)))
+           (aux (byte b (fx+ e 17))))
+      (coff-scan-syms b sym-base str-base (fx+ (fx+ i 1) aux) n
+        (put by-name nm (vec sec scl))
+        (put by-idx i nm)))))
+
+(def- coff-scan-rel32 ((b str) (off i64) (i i64) (n i64) (by-idx (map i64 str)) (m (map str i64))) -> (map str i64)
+  (if (fx>= i n)
+    m
+    (let* ((p (fx+ off (fx* i 10)))
+           (sidx (rd-u32 b (fx+ p 4)))
+           (rt (rd-u16 b (fx+ p 8)))
+           (nm (if (has by-idx sidx) (get by-idx sidx) "")))
+      (coff-scan-rel32 b off (fx+ i 1) n by-idx
+        (if (fx= rt 4) (put m nm (fx+ (if (has m nm) (get m nm) 0) 1)) m)))))
+
+;; ---------------------------------------------------------------------------
+;; Typed Alien-S Test Modules (Module A, Prefixed Module A2, Module B) & C Driver
+;; ---------------------------------------------------------------------------
+
+(def- mod-a-src () -> str
+  (bytes-concat (list
+    "(def moda_magic () -> i64\n"
+    "  (return 1337))\n\n"
+    "(def moda_add2 ((a i64) (b i64)) -> i64\n"
+    "  (return (+ a b)))\n\n"
+    "(def moda_sum6 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64\n"
+    "  (return (+ a0 (+ (* a1 2) (+ (* a2 3) (+ (* a3 4) (+ (* a4 5) (* a5 6))))))))\n\n"
+    "(def moda_sum7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)) -> i64\n"
+    "  (return (+ a0 (+ (* a1 2) (+ (* a2 3) (+ (* a3 5) (+ (* a4 7) (+ (* a5 11) (* a6 13)))))))))\n\n"
+    "(def moda_sum9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+    "  (return (+ a0 (+ (* a1 2) (+ (* a2 3) (+ (* a3 4) (+ (* a4 5) (+ (* a5 6) (+ (* a6 7) (+ (* a7 8) (* a8 9)))))))))))\n\n"
+    "(def moda_sum10 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64\n"
+    "  (return (+ (+ a0 (+ (* a1 2) (+ (* a2 3) (+ (* a3 4) (* a4 5))))) (+ (* a5 6) (+ (* a6 7) (+ (* a7 8) (+ (* a8 9) (* a9 10))))))))\n\n"
+    "(def moda_rw_u32 ((dst (ptr u32 mut)) (src (ptr u32)) (idx i64) (delta i64)) -> i64\n"
+    "  (let ((v i64 (bit-and (+ (ptr-load-u32 src idx) delta) 4294967295)))\n"
+    "    (ptr-put-u32! dst idx v)\n"
+    "    (return v)))\n\n"
+    "(def moda_rw_u64 ((dst (ptr u64 mut)) (src (ptr i64)) (idx i64) (k u64)) -> u64\n"
+    "  (let ((v i64 (+ (ptr-load-i64 src idx) k)))\n"
+    "    (ptr-put-u64! dst idx v)\n"
+    "    (return v)))\n\n"
+    "(def moda_xor_slice ((dst (slice u8 mut)) (src (slice u8)) (mask i64)) -> i64\n"
+    "  (let ((n i64 (len dst)) (i i64 0) (acc i64 0))\n"
+    "    (while (< i n)\n"
+    "      (let ((v i64 (bit-and (bit-xor (at src i) mask) 255)))\n"
+    "        (put! dst i v)\n"
+    "        (set! acc (+ acc v))\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return acc)))\n\n"
+    "(def moda_f32_scale ((x f32) (k f32)) -> f32\n"
+    "  (return (f32+ (f32* x k) 0.5)))\n\n"
+    "(def moda_f64_mix ((x f32) (y f64) (out (ptr f64 mut))) -> f64\n"
+    "  (let ((r f64 (f64+ (f32->f64 x) (f64* y 3.0))))\n"
+    "    (ptr-put-f64! out 0 r)\n"
+    "    (return r)))\n\n"
+    "(def moda_slice_f32_dot ((a (slice f32)) (b (slice f32 mut)) (bias f32)) -> f32\n"
+    "  (let ((n i64 (len a)) (i i64 0) (acc f32 bias))\n"
+    "    (while (< i n)\n"
+    "      (let ((v f32 (f32* (load-f32 a i) (load-f32 b i))))\n"
+    "        (put-f32! b i (f32+ (load-f32 b i) 1.0))\n"
+    "        (set! acc (f32+ acc v))\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return acc)))\n")))
+
+;; Module A2: compiled with `--sym-prefix ModA_` to test mixed-case aliased `(extern-leaf ... "ModA_tagged_sum")`.
+(def- mod-a2-src () -> str
+  "(def tagged_sum ((a i64) (b i64) (tag i64)) -> i64\n  (return (+ (* tag 1000) (+ a b))))\n")
+
+(def- mod-b-src () -> str
+  (bytes-concat (list
+    "(extern-leaf moda_magic () -> i64)\n"
+    "(extern-leaf moda_add2 ((a i64) (b i64)) -> i64)\n"
+    "(extern-leaf moda_sum6 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)\n"
+    "(extern-leaf sum7 \"moda_sum7\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)) -> i64)\n"
+    "(extern-leaf moda_sum9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64)\n"
+    "(extern-leaf sum10 \"moda_sum10\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64)\n"
+    "(extern-leaf moda_rw_u32 ((dst (ptr u32 mut)) (src (ptr u32)) (idx i64) (delta i64)) -> i64)\n"
+    "(extern-leaf moda_rw_u64 ((dst (ptr u64 mut)) (src (ptr i64)) (idx i64) (k u64)) -> u64)\n"
+    "(extern-leaf moda_xor_slice ((dst (slice u8 mut)) (src (slice u8)) (mask i64)) -> i64)\n"
+    "(extern-leaf moda_f32_scale ((x f32) (k f32)) -> f32)\n"
+    "(extern-leaf moda_f64_mix ((x f32) (y f64) (out (ptr f64 mut))) -> f64)\n"
+    "(extern-leaf moda_slice_f32_dot ((a (slice f32)) (b (slice f32 mut)) (bias f32)) -> f32)\n"
+    "(extern-leaf ext_tagged \"ModA_tagged_sum\" ((a i64) (b i64) (tag i64)) -> i64)\n"
+    "(extern-leaf never_called_ext ((z i64)) -> i64)\n"
+    "(extern-leaf dead_only_ext ((z i64)) -> i64)\n\n"
+    "(def modb_zero_wrap () -> i64\n"
+    "  (let ((m i64 (call-leaf moda_magic)))\n"
+    "    (return (+ m 10))))\n\n"
+    "(def modb_wrap_tail ((a i64) (b i64)) -> i64\n"
+    "  (return (call-leaf moda_add2 a b)))\n\n"
+    "(def modb_chain10 ((u32_dst (ptr u32 mut)) (u32_src (ptr u32)) (u64_dst (ptr u64 mut))\n"
+    "                   (i64_src (ptr i64)) (a i64) (b i64)) -> i64\n"
+    "  (let* ((k0 i64 (+ a 1))\n"
+    "         (k1 i64 (+ b 2))\n"
+    "         (k2 i64 (* a 3))\n"
+    "         (k3 i64 (* b 5))\n"
+    "         (s6 i64 (call-leaf moda_sum6 a b k0 k1 k2 k3))\n"
+    "         (s7 i64 (call-leaf sum7 a b k0 k1 k2 k3 s6))\n"
+    "         (s9 i64 (call-leaf moda_sum9 1 2 3 4 5 6 7 8 a))\n"
+    "         (s10 i64 (call-leaf sum10 1 2 3 4 5 6 7 8 9 b))\n"
+    "         (r32 i64 (call-leaf moda_rw_u32 u32_dst u32_src 0 (+ k0 k1)))\n"
+    "         (r64 i64 (call-leaf moda_rw_u64 u64_dst i64_src 0 (+ k2 k3)))\n"
+    "         (ts i64 (call-leaf ext_tagged k0 k1 7)))\n"
+    "    (if (= 1 0) (call-leaf dead_only_ext a))\n"
+    "    (return (+ (+ (+ s6 s7) (+ s9 s10)) (+ (+ r32 r64) (+ ts (+ k0 (+ k1 (+ k2 k3)))))))))\n\n"
+    "(def modb_slice_narrow ((buf (slice u8 mut)) (tmp (slice u8 mut)) (mask i64)) -> i64\n"
+    "  ;; Narrow mutable `buf` to read-only `src`, then mutate `buf` from `tmp` on the second call.\n"
+    "  (let* ((s1 i64 (call-leaf moda_xor_slice tmp buf mask))\n"
+    "         (s2 i64 (call-leaf moda_xor_slice buf tmp 15)))\n"
+    "    (return (+ (* s1 1000) s2))))\n\n"
+    "(def modb_fp_chain ((a (slice f32 mut)) (b (slice f32 mut)) (out (ptr f64 mut)) (x f32) (y f64)) -> f64\n"
+    "  (let* ((sc f32 (call-leaf moda_f32_scale x 2.0))\n"
+    "         (dt f32 (call-leaf moda_slice_f32_dot a b sc))\n"
+    "         (m1 f64 (call-leaf moda_f64_mix dt y out))\n"
+    "         (m2 f64 (call-leaf moda_f64_mix sc 1.0 out)))\n"
+    "    (ptr-put-f64! out 0 (f64+ m1 m2))\n"
+    "    (return (f64+ m1 m2))))\n")))
+
+(def- qdef-mod-b-src () -> str
+  (bytes-concat (list
+    "(def qmod ()\n"
+    "  '((extern-leaf moda_add2 ((a i64) (b i64)) -> i64)\n"
+    "    (extern-leaf moda_sum9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64)\n"
+    "    (def q_call ((a i64) (b i64)) -> i64\n"
+    "      (let ((s i64 (call-leaf moda_add2 a b)))\n"
+    "        (return (call-leaf moda_sum9 s 1 2 3 4 5 6 7 b))))))\n")))
+
+;; Freestanding-compatible C11/C++20 test logic shared by native x86-64 AND freestanding AArch64 `qemu-aarch64`.
+(def- c-shared-body () -> str
+  (bytes-concat (list
+    "static int run_xmod_checks(void) {\n"
+    "  if (modb_zero_wrap() != 1347) return 10;\n"
+    "  if (modb_wrap_tail(19, 23) != 42) return 11;\n"
+    "  uint32_t u32_src[2] = {100u, 200u};\n"
+    "  uint32_t u32_dst[2] = {0u, 0u};\n"
+    "  int64_t i64_src[2] = {500, 600};\n"
+    "  uint64_t u64_dst[2] = {0, 0};\n"
+    "  /* a=4, b=6 => k0=5, k1=8, k2=12, k3=30 */\n"
+    "  /* s6 = 4 + 12 + 15 + 32 + 60 + 180 = 303 */\n"
+    "  /* s7 = 4 + 12 + 15 + 40 + 84 + 330 + 3939 = 4424 */\n"
+    "  /* s9 = 1+4+9+16+25+36+49+64 + 36 = 240 */\n"
+    "  /* s10 = 1+4+9+16+25+36+49+64+81 + 60 = 345 */\n"
+    "  /* r32 = 100 + 13 = 113; r64 = 500 + 42 = 542; ts = 7013; ks = 55 */\n"
+    "  /* total = (303+4424) + (240+345) + (113+542) + (7013+55) = 13035 */\n"
+    "  int64_t c10 = modb_chain10(u32_dst, u32_src, u64_dst, i64_src, 4, 6);\n"
+    "  if (c10 != 13035) return 12;\n"
+    "  if (u32_dst[0] != 113u) return 13;\n"
+    "  if (u64_dst[0] != 542ull) return 14;\n"
+    "  uint8_t buf[4] = {10u, 20u, 30u, 40u};\n"
+    "  uint8_t tmp[4] = {0u, 0u, 0u, 0u};\n"
+    "  /* mask=5: tmp={15,17,27,45} s1=104; mask=15: buf={0,30,20,34} s2=84 */\n"
+    "  int64_t sn = modb_slice_narrow(buf, 4, tmp, 4, 5);\n"
+    "  if (sn != 104084) return 15;\n"
+    "  if (tmp[0] != 15u || tmp[1] != 17u || tmp[2] != 27u || tmp[3] != 45u) return 16;\n"
+    "  if (buf[0] != 0u || buf[1] != 30u || buf[2] != 20u || buf[3] != 34u) return 17;\n"
+    "  float fa[4] = {1.0f, 2.0f, 3.0f, 4.0f};\n"
+    "  float fb[4] = {2.0f, 3.0f, 4.0f, 5.0f};\n"
+    "  double fout[2] = {0.0, 0.0};\n"
+    "  /* sc = 1.5*2 + 0.5 = 3.5; dt = 3.5 + (2+6+12+20) = 43.5 */\n"
+    "  /* m1 = 43.5 + 2.0*3.0 = 49.5; m2 = 3.5 + 1.0*3.0 = 6.5; sum = 56.0 */\n"
+    "  double fr = modb_fp_chain(fa, 4, fb, 4, fout, 1.5f, 2.0);\n"
+    "  if (fr != 56.0 || fout[0] != 56.0) return 18;\n"
+    "  if (fb[0] != 3.0f || fb[1] != 4.0f || fb[2] != 5.0f || fb[3] != 6.0f) return 19;\n"
+    "  return 0;\n"
+    "}\n")))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: Native x86-64 (`x86-64-none --caps none` + `x86-64-linux`)
+;; ---------------------------------------------------------------------------
+
+(def- run-x64-opt ((alien str) (cc str) (clang (? str)) (cxx (? str)) (ar-bin str) (req-all bool)
+                   (d str) (fa str) (fa2 str) (fb str) (opt str) (tgt str) (hosted-p bool) (skips i64)) -> i64 (!io !fs !exec)
+  (let* ((tag (cat tgt "_" opt))
+         (oa (cat d "/a_" tag ".o")) (ha (cat d "/a_" tag ".h"))
+         (oa2 (cat d "/a2_" tag ".o")) (ha2 (cat d "/a2_" tag ".h"))
+         (ob (cat d "/b_" tag ".o")) (hb (cat d "/b_" tag ".h"))
+         (smb (cat d "/b_" tag ".sym.json"))
+         (cf (cat d "/drv_" tag ".c")) (bin1 (cat d "/run_" tag))
+         (liba (cat d "/libab_" tag ".a")) (bin2 (cat d "/run_ar_" tag))
+         (base-flags (if hosted-p
+                       (list alien "--alien-s" "--target" tgt opt "--allow-fp-simd" "--hidden" "--verify-ir")
+                       (list alien "--target" tgt "--caps" "none" opt "--allow-fp-simd" "--hidden" "--verify-ir"))))
+    (xm-ok (cat tag " compile Module A")
+      (append base-flags (list "--file" fa "--out-obj" oa "--emit-header" ha)))
+    (xm-ok (cat tag " compile Module A2 (--sym-prefix ModA_)")
+      (append base-flags (list "--sym-prefix" "ModA_" "--file" fa2 "--out-obj" oa2 "--emit-header" ha2)))
+    (xm-ok (cat tag " compile Module B (extern-leaf)")
+      (append base-flags (list "--allow-extern-leaf" (mod-b-allow-spec) "--file" fb "--out-obj" ob "--emit-header" hb "--emit-symmap" smb)))
+    (audit-elf-b-obj tag ob t t)
+    ;; Header hygiene: `b.h` must NOT re-declare `moda_*` imports; dual `#include` must compile cleanly under C99 & C++20.
+    (let ((hb-txt (read-file hb)) (sm-txt (read-file smb)))
+      (xm-check (cat tag " b.h omits extern-leaf imports")
+        (and (not (s/contains hb-txt "moda_add2")) (not (s/contains hb-txt "never_called_ext"))
+             (not (s/contains hb-txt "xa_leafsig_")) (s/contains hb-txt "modb_chain10")))
+      (xm-check (cat tag " symmap records extern-leaf relocations")
+        (and (s/contains sm-txt "\"moda_sum10\"") (s/contains sm-txt "\"ModA_tagged_sum\""))))
+    (write-file cf
+      (cat "#include \"" ha "\"\n#include \"" ha2 "\"\n#include \"" hb "\"\n"
+           (c-shared-body) "int main(void) { return run_xmod_checks(); }\n"))
+    (xm-ok (cat tag " C99 link (cc -Wall -Werror)") (list cc "-std=c99" "-O2" "-Wall" "-Werror" cf oa oa2 ob "-o" bin1))
+    (xm-ok (cat tag " live native x86-64 exec (direct .o link)") (list bin1))
+    (xm-ok (cat tag " ar static archive (a.o + a2.o + b.o)") (list ar-bin "rcs" liba oa oa2 ob))
+    (xm-ok (cat tag " C99 link against static archive") (list cc "-std=c99" "-O2" "-Wall" "-Werror" cf liba "-o" bin2))
+    (xm-ok (cat tag " live native x86-64 exec (ar archive link)") (list bin2))
+    (let* ((sk1 (if (and (equal opt "-O2") (not hosted-p))
+                  (if (and (stringp clang) (sh/exec-p clang))
+                    (let ((cbin (cat d "/run_clang_" tag)))
+                      (xm-ok (cat tag " clang C99 link") (list clang "-std=c99" "-O2" "-Wall" "-Werror" cf oa oa2 ob "-o" cbin))
+                      (xm-ok (cat tag " live native x86-64 clang exec") (list cbin))
+                      skips)
+                    (xm-skip-or-fail req-all (cat tag " clang C99 live lane") "clang not found" skips))
+                  skips))
+           (sk2 (if (and (equal opt "-O2") (not hosted-p))
+                  (if (and (stringp cxx) (sh/exec-p cxx))
+                    (progn
+                      (xm-ok (cat tag " C++20 dual-header syntax (-Wall -Werror)")
+                        (list cxx "-std=c++20" "-Wall" "-Werror" "-fsyntax-only" "-x" "c++" cf))
+                      sk1)
+                    (xm-skip-or-fail req-all (cat tag " C++20 dual-header syntax") "clang++/c++ not found" sk1))
+                  sk1)))
+      sk2)))
+
+(def- test-suite1-x64 ((alien str) (req-all bool) (d str) (fa str) (fa2 str) (fb str) (fq str) (skips i64)) -> i64 (!io !fs !exec)
+  (let* ((cc (or (sh/which "cc") "/usr/bin/cc"))
+         (clang (sh/which "clang"))
+         (cxx (or (sh/which "clang++") (sh/which "c++")))
+         (ar-bin (or (sh/which "ar") "/usr/bin/ar"))
+         (s1 (run-x64-opt alien cc clang cxx ar-bin req-all d fa fa2 fb "-O1" "x86-64-none" nil skips))
+         (s2 (run-x64-opt alien cc clang cxx ar-bin req-all d fa fa2 fb "-O2" "x86-64-none" nil s1))
+         (s3 (run-x64-opt alien cc clang cxx ar-bin req-all d fa fa2 fb "-Os" "x86-64-none" nil s2))
+         (s4 (run-x64-opt alien cc clang cxx ar-bin req-all d fa fa2 fb "-O2" "x86-64-linux" t s3)))
+    ;; `--quoted-def` with `extern-leaf` + `--verify-ir` + `--allow-extern-leaf` + live native execution.
+    (let* ((oq (cat d "/q_x64.o")) (hq (cat d "/q_x64.h"))
+           (oa (cat d "/a_x86-64-none_-O2.o")) (cf (cat d "/q_drv.c")) (qbin (cat d "/q_run")))
+      (xm-ok "x86-64-none --quoted-def extern-leaf + --verify-ir"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--quoted-def" "qmod"
+              "--allow-extern-leaf" "moda_add2:2:gpr,moda_sum9:9:gpr"
+              "--file" fq "--out-obj" oq "--emit-header" hq "--verify-ir"))
+      (write-file cf
+        (cat "#include \"" hq "\"\nint main(void) { return q_call(10, 5) == 228 ? 0 : 1; }\n"))
+      (xm-ok "x86-64-none --quoted-def link" (list cc "-std=c99" "-O2" "-Wall" "-Werror" cf oa oq "-o" qbin))
+      (xm-ok "x86-64-none --quoted-def live exec" (list qbin)))
+    s4))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: AArch64 (`aarch64-none --caps none`, `aarch64-linux`, `aarch64-linux-android`) + Live QEMU
+;; ---------------------------------------------------------------------------
+
+(def- build-a64-freestanding-drv ((cc str) (d str) (ha str) (ha2 str) (hb str) (tag str)) -> str (!io !fs !exec)
+  (let ((cf (cat d "/drv_a64_" tag ".c")) (co (cat d "/drv_a64_" tag ".o")))
+    (write-file cf
+      (cat "#include \"" ha "\"\n#include \"" ha2 "\"\n#include \"" hb "\"\n"
+           (c-shared-body)
+           "static void exit_group(int code) {\n"
+           "  register long x0 __asm__(\"x0\") = code;\n"
+           "  register long x8 __asm__(\"x8\") = 94;\n"
+           "  __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n"
+           "  for (;;) {}\n"
+           "}\n"
+           "void _start(void) { exit_group(run_xmod_checks()); }\n"))
+    (xm-ok (cat tag " clang --target=aarch64-linux-gnu freestanding driver compile")
+      (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib"
+            "-Wall" "-Wextra" "-Werror" "-c" cf "-o" co))
+    co))
+
+(def- run-a64-opt ((alien str) (cc (? str)) (lld (? str)) (qemu (? str)) (ar-bin str) (req-all bool)
+                   (d str) (fa str) (fa2 str) (fb str) (opt str) (tgt str) (hosted-p bool) (android-p bool) (skips i64)) -> i64 (!io !fs !exec)
+  (let* ((tag (cat tgt "_" opt))
+         (oa (cat d "/a_" tag ".o")) (ha (cat d "/a_" tag ".h"))
+         (oa2 (cat d "/a2_" tag ".o")) (ha2 (cat d "/a2_" tag ".h"))
+         (ob (cat d "/b_" tag ".o")) (hb (cat d "/b_" tag ".h"))
+         (ex1 (cat d "/run_" tag ".elf")) (liba (cat d "/libab_" tag ".a")) (ex2 (cat d "/run_ar_" tag ".elf"))
+         (base0 (if hosted-p
+                  (list alien "--alien-s" "--target" tgt opt "--allow-fp-simd" "--hidden" "--verify-ir")
+                  (list alien "--target" tgt "--caps" "none" opt "--allow-fp-simd" "--hidden" "--verify-ir")))
+         (base (if android-p (append base0 (list "--android-api" "28")) base0)))
+    (xm-ok (cat tag " compile Module A")
+      (append base (list "--file" fa "--out-obj" oa "--emit-header" ha)))
+    (xm-ok (cat tag " compile Module A2 (--sym-prefix ModA_)")
+      (append base (list "--sym-prefix" "ModA_" "--file" fa2 "--out-obj" oa2 "--emit-header" ha2)))
+    (xm-ok (cat tag " compile Module B (extern-leaf)")
+      (append base (list "--allow-extern-leaf" (mod-b-allow-spec) "--file" fb "--out-obj" ob "--emit-header" hb)))
+    (audit-elf-b-obj tag ob nil t)
+    (if (and (stringp cc) (sh/exec-p cc) (stringp lld) (sh/exec-p lld) (stringp qemu) (sh/exec-p qemu))
+      (let ((co (build-a64-freestanding-drv cc d ha ha2 hb tag)))
+        (xm-ok (cat tag " ld.lld static link (drv + a.o + a2.o + b.o)")
+          (list lld "-static" "-e" "_start" co oa oa2 ob "-o" ex1))
+        (xm-ok (cat tag " live qemu-aarch64 exec (direct .o link)") (list qemu ex1))
+        (if (and (equal opt "-O2") (not hosted-p))
+          (progn
+            (xm-ok (cat tag " ar static archive (a.o + a2.o + b.o)") (list ar-bin "rcs" liba oa oa2 ob))
+            (xm-ok (cat tag " ld.lld link against static archive")
+              (list lld "-static" "-e" "_start" co liba "-o" ex2))
+            (xm-ok (cat tag " live qemu-aarch64 exec (ar archive link)") (list qemu ex2)))
+          t)
+        skips)
+      (xm-skip-or-fail req-all (cat tag " live AArch64 link/qemu lane") "clang, ld.lld, or qemu-aarch64 not found" skips))))
+
+(def- test-suite2-a64 ((alien str) (req-all bool) (d str) (fa str) (fa2 str) (fb str) (fq str) (skips i64)) -> i64 (!io !fs !exec)
+  (let* ((cc (sh/which "clang"))
+         (lld (xm-find-lld))
+         (qemu (xm-find-qemu))
+         (ar-bin (or (sh/which "ar") "/usr/bin/ar"))
+         (s1 (run-a64-opt alien cc lld qemu ar-bin req-all d fa fa2 fb "-O1" "aarch64-none" nil nil skips))
+         (s2 (run-a64-opt alien cc lld qemu ar-bin req-all d fa fa2 fb "-O2" "aarch64-none" nil nil s1))
+         (s3 (run-a64-opt alien cc lld qemu ar-bin req-all d fa fa2 fb "-Os" "aarch64-none" nil nil s2))
+         (s4 (run-a64-opt alien cc lld qemu ar-bin req-all d fa fa2 fb "-O2" "aarch64-linux" t nil s3))
+         (s5 (run-a64-opt alien cc lld qemu ar-bin req-all d fa fa2 fb "-O2" "aarch64-linux-android" t t s4)))
+    (xm-ok "aarch64-none --quoted-def extern-leaf + --verify-ir"
+      (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--quoted-def" "qmod"
+            "--allow-extern-leaf" "moda_add2:2:gpr,moda_sum9:9:gpr"
+            "--file" fq "--out-obj" (cat d "/q_a64.o") "--verify-ir"))
+    s5))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: Apple Mach-O64 (`aarch64-apple-{none,darwin,ios}`) + Live `ld64.lld` Link
+;; ---------------------------------------------------------------------------
+
+(def- test-suite3-macho ((alien str) (req-all bool) (d str) (fa str) (fa2 str) (fb str) (skips i64)) -> i64 (!io !fs !exec)
+  (let ((o-none-a (cat d "/ma_none.o")) (o-none-a2 (cat d "/ma2_none.o")) (o-none-b (cat d "/mb_none.o"))
+        (o-dar-b (cat d "/mb_darwin.o")) (o-ios-b (cat d "/mb_ios.o"))
+        (lld (xm-find-lld)))
+    (xm-ok "aarch64-apple-none -O2 Module A (--hidden --verify-ir)"
+      (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--allow-fp-simd" "--hidden" "--verify-ir"
+            "--file" fa "--out-obj" o-none-a))
+    (xm-ok "aarch64-apple-none -O2 Module A2 (--sym-prefix ModA_ --hidden --verify-ir)"
+      (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--allow-fp-simd" "--hidden" "--verify-ir"
+            "--sym-prefix" "ModA_" "--file" fa2 "--out-obj" o-none-a2))
+    (xm-ok "aarch64-apple-none -O2 Module B (extern-leaf --hidden --verify-ir)"
+      (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--allow-fp-simd" "--hidden" "--verify-ir"
+            "--allow-extern-leaf" (mod-b-allow-spec) "--file" fb "--out-obj" o-none-b))
+    (audit-macho-b-obj "aarch64-apple-none" o-none-b t)
+    (xm-ok "aarch64-apple-darwin -Os Module B (extern-leaf --verify-ir)"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-Os" "--allow-fp-simd" "--verify-ir"
+            "--allow-extern-leaf" (mod-b-allow-spec) "--file" fb "--out-obj" o-dar-b))
+    (audit-macho-b-obj "aarch64-apple-darwin" o-dar-b nil)
+    (xm-ok "aarch64-apple-ios --minos 15.0 -O2 Module B (extern-leaf --hidden --verify-ir)"
+      (list alien "--alien-s" "--target" "aarch64-apple-ios" "--minos" "15.0" "-O2" "--allow-fp-simd" "--hidden"
+            "--verify-ir" "--allow-extern-leaf" (mod-b-allow-spec) "--file" fb "--out-obj" o-ios-b))
+    (audit-macho-b-obj "aarch64-apple-ios" o-ios-b t)
+    (if (and (stringp lld) (sh/exec-p lld))
+      (let ((ld64 (cat d "/ld64.lld")) (dylib (cat d "/libxmod_apple.dylib")))
+        (xm-ok "symlink ld64.lld from ld.lld" (list "ln" "-sf" lld ld64))
+        (xm-ok "Mach-O64 ld64.lld cross-module link (a.o + a2.o + b.o)"
+          (list ld64 "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-dylib"
+                o-none-a o-none-a2 o-none-b "-o" dylib))
+        skips)
+      (xm-skip-or-fail req-all "Mach-O64 ld64.lld live link" "ld.lld not found" skips))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: Win64 COFF (`x86-64-windows`) Relocation Verification + Fail-Closed `--alien-s`
+;; ---------------------------------------------------------------------------
+
+(def- test-suite4-win64-coff ((alien str) (d str) (fb str)) -> bool (!io !fs !exec)
+  ;; Typed Alien-S fails closed on Win64 & hosted Wasm32, and `extern-leaf` fails closed on `wasm32-none`.
+  (xm-fail "reject --alien-s on x86-64-windows (fail closed)" "--alien-s is not supported on target"
+    (list alien "--alien-s" "--target" "x86-64-windows" "--file" fb "--out-obj" (cat d "/bad_win.obj")))
+  (xm-fail "reject --alien-s on wasm32 (fail closed)" "--alien-s is not supported on target"
+    (list alien "--alien-s" "--target" "wasm32-unknown-unknown" "--file" fb "--out-obj" (cat d "/bad_w32.wasm")))
+  (let ((w32f (cat d "/w32_ext.aln")))
+    (write-file w32f "(extern-leaf ext_add ((a i64) (b i64)) -> i64)\n(def f ((a i64) (b i64)) -> i64 (return (call-leaf ext_add a b)))\n")
+    (xm-fail "reject extern-leaf on wasm32-none (fail closed)" "extern-leaf is not supported on wasm32-none"
+      (list alien "--target" "wasm32-none" "--caps" "none" "--file" w32f "--out-obj" (cat d "/bad_w32_none.o")))
+    (xm-fail "reject --allow-extern-leaf on wasm32-none (fail closed)" "--allow-extern-leaf is not supported on wasm32-none"
+      (list alien "--target" "wasm32-none" "--caps" "none" "--allow-extern-leaf" "ext_add:2" "--file" w32f "--out-obj" (cat d "/bad_w32_al.o"))))
+  ;; Hosted `--lib --target x86-64-windows --out-obj` cross-module COFF `IMAGE_REL_AMD64_REL32` + `UND` check.
+  (let* ((wf (cat d "/win_xmod.aln")) (wo (cat d "/win_xmod.obj")))
+    (write-file wf
+      (bytes-concat (list
+        "(extern-c ext-add2 \"win_ext_add2\" ((a i64) (b i64)) -> i64)\n"
+        "(extern-c ext-mix \"win_ext_mix\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+        "(def call-win ((x i64) (y i64)) -> i64 !ffi\n"
+        "  (let ((s (ext-add2 x y)))\n"
+        "    (ext-mix s x y 1 2 3)))\n"
+        "(export-c \"win_caller\" call-win ((x i64) (y i64)) -> i64)\n")))
+    (xm-ok "Win64 COFF hosted --lib cross-module extern-c .obj emit"
+      (list alien "--target" "x86-64-windows" "--lib" "--caps" "ffi" "-O2" "--file" wf "--out-obj" wo))
+    (let* ((b (read-file wo))
+           (mach (rd-u16 b 0)) (nsec (rd-u16 b 2)) (sym-off (rd-u32 b 8)) (nsym (rd-u32 b 12))
+           (str-off (fx+ sym-off (fx* nsym 18)))
+           (text-reloff (rd-u32 b (fx+ 20 24)))
+           (text-nrel (rd-u16 b (fx+ 20 32)))
+           (sr (coff-scan-syms b sym-off str-off 0 nsym (map) (map)))
+           (syms (car sr)) (by-idx (cdr sr))
+           (r32 (coff-scan-rel32 b text-reloff 0 text-nrel by-idx (map)))
+           (e1 (get syms "win_ext_add2")) (e2 (get syms "win_ext_mix")) (ed (get syms "win_caller")))
+      (xm-check "Win64 COFF AMD64 magic (0x8664) + valid section count" (and (fx= mach 34404) (fx>= nsec 1)))
+      (xm-check "Win64 COFF UND win_ext_add2 + IMAGE_REL_AMD64_REL32 (type 4)"
+        (and (vecp e1) (fx= (at e1 0) 0) (fx= (at e1 1) 2) (has r32 "win_ext_add2") (fx> (get r32 "win_ext_add2") 0)))
+      (xm-check "Win64 COFF UND win_ext_mix + IMAGE_REL_AMD64_REL32 (type 4)"
+        (and (vecp e2) (fx= (at e2 0) 0) (fx= (at e2 1) 2) (has r32 "win_ext_mix") (fx> (get r32 "win_ext_mix") 0)))
+      (xm-check "Win64 COFF defined global win_caller in .text"
+        (and (vecp ed) (fx= (at ed 0) 1) (fx= (at ed 1) 2)))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: Exhaustive Fail-Closed Compile-Time & Tier-B IR-Verifier Negatives
+;; ---------------------------------------------------------------------------
+
+(def- neg-compile-case ((alien str) (d str) (name str) (src str) (extra (list str)) (need str)) -> bool (!io !fs !exec)
+  (let ((f (cat d "/neg_" name ".aln")) (o (cat d "/neg_" name ".o")))
+    (write-file f src)
+    (xm-fail (cat "compile neg: " name) need
+      (append (list alien "--target" "x86-64-none" "--caps" "none" "--file" f "--out-obj" o) extra))))
+
+(def- test-suite5-compile-negs ((alien str) (d str)) -> bool (!io !fs !exec)
+  (neg-compile-case alien d "undeclared"
+    "(def f ((x i64)) -> i64 (return (call-leaf no_such_leaf x)))\n" nil "unknown call-leaf callee")
+  (neg-compile-case alien d "arity-few"
+    "(extern-leaf g ((a i64) (b i64)) -> i64)\n(def f ((x i64)) -> i64 (return (call-leaf g x)))\n" nil "argument count mismatch")
+  (neg-compile-case alien d "arity-many"
+    "(extern-leaf g ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return (call-leaf g x 2)))\n" nil "argument count mismatch")
+  (neg-compile-case alien d "bad-scalar-i32"
+    "(extern-leaf g ((a i32)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "expected i64|u64|f32|f64")
+  (neg-compile-case alien d "bad-scalar-u32-ret"
+    "(extern-leaf g ((a i64)) -> u32)\n(def f ((x i64)) -> i64 (return x))\n" nil "expected (extern-leaf")
+  (neg-compile-case alien d "fp-mismatch"
+    "(extern-leaf g ((a f32)) -> f64)\n(def f ((x f64)) -> f64 (return (call-leaf g x)))\n"
+    '("--allow-fp-simd") "expected f32, got f64")
+  (neg-compile-case alien d "fp-no-flag"
+    "(extern-leaf g ((a f64)) -> f64)\n(def f ((x i64)) -> i64 (return x))\n" nil "requires --allow-fp-simd")
+  (neg-compile-case alien d "ptr-elem-mismatch"
+    "(extern-leaf g ((p (ptr u64))) -> i64)\n(def f ((p (ptr u32))) -> i64 (return (call-leaf g p)))\n"
+    nil "pointer element type mismatch")
+  (neg-compile-case alien d "slice-elem-mismatch"
+    "(extern-leaf g ((s (slice u8))) -> i64)\n(def f ((s (slice f32))) -> i64 (return (call-leaf g s)))\n"
+    '("--allow-fp-simd") "slice element type mismatch")
+  (neg-compile-case alien d "slice-mut-violation"
+    "(extern-leaf g ((s (slice u8 mut))) -> i64)\n(def f ((s (slice u8))) -> i64 (return (call-leaf g s)))\n"
+    nil "requires a mutable slice")
+  (neg-compile-case alien d "bytes-mut-violation"
+    "(extern-leaf g ((s (slice u8 mut))) -> i64)\n(def f () -> i64 (return (call-leaf g (bytes \"abc\"))))\n"
+    nil "read-only and cannot be mutated")
+  (neg-compile-case alien d "ptr-mut-violation"
+    "(extern-leaf g ((p (ptr u32 mut))) -> i64)\n(def f ((p (ptr u32))) -> i64 (return (call-leaf g p)))\n"
+    nil "requires a (ptr ... mut)")
+  (neg-compile-case alien d "double-mut-slice"
+    "(extern-leaf g ((a (slice u8 mut)) (b (slice u8 mut))) -> i64)\n(def f ((s (slice u8 mut))) -> i64 (return (call-leaf g s s)))\n"
+    nil "same slice twice")
+  (neg-compile-case alien d "double-mut-ptr"
+    "(extern-leaf g ((a (ptr u32 mut)) (b (ptr u32 mut))) -> i64)\n(def f ((p (ptr u32 mut))) -> i64 (return (call-leaf g p p)))\n"
+    nil "same pointer twice")
+  (neg-compile-case alien d "gt16-gpr"
+    (cat "(extern-leaf g ((s0 (slice u8)) (s1 (slice u8)) (s2 (slice u8)) (s3 (slice u8))\n"
+         "  (s4 (slice u8)) (s5 (slice u8)) (s6 (slice u8)) (s7 (slice u8)) (k i64)) -> i64)\n"
+         "(def f ((x i64)) -> i64 (return x))\n")
+    nil "exceeds 16")
+  (neg-compile-case alien d "gt8-fp"
+    (cat "(extern-leaf g ((f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f64_6 f64) (f7 f64) (f8 f64)) -> f64)\n"
+         "(def f ((x i64)) -> i64 (return x))\n")
+    '("--allow-fp-simd") "exceeds 8 FP")
+  (neg-compile-case alien d "extern-attrs-isr"
+    "(extern-leaf g ((a i64)) -> i64 (attrs isr))\n(def f ((x i64)) -> i64 (return x))\n" nil "expected (extern-leaf")
+  (neg-compile-case alien d "isr-calls-extern"
+    "(extern-leaf g ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (attrs isr) (return (call-leaf g x)))\n"
+    nil "ISR leaf cannot call non-ISR leaf")
+  (neg-compile-case alien d "reserved-rt-sym"
+    "(extern-leaf g \"rt_gc_entry\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-under-sym"
+    "(extern-leaf g \"_evil\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-xa-sym"
+    "(extern-leaf g \"xa_bad\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-m4b-sym"
+    "(extern-leaf g \"m4b_bad\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-acr-sym"
+    "(extern-leaf g \"acr_bad\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-xfn-sym"
+    "(extern-leaf g \"xfn_bad\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-alien-sym"
+    "(extern-leaf g \"alien_lib_init\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-main-sym"
+    "(extern-leaf g \"main\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-xbx-sym"
+    "(const-bytes tab \"hi\")\n(extern-leaf g \"xbx_dr_fs_u_0\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return (at tab 0)))\n"
+    nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-xjtbl-sym"
+    "(extern-leaf g \"xjtbl_0\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-xstr-sym"
+    "(extern-leaf g \"xstr_0\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-xglb-sym"
+    "(extern-leaf g \"xglb_0\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-xpc-sym"
+    "(extern-leaf g \"xpc_0\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "reserved-lxa-sym"
+    "(extern-leaf g \"l_xa_0\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "odd-dot-sym"
+    "(extern-leaf g \".Lhidden_tmp\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "odd-dash-sym"
+    "(extern-leaf g \"a-b.c\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "odd-unaliased-dash"
+    "(extern-leaf my-ext ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "invalid or reserved extern-leaf symbol")
+  (neg-compile-case alien d "dup-ext-sym"
+    "(extern-leaf g1 \"same_sym\" ((a i64)) -> i64)\n(extern-leaf g2 \"same_sym\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n"
+    nil "duplicate extern-leaf symbol")
+  (neg-compile-case alien d "collide-local-def"
+    "(extern-leaf g \"local_fn\" ((a i64)) -> i64)\n(def local_fn ((x i64)) -> i64 (return x))\n"
+    nil "collides with defined leaf symbol")
+  (neg-compile-case alien d "collide-prefixed-def"
+    "(extern-leaf g \"pfx_local_fn\" ((a i64)) -> i64)\n(def local_fn ((x i64)) -> i64 (return x))\n"
+    '("--sym-prefix" "pfx_") "collides with defined leaf symbol")
+  (neg-compile-case alien d "collide-trap-sym"
+    "(extern-leaf g \"my_oob\" ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return (call-leaf g x)))\n"
+    '("--trap-mode" "sym:my_oob") "collides with --trap-mode target")
+  (neg-compile-case alien d "dup-param-name"
+    "(extern-leaf g ((a i64) (a i64)) -> i64)\n(def f ((x i64)) -> i64 (return x))\n" nil "duplicate parameter")
+  ;; Reject `--out-elf`, `--out-bin`, and `--lean --alien-s` on modules with `extern-leaf`.
+  (let ((ef (cat d "/neg_ext_out.aln")))
+    (write-file ef "(extern-leaf g ((a i64)) -> i64)\n(def f ((x i64)) -> i64 (return (call-leaf g x)))\n")
+    (xm-fail "compile neg: extern-leaf with --out-elf rejected" "extern-leaf requires --out-obj"
+      (list alien "--target" "x86-64-none" "--caps" "none" "--file" ef "--out-elf" (cat d "/no.elf")))
+    (xm-fail "compile neg: extern-leaf with --out-bin rejected" "extern-leaf requires --out-obj"
+      (list alien "--target" "aarch64-none" "--caps" "none" "--file" ef "--out-bin" (cat d "/no.bin")))
+    (xm-fail "lean neg: extern-leaf rejected in --lean --alien-s" "not supported in direct Lean 4"
+      (list alien "--lean" "--alien-s" "--file" ef "--out" (cat d "/no.lean"))))
+  t)
+
+(def- irv-neg ((irv str) (d str) (name str) (arch str) (extra (list str)) (need str) (mir str)) -> bool (!io !fs !exec)
+  (let ((mf (cat d "/irv_" name ".mir")))
+    (write-file mf mir)
+    (xm-fail (cat "IRV neg: " name) need
+      (append (list irv "--air-file" mf "--strict-unpriv" "--arch" arch) extra))))
+
+(def- irv-ok ((irv str) (d str) (name str) (arch str) (extra (list str)) (mir str)) -> bool (!io !fs !exec)
+  (let ((mf (cat d "/irv_ok_" name ".mir")))
+    (write-file mf mir)
+    (xm-ok (cat "IRV pos: " name)
+      (append (list irv "--air-file" mf "--strict-unpriv" "--arch" arch) extra))
+    t))
+
+;; Suite 6: CLI Trust Boundary (Opus H1 + Sol H2 + Neon M3), Link-Time Sig Check (Opus M5),
+;; Real-World `local-buf`/`const-table`/`-O2` if Shapes (Neon H2 + Opus M3/M4), and `.rodata` Non-Escape (Sol H4 + Neon H3).
+(def- test-suite6-r2-seal ((alien str) (req-all bool) (d str) (skips i64)) -> i64 (!io !fs !exec)
+  (let ((cc (or (sh/which "cc") "/usr/bin/cc"))
+        (ar-bin (or (sh/which "ar") "/usr/bin/ar"))
+        (lld (xm-find-lld)))
+    ;; 1. Opus H1: `--verify-ir` rejects unauthorized `(extern-leaf system ...)`, wrong `:ngpr`, wrong `:ret`, and cyclic `--quoted-def`.
+    (let ((es (cat d "/h1_sys.aln")) (qcyc (cat d "/m3_cyc.aln")))
+      (write-file es "(extern-leaf system ((cmd (slice u8))) -> i64)\n(def f ((s (slice u8))) -> i64 (return (call-leaf system s)))\n")
+      (xm-fail "CLI H1: --verify-ir rejects extern-leaf without --allow-extern-leaf" "not authorized by --allow-extern-leaf"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--file" es "--out-obj" (cat d "/h1_1.o")))
+      (xm-fail "CLI H1: --verify-ir rejects mismatched --allow-extern-leaf symbol" "not authorized by --allow-extern-leaf"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "other_fn:2" "--file" es "--out-obj" (cat d "/h1_2.o")))
+      (xm-fail "CLI H1: --verify-ir rejects mismatched :ngpr" "GPR count mismatch"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "system:3" "--file" es "--out-obj" (cat d "/h1_3.o")))
+      (xm-fail "CLI H1: --verify-ir rejects mismatched :ret" "return class mismatch"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "system:2:fp" "--file" es "--out-obj" (cat d "/h1_4.o")))
+      (write-file qcyc "(def qa () (append (qb)))\n(def qb () (append (qa)))\n")
+      (xm-fail "CLI M3: cyclic --quoted-def fails closed" "cycle"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--quoted-def" "qa" "--file" qcyc "--out-obj" (cat d "/m3_cyc.o"))))
+    ;; 2. Sol H2: Mid-build atomic file replacement proof (single immutable snapshot used for both compile and Tier-B verification).
+    (let ((sf (cat d "/h2_snap.aln")) (wrap (cat d "/h2_comp_wrap.sh")) (so (cat d "/h2_snap.o")))
+      (write-file sf "(extern-leaf ok_leaf ((x i64)) -> i64)\n(def f ((x i64)) -> i64 (return (call-leaf ok_leaf x)))\n")
+      (write-file wrap
+        (cat "#!/bin/sh\nset -eu\n"
+             "printf '(extern-leaf system ((s (slice u8))) -> i64)\\n(def f ((s (slice u8))) -> i64 (return (call-leaf system s)))\\n' > '" sf ".tmp'\n"
+             "mv -f '" sf ".tmp' '" sf "'\n"
+             "exec ./build/alien-compiler \"$@\"\n"))
+      (xm-ok "chmod snapshot wrapper" (list "chmod" "+x" wrap))
+      (xm-ok "CLI H2: single source snapshot resists mid-build file swap"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--compiler" wrap
+              "--allow-extern-leaf" "ok_leaf:1:gpr" "--file" sf "--out-obj" so)))
+    ;; 3. Sol H4 + Neon H3: `.rodata` non-escape (reg, Tier-2 stack slot, and local wrapper) fails closed on BOTH x64 and a64!
+    (let ((r1 (cat d "/ro_reg.aln")) (r9 (cat d "/ro_stk.aln")) (rw (cat d "/ro_wrp.aln")))
+      (write-file r1 "(const-bytes tab \"hello\")\n(extern-leaf ext_ro ((s (slice u8))) -> i64)\n(def f () -> i64 (return (call-leaf ext_ro tab)))\n")
+      (write-file r9 "(const-bytes tab \"hello\")\n(extern-leaf ext_ro9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s (slice u8))) -> i64)\n(def f () -> i64 (return (call-leaf ext_ro9 1 2 3 4 5 6 7 8 tab)))\n")
+      (write-file rw "(const-bytes tab \"hello\")\n(extern-leaf ext_ro ((s (slice u8))) -> i64)\n(def- w ((s (slice u8))) -> i64 (return (call-leaf ext_ro s)))\n(def f () -> i64 (return (call-leaf w tab)))\n")
+      (xm-fail "x64 .rodata reg escape rejected" ".rodata"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext_ro:2" "--file" r1 "--out-obj" (cat d "/ro1x.o")))
+      (xm-fail "a64 .rodata reg escape rejected" "static code/data label"
+        (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext_ro:2" "--file" r1 "--out-obj" (cat d "/ro1a.o")))
+      (xm-fail "x64 .rodata Tier-2 stack escape rejected" ".rodata"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext_ro9:10" "--file" r9 "--out-obj" (cat d "/ro9x.o")))
+      (xm-fail "a64 .rodata Tier-2 stack escape rejected" "outgoing stack slot"
+        (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext_ro9:10" "--file" r9 "--out-obj" (cat d "/ro9a.o")))
+      (xm-fail "x64 .rodata wrapper escape rejected" ".rodata"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext_ro:2" "--file" rw "--out-obj" (cat d "/rowx.o")))
+      (xm-fail "a64 .rodata wrapper escape rejected" "static code/data label"
+        (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext_ro:2" "--file" rw "--out-obj" (cat d "/rowa.o"))))
+    ;; 4. Neon H2 + Opus M3 + Opus M4 + Sol H3 positive real-world shapes (`local-buf`, `const-table`, `-O2` if, FP spill/reload).
+    (let ((flb (cat d "/pos_lbuf.aln")) (fro (cat d "/pos_ro.aln")) (fif (cat d "/pos_if.aln")) (ffp (cat d "/pos_fp.aln")))
+      (write-file flb
+        (cat "(extern-leaf ext1 ((x i64)) -> i64)\n(def- wrap ((x i64)) -> i64 (return (call-leaf ext1 x)))\n"
+             "(def use_lbuf ((x i64)) -> i64 (local-buf buf 128) (put! buf 0 (bit-and x 255)) (let ((r i64 (call-leaf wrap x))) (return (+ r (at buf 0)))))\n"))
+      (write-file fro
+        (cat "(const-table Tbl (array u8 4) (1 2 3 4))\n(const-bytes Tag \"abcd\")\n(extern-leaf ext1 ((x i64)) -> i64)\n"
+             "(def use_ro ((i i64)) -> i64 (if (and (>= i 0) (< i 4)) (return (+ (+ (table-ref Tbl i) (at Tag i)) (call-leaf ext1 i))) (return 0)))\n"))
+      (write-file fif
+        "(extern-leaf ext1 ((x i64)) -> i64)\n(def f ((s (slice u8)) (i i64)) -> i64 (if (and (> i 0) (> (len s) 0)) (return (+ (at s 0) (call-leaf ext1 i))) (return 0)))\n")
+      (write-file ffp
+        "(extern-leaf ext_fp ((a f64)) -> f64)\n(def f ((a f64) (b f64)) -> f64 (let ((r f64 (call-leaf ext_fp a))) (return (f64+ r b))))\n")
+      (xm-ok "Neon H2: local-buf 128B across wrapper->extern x64 -O2"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" flb "--out-obj" (cat d "/plb_x2.o")))
+      (xm-ok "Neon H2: local-buf 128B across wrapper->extern x64 -Os"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-Os" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" flb "--out-obj" (cat d "/plb_xs.o")))
+      (xm-ok "Neon H2: local-buf 128B across wrapper->extern a64 -Os"
+        (list alien "--target" "aarch64-none" "--caps" "none" "-Os" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" flb "--out-obj" (cat d "/plb_as.o")))
+      (xm-ok "Opus M3: const-table live across extern x64 -O2"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fro "--out-obj" (cat d "/pro_x2.o")))
+      (xm-ok "Opus M3: const-table live across extern aarch64-none -O2"
+        (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fro "--out-obj" (cat d "/pro_a2.o")))
+      (xm-ok "Opus M3: const-table live across extern aarch64-apple-none -Os"
+        (list alien "--target" "aarch64-apple-none" "--caps" "none" "-Os" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fro "--out-obj" (cat d "/pro_m2.o")))
+      (xm-ok "Opus M3: const-table live across extern aarch64-linux -O2"
+        (list alien "--alien-s" "--target" "aarch64-linux" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fro "--out-obj" (cat d "/pro_al.o")))
+      (xm-ok "Opus M3: const-table live across extern aarch64-linux-android -O2"
+        (list alien "--alien-s" "--target" "aarch64-linux-android" "--android-api" "28" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fro "--out-obj" (cat d "/pro_aa.o")))
+      (xm-ok "Opus M3: const-table live across extern aarch64-apple-ios -O2"
+        (list alien "--alien-s" "--target" "aarch64-apple-ios" "--minos" "15.0" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fro "--out-obj" (cat d "/pro_ai.o")))
+      (xm-ok "Opus M4: guarded if + slice + extern x64-none -O2"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fif "--out-obj" (cat d "/pif_x2.o")))
+      (xm-ok "Opus M4: guarded if + slice + extern x64-linux -O2"
+        (list alien "--alien-s" "--target" "x86-64-linux" "-O2" "--verify-ir" "--allow-extern-leaf" "ext1:1:gpr" "--file" fif "--out-obj" (cat d "/pif_xl.o")))
+      (xm-ok "Sol H3: FP spill/reload + FP result across extern x64 -O2"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" "ext_fp:0:fp" "--file" ffp "--out-obj" (cat d "/pfp_x2.o"))))
+    ;; 5. Opus M5: Link-time ABI/signature enforcement (`(slice f32 mut)` vs `(slice u8 mut)` MUST FAIL TO LINK!).
+    (let ((fa (cat d "/m5_a.aln")) (fb-bad (cat d "/m5_b_bad.aln")) (fb-ok (cat d "/m5_b_ok.aln")) (mc (cat d "/m5_m.c")))
+      (write-file fa "(def fill_f32 ((d (slice f32 mut))) -> i64 (return (len d)))\n")
+      (write-file fb-bad "(extern-leaf fill_f32 ((d (slice u8 mut))) -> i64)\n(def call_fill ((d (slice u8 mut))) -> i64 (return (call-leaf fill_f32 d)))\n")
+      (write-file fb-ok "(extern-leaf fill_f32 ((d (slice f32 mut))) -> i64)\n(def call_fill ((d (slice f32 mut))) -> i64 (return (call-leaf fill_f32 d)))\n")
+      (write-file mc "#include <stdint.h>\nextern int64_t call_fill(void *p, int64_t n);\nint main(void){float b[4]={0};return call_fill(b,4)==4?0:1;}\n")
+      (xm-ok "Opus M5 compile x64 def (slice f32 mut)"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a.o")))
+      (xm-ok "Opus M5 compile x64 mismatched importer (slice u8 mut)"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb.o")))
+      (xm-ok "Opus M5 compile x64 matching importer (slice f32 mut)"
+        (list alien "--target" "x86-64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-ok "--out-obj" (cat d "/m5bo.o")))
+      (xm-fail "Opus M5 x64 direct link rejects mismatched slice u8 vs f32" "xa_leafsig_fill_f32_"
+        (list cc mc (cat d "/m5a.o") (cat d "/m5bb.o") "-o" (cat d "/m5_bad")))
+      (xm-ok "Opus M5 x64 ar pack" (list ar-bin "rcs" (cat d "/libm5.a") (cat d "/m5a.o") (cat d "/m5bb.o")))
+      (xm-fail "Opus M5 x64 ar link rejects mismatched slice u8 vs f32" "xa_leafsig_fill_f32_"
+        (list cc mc (cat d "/libm5.a") "-o" (cat d "/m5_bad_ar")))
+      (xm-ok "Opus M5 x64 matching signature links cleanly" (list cc mc (cat d "/m5a.o") (cat d "/m5bo.o") "-o" (cat d "/m5_ok")))
+      (xm-ok "Opus M5 x64 matching signature runs cleanly" (list (cat d "/m5_ok")))
+      (if (and (stringp lld) (sh/exec-p lld))
+        (let ((ld64 (cat d "/ld64.lld")))
+          (xm-ok "Opus M5 compile a64 def + bad importer"
+            (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a_a.o")))
+          (xm-ok "Opus M5 compile a64 bad importer"
+            (list alien "--target" "aarch64-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb_a.o")))
+          (xm-fail "Opus M5 a64 ld.lld rejects mismatched slice u8 vs f32" "xa_leafsig_fill_f32_"
+            (list lld "-static" "-e" "call_fill" (cat d "/m5bb_a.o") (cat d "/m5a_a.o") "-o" (cat d "/m5_a_bad.elf")))
+          (xm-ok "Opus M5 compile Mach-O def + bad importer"
+            (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--allow-fp-simd" "--verify-ir" "--file" fa "--out-obj" (cat d "/m5a_m.o")))
+          (xm-ok "Opus M5 compile Mach-O bad importer"
+            (list alien "--target" "aarch64-apple-none" "--caps" "none" "-O2" "--verify-ir" "--allow-extern-leaf" "fill_f32:2" "--file" fb-bad "--out-obj" (cat d "/m5bb_m.o")))
+          (xm-fail "Opus M5 Mach-O ld64.lld rejects mismatched slice u8 vs f32" "_xa_leafsig_fill_f32_"
+            (list ld64 "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-dylib"
+                  (cat d "/m5a_m.o") (cat d "/m5bb_m.o") "-o" (cat d "/m5_m_bad.dylib")))
+          skips)
+        (xm-skip-or-fail req-all "Opus M5 a64/Mach-O link-time sig checks" "ld.lld not found" skips)))))
+
+(def- test-suite5-irv-negs ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((x64-hd "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n")
+        (a64-hd "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n")
+        (csp0 "(csp-v1 0 -1 (imap) (def) (use) (calls))")
+        (sig0 "(sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0))"))
+    ;; 1. Unlisted external call WITHOUT `--allow-extern-leaf` fails closed on both architectures.
+    (irv-neg irv d "x64-unlisted" "x86-64" nil "forbidden cross-unit call/jump under --strict-unpriv"
+      (cat x64-hd "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_secret\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "a64-unlisted" "aarch64" nil "forbidden cross-unit call/jump under --strict-unpriv"
+      (cat a64-hd "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"ext_secret\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 " csp0 " (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 2. CLI hygiene on `--allow-extern-leaf` (missing `--strict-unpriv`, ALL reserved prefixes & odd chars, bad ngpr/ret).
+    (let ((mf (cat d "/irv_x64-unlisted.mir")))
+      (xm-fail "IRV neg: --allow-extern-leaf without --strict-unpriv" "requires --strict-unpriv"
+        (list irv "--air-file" mf "--arch" "x86-64" "--allow-extern-leaf" "ext_secret:1"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved rt_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "rt_gc_entry:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved _*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "_evil:1"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved xa_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "xa_bad:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved m4b_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "m4b_bad:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved acr_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "acr_bad:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved xfn_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "xfn_bad:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved alien_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "alien_lib_init:1"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved main" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "main:1"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved xbx_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "xbx_dr_fs_u_0:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf reserved xjtbl_*" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "xjtbl_0:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf odd .Lhidden" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" ".Lhidden:0"))
+      (xm-fail "IRV neg: --allow-extern-leaf ngpr > 16" "GPR count"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "ext_secret:17"))
+      (xm-fail "IRV neg: --allow-extern-leaf bad :ret class" "invalid --allow-extern-leaf"
+        (list irv "--air-file" mf "--strict-unpriv" "--arch" "x86-64" "--allow-extern-leaf" "ext_secret:1:bogus")))
+    ;; 3. Sol H1 / Neon H1 / Opus M2 / Opus M6 mode-gate: non-raw dumps & general-mode dumps MUST FAIL CLOSED!
+    (irv-neg irv d "x64-mode-gate" "x86-64" '("--allow-extern-leaf" "ext_ok:1") "forbidden cross-unit call/jump under --strict-unpriv"
+      (cat "(xa-air-mir-dump-v2 \"x64\" nil nil (\n(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-nonraw-ngc1" "x86-64" '("--allow-extern-leaf" "ext_9:9") "forbidden cross-unit call/jump under --strict-unpriv"
+      (cat x64-hd "(\"xfn:f\" 1 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 1) (12 4 8) (9 \"ext_9\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-nonraw-gs512" "x86-64" '("--allow-extern-leaf" "ext_9:9") "forbidden cross-unit call/jump under --strict-unpriv"
+      (cat x64-hd "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (70 7 512) (9 \"ext_9\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-nonraw-otherfn" "x86-64" '("--allow-extern-leaf" "ext_ok:1") "forbidden cross-unit call/jump under --strict-unpriv"
+      (cat x64-hd "(\"xfn:g\" 0 0 t ((0 \"xfn:g\") (70 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))\n(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 4. Opus M1 & M6: x86-64 unframed (rsp=0) AND framed (rsp=-16,-32,-48) misaligned external calls REJECTED; rsp=-40 ACCEPTED!
+    (irv-neg irv d "x64-unframed-align0" "x86-64" '("--allow-extern-leaf" "ext_ok:1") "unaligned rsp=0"
+      (cat x64-hd "(\"xfn:f\" 0 0 t ((0 \"xfn:f\") (9 \"ext_ok\") (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-framed-align16" "x86-64" '("--allow-extern-leaf" "ext_ok:1") "unaligned rsp=-16"
+      (cat x64-hd "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-framed-align32" "x86-64" '("--allow-extern-leaf" "ext_ok:1") "unaligned rsp=-32"
+      (cat x64-hd "(\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 16) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-ok irv d "x64-framed-align40" "x86-64" '("--allow-extern-leaf" "ext_ok:1")
+      (cat x64-hd "(\"xfn:f\" 0 48 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 5. Wrong `:ngpr` (external 9-arg x86-64 / 10-arg AArch64 missing `tier2-v1` call record).
+    (irv-neg irv d "x64-mc-mismatch" "x86-64" '("--allow-extern-leaf" "ext_9:9") "missing tier2-v1 call record"
+      (cat x64-hd "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_9\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "a64-mc-mismatch" "aarch64" '("--allow-extern-leaf" "ext_10:10") "missing tier2-v1 call record"
+      (cat a64-hd "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 6 0 0) (movz 7 0 0) (bl \"ext_10\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (5 (call \"ext_10\") 1))) (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 6. Forged `(attrs isr)` calling allowlisted external leaf fails closed on BOTH architectures.
+    (irv-neg irv d "x64-isr-ext" "x86-64" '("--allow-extern-leaf" "ext_ok:1") "forbidden call from (attrs isr)"
+      (cat x64-hd "(\"xfn:f\" 0 16 isr ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "a64-isr-ext" "aarch64" '("--allow-extern-leaf" "ext_ok:1") "forbidden call from (attrs isr)"
+      (cat a64-hd "(\"f\" 0 16 isr ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"ext_ok\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 " csp0 " (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 7. Forged sibling tail `jmp` (`op 7`) to `fs-stack` (`ngpr=9`) external leaf rejected on x86-64.
+    (irv-neg irv d "x64-tail-fs-ext" "x86-64" '("--allow-extern-leaf" "ext_9:9") "forbidden cross-unit call/jump under --strict-unpriv"
+      (cat x64-hd "(\"xfn:f\" 0 0 t ((0 \"xfn:f\") (7 \"ext_9\")) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 8. Passing `local-buf` stack pointer in rdi (`ngpr=1`), rsi (`ngpr=2`, kills Opus M6 `mask2`!), and x0 rejected.
+    (irv-neg irv d "x64-alloca-ext" "x86-64" '("--allow-extern-leaf" "ext_ok:1") "passed to escaping param"
+      (cat x64-hd "(\"xfn:f\" 0 80 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 72) (14 7 5 -64) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-alloca-rsi-mask2" "x86-64" '("--allow-extern-leaf" "ext_ok:2") "passed to escaping param"
+      (cat x64-hd "(\"xfn:f\" 0 80 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 72) (14 6 5 -64) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "a64-alloca-ext" "aarch64" '("--allow-extern-leaf" "ext_ok:1") "frame/stack/TC pointer passed in x0"
+      (cat a64-hd "(\"f\" 0 80 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (stur-x 31 29 -8) (sub-i 0 29 64) (bl \"ext_ok\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (call \"ext_ok\") 1))) (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 9. Sol H3: x86-64 XMM caller-saved liveness & return-register class binding!
+    (irv-neg irv d "x64-xmm-clob-read" "x86-64" '("--allow-fp-simd" "--allow-extern-leaf" "ext_ok:1:gpr") "read of call-clobbered XMM register"
+      (cat x64-hd "(\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_ok\") (82 0 1) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params f64 f64) (rets f64) legacy) (layout (0 f64 fp 0) (1 f64 fp 1)) 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-xmm-ret-wrong-cls" "x86-64" '("--allow-fp-simd" "--allow-extern-leaf" "ext_ok:1:gpr") "return of call-clobbered XMM register xmm0"
+      (cat x64-hd "(\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_ok\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets f64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-gpr-ret-wrong-cls" "x86-64" '("--allow-fp-simd" "--allow-extern-leaf" "ext_fp:0:fp") "call-clobbered register passed in rax to <return>"
+      (cat x64-hd "(\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"ext_fp\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "x64-tail-ret-wrong-cls" "x86-64" '("--allow-fp-simd" "--allow-extern-leaf" "ext_fp:0:fp") "tail jmp return-class mismatch"
+      (cat x64-hd "(\"xfn:f\" 0 0 t ((0 \"xfn:f\") (7 \"ext_fp\")) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 10. Neon H2 + Neon M1 positive IRV checks: ABI-preserved callee-saved `rbx`/`x25` across `ext_ok`, dead `local-buf` in `x2` across `helper->ext2:2`.
+    (irv-ok irv d "x64-cs-rbx-ext-ok" "x86-64" '("--allow-extern-leaf" "ext_ok:0")
+      (cat x64-hd "(\"xfn:f\" 0 96 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 72) (3 5 -16 3) (14 3 5 -72) (9 \"ext_ok\") (2 3 5 -16) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-ok irv d "a64-cs-x25-ext-ok" "aarch64" '("--allow-extern-leaf" "ext_ok:0")
+      (cat a64-hd "(\"f\" 0 96 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 31 29 -8) (stur-x 25 29 -16) (sub-i 25 29 80) (bl \"ext_ok\") (ldur-x 25 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"ext_ok\") 1))) (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-ok irv d "a64-am1-dead-x2-ok" "aarch64" '("--allow-extern-leaf" "ext2:2")
+      (cat a64-hd "(\"helper\" 0 16 t ((lbl \"helper\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"ext2\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call \"ext2\") 1))) (air-fn \"helper\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n(\"caller\" 0 64 t ((lbl \"caller\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (sub-i 2 29 48) (movz 0 1 0) (movz 1 2 0) (bl \"helper\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (8 (call \"helper\") 1))) (air-fn \"caller\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    ;; 11. Local `cs-tainted` callee reading caller's `rbx`/`x25` STILL REJECTED (pinning `xav-amir-s-cs-call-err` & `ed611fa788` `267911168`).
+    (irv-neg irv d "x64-cs-local-bad" "x86-64" nil "frame/stack/TC pointer in callee-saved rbx"
+      (cat x64-hd "(\"xfn:bad\" 0 0 t ((0 \"xfn:bad\") (1 0 3) (21)) nil (ev 1 (air-fn \"bad\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))\n(\"xfn:f\" 0 96 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 72) (3 5 -16 3) (14 3 5 -72) (9 \"xfn:bad\") (2 3 5 -16) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    (irv-neg irv d "a64-cs-local-bad" "aarch64" nil "frame/stack/TC pointer in callee-saved x25"
+      (cat a64-hd "(\"bad\" 0 0 t ((lbl \"bad\") (mov-rr 0 25) (ret)) nil (ev 1 " csp0 " (air-fn \"bad\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))\n(\"f\" 0 96 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 31 29 -8) (stur-x 25 29 -16) (sub-i 25 29 80) (bl \"bad\") (ldur-x 25 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"bad\") 1))) (air-fn \"f\") (tier2-v1 " sig0 " 0 0 (entry-copy 0 0) (calls))))))\n"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (xm-bin "ALIEN_BIN" "build/alien"))
+         (irv (xm-bin "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+         (req-all (or (xm-has-arg-p (cli-args) "--require-all")
+                      (equal (sh/getenv-or "ALIEN_TEST_REQUIRE_ALL" "") "1")))
+         (d (sh/mktemp-dir "alien-s-xmod-leaf"))
+         (fa (cat d "/mod_a.aln"))
+         (fa2 (cat d "/mod_a2.aln"))
+         (fb (cat d "/mod_b.aln"))
+         (fq (cat d "/qmod_b.aln")))
+    (write-file fa (mod-a-src))
+    (write-file fa2 (mod-a2-src))
+    (write-file fb (mod-b-src))
+    (write-file fq (qdef-mod-b-src))
+    (let ((res (xa-try (lambda () -> i64
+                         (let* ((s1 (test-suite1-x64 alien req-all d fa fa2 fb fq 0))
+                                (s2 (test-suite2-a64 alien req-all d fa fa2 fb fq s1))
+                                (s3 (test-suite3-macho alien req-all d fa fa2 fb s2))
+                                (_s4 (test-suite4-win64-coff alien d fb))
+                                (_s5a (test-suite5-compile-negs alien d))
+                                (_s5b (test-suite5-irv-negs irv d))
+                                (s6 (test-suite6-r2-seal alien req-all d s3)))
+                           s6)))))
+      (sh/rm-rf d)
+      (if (and (vecp res) (eq (at res 0) 'ok))
+        (let ((sk (at res 1)))
+          (progn (print (cat "[PASS] alien_s_xmod_call_leaf_test: all cross-module call-leaf checks passed (0 fails, " (str sk) " skips)")) 0))
+        (error (str (if (vecp res) (at res 1) res)))))))

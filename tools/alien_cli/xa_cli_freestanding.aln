@@ -54,6 +54,7 @@
     (print "  --allow-priv-isa          Permit target-matching privileged ISA intrinsics (off by default)")
     (print "  --allow-fp-simd           Permit unboxed f32/f64, portable v128 SIMD, and hardware popcnt in non-ISR leaves (off by default)")
     (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
+    (print "  --allow-extern-leaf <s..> Authorize external Typed Alien-S call-leaf symbols (<sym[:ngpr[:gpr|fp]],...>, repeatable)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -85,6 +86,7 @@
     ((equal k "warn-error") "-Werror")
     ((equal k "runtime-set") "--runtime")
     ((equal k "quoted-defs-rev") "--quoted-def")
+    ((equal k "allow-extern-leaf-rev") "--allow-extern-leaf")
     ((equal k "sources-rev") "--source")
     ((equal k "debug-prefix-map-rev") "--debug-prefix-map")
     ((equal k "target-set") "--target")
@@ -115,6 +117,7 @@
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32")
+      (equal k "allow-extern-leaf-rev")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -134,7 +137,7 @@
   (let ((fs-f (xac-first-active-key opts
                 (list "out-bin" "header-size-t" "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
                       "section" "sym-prefix" "leaf-align" "trap-mode"
-                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "ir-verify-bin")))
+                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-extern-leaf-rev" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -199,7 +202,11 @@
          (has-elf (not (null (get opts "bin"))))
          (has-bin (not (null (get opts "out-bin"))))
          (has-primary (or has-obj has-elf has-bin))
-         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section" "minos" "sdk-version" "android-api"))))
+         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section" "minos" "sdk-version" "android-api")))
+         (al-raw (get opts "allow-extern-leaf-rev"))
+         (al-err (if (null al-raw) nil
+                   (let ((r (xac-fs-parse-allow-ext-list (reverse al-raw) (map))))
+                     (if (car r) nil (cdr r))))))
     (cond
       ((get opts "otel")
        "--otel is unsupported on freestanding or compact-tc targets")
@@ -231,6 +238,8 @@
       ((and wasm-none-p (get opts "allow-priv-isa")) "--allow-priv-isa is not supported on wasm32-none")
       ((and wasm-none-p (not (null (get opts "emit-mir")))) "--emit-mir is not supported on wasm32-none")
       ((and wasm-none-p (get opts "verify-ir")) "--verify-ir is not supported on wasm32-none")
+      ((and wasm-none-p (not (null al-raw))) "--allow-extern-leaf is not supported on wasm32-none")
+      ((not (null al-err)) al-err)
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
       ((and (not apple-p) (not (null (get opts "minos")))) "--minos requires an Apple AArch64 target")
       ((and (not apple-p) (not (null (get opts "sdk-version")))) "--sdk-version requires an Apple AArch64 target")
@@ -426,10 +435,10 @@
     (let ((p (car pairs)))
       (xac-fs-push-flags opts (cdr pairs) (xac-push-opt-flag rev (cdr p) (get opts (car p)))))))
 
-;; Build the compiler argv for freestanding xa-compile-air-obj-cli using staged output paths.
-(def- xac-fs-compile-argv ((opts xac-Opts) (compiler str) (staged (list (vec any))) (tmp-mir any)) -> xac-StrList
+;; Build the compiler argv for freestanding xa-compile-air-obj-cli using immutable snapshot input and staged output paths.
+(def- xac-fs-compile-argv ((opts xac-Opts) (compiler str) (snap-file str) (staged (list (vec any))) (tmp-mir any)) -> xac-StrList
   (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--"
-                            "--target" (xac-target-name opts) "--file" (get opts "file"))))
+                            "--target" (xac-target-name opts) "--file" snap-file)))
          (r1 (xac-push-opt-flag
                (xac-push-opt-flag (xac-push-opt-flag r0 "--alien-s" (get opts "alien-s"))
                  "--lib" (get opts "lib"))
@@ -474,8 +483,248 @@
      (cat "could not publish output: " (at (car staged) 2)))
     (t (xac-fs-publish-staged (cdr staged)))))
 
-;; Run independent Tier-B alien-ir-verify over the staged MIR dump before publishing any output.
-(def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
+;; True when `s` is a valid non-reserved C/linker identifier `[A-Za-z][A-Za-z0-9_]*` for `--allow-extern-leaf`.
+(def- xac-fs-ext-sym-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (byte s i)))
+      (if (if (fx= i 0)
+            (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)))
+            (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+        (xac-fs-ext-sym-chars-p s (fx+ i 1) n) nil))))
+
+(def- xac-fs-ext-sym-ok-p ((s str)) -> bool
+  (and (fx> (len s) 0) (xac-fs-ext-sym-chars-p s 0 (len s))
+       (not (xac-starts-with-p s "rt_")) (not (xac-starts-with-p s "_"))
+       (not (xac-starts-with-p s "xa_")) (not (xac-starts-with-p s "m4b_"))
+       (not (xac-starts-with-p s "acr_")) (not (xac-starts-with-p s "xfn_"))
+       (not (xac-starts-with-p s "xfn:")) (not (xac-starts-with-p s "alien_"))
+       (not (xac-starts-with-p s "xbx_")) (not (xac-starts-with-p s "xjtbl_"))
+       (not (xac-starts-with-p s "xstr_")) (not (xac-starts-with-p s "xglb_"))
+       (not (xac-starts-with-p s "xpc_")) (not (xac-starts-with-p s "l_xa_"))
+       (not (equal s "main"))))
+
+;; Find first byte `b` in `s[i..n)`, or `-1`.
+(def- xac-fs-find-byte ((s str) (i i64) (n i64) (b i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (byte s i) b) i) (t (xac-fs-find-byte s (fx+ i 1) n b))))
+
+;; Parse unsigned decimal integer in `[0, 16]` from `s[i..n)`, returning `-1` on invalid input.
+(def- xac-fs-parse-ngpr ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i n) (if (and (fx>= acc 0) (fx<= acc 16)) acc -1))
+    (t (let ((c (byte s i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+             (if (fx> nv 16) -1 (xac-fs-parse-ngpr s (fx+ i 1) n nv)))
+           -1)))))
+
+;; Parse one `--allow-extern-leaf` token `sym[:ngpr[:gpr|fp|f32|f64]]` into `{sym -> (cons ngpr ret-cls)}`.
+(def- xac-fs-parse-allow-one ((tok str) (m (map str any))) -> (xac-Result any)
+  (let* ((n (len tok)) (col (xac-fs-find-byte tok 0 n 58)))
+    (cond
+      ((fx= n 0) (cons nil "invalid --allow-extern-leaf: empty symbol entry"))
+      ((fx>= col 0)
+       (let* ((sym (sub tok 0 col))
+              (col2 (xac-fs-find-byte tok (fx+ col 1) n 58))
+              (ns (sub tok (fx+ col 1) (if (fx< col2 0) n col2)))
+              (rs0 (if (fx< col2 0) "" (sub tok (fx+ col2 1) n)))
+              (rs (cond ((or (equal rs0 "f32") (equal rs0 "f64")) "fp") (t rs0)))
+              (r-ok (or (fx< col2 0) (equal rs "gpr") (equal rs "fp"))))
+         (if (or (fx= (len ns) 0) (not r-ok) (not (xac-fs-ext-sym-ok-p sym)))
+           (cons nil (cat "invalid --allow-extern-leaf entry: " tok))
+           (let ((ng (xac-fs-parse-ngpr ns 0 (len ns) 0)))
+             (cond
+               ((fx< ng 0) (cons nil (cat "invalid --allow-extern-leaf GPR count (expected 0..16): " tok)))
+               (t (let ((pv (cons ng rs)))
+                    (if (and (has m sym) (not (equal (get m sym) pv)))
+                      (cons nil (cat "conflicting --allow-extern-leaf entry for: " sym))
+                      (cons t (put m sym pv))))))))))
+      ((not (xac-fs-ext-sym-ok-p tok)) (cons nil (cat "invalid or reserved --allow-extern-leaf symbol: " tok)))
+      (t (let ((pv (cons -1 "")))
+           (if (and (has m tok) (not (equal (get m tok) pv)))
+             (cons nil (cat "conflicting --allow-extern-leaf entry for: " tok))
+             (cons t (put m tok pv))))))))
+
+;; Parse comma-separated `--allow-extern-leaf` string into `m`.
+(def- xac-fs-parse-allow-csv ((s str) (i i64) (n i64) (m (map str any))) -> (xac-Result any)
+  (let* ((c (xac-fs-find-byte s i n 44))
+         (tok (sub s i (if (fx< c 0) n c)))
+         (r (xac-fs-parse-allow-one tok m)))
+    (cond
+      ((null (car r)) r)
+      ((fx< c 0) r)
+      (t (xac-fs-parse-allow-csv s (fx+ c 1) n (cdr r))))))
+
+;; Parse repeated `--allow-extern-leaf` CLI flag values into `{sym -> (cons ngpr ret-cls)}`.
+(def- xac-fs-parse-allow-ext-list ((items xac-StrList) (m (map str any))) -> (xac-Result any)
+  (if (null items)
+    (cons t m)
+    (let* ((s (car items))
+           (r (if (fx= (len s) 0) (cons nil "empty value for --allow-extern-leaf")
+                (xac-fs-parse-allow-csv s 0 (len s) m))))
+      (if (null (car r)) r (xac-fs-parse-allow-ext-list (cdr items) (cdr r))))))
+
+;; Count flattened GPR parameter words (`slice`=2, `f32`/`f64`=0, `i64`/`u64`/`ptr`=1) of an `(extern-leaf ...)` param list.
+(def- xac-fs-ext-param-ngpr ((ps list) (acc i64)) -> i64
+  (if (not (pairp ps))
+    acc
+    (let* ((p (car ps)) (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil))
+           (add (cond ((or (eq ty 'f32) (eq ty 'f64)) 0)
+                      ((and (pairp ty) (eq (car ty) 'slice)) 2)
+                      (t 1))))
+      (xac-fs-ext-param-ngpr (cdr ps) (fx+ acc add)))))
+
+;; Extract `{lsym -> (cons ngpr ret-cls)}` from parsed Typed Alien-S forms, failing closed on malformed or duplicate `extern-leaf`.
+(def- xac-fs-collect-ext-specs ((forms list) (m (map str any)) (order xac-StrList)) -> (xac-Result any)
+  (if (not (pairp forms))
+    (cons t (cons m (reverse order)))
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'extern-leaf))
+        (let* ((n (len f))
+               (aliased (and (fx= n 6) (stringp (nth 2 f))))
+               (ok (or (fx= n 5) aliased)))
+          (if (not ok)
+            (cons nil "malformed (extern-leaf ...) declaration in source")
+            (let* ((lsym (cond (aliased (nth 2 f)) ((symbolp (nth 1 f)) (symbol-to-string (nth 1 f))) (t "")))
+                   (ps (if aliased (nth 3 f) (nth 2 f)))
+                   (arr (if aliased (nth 4 f) (nth 3 f)))
+                   (rty (if aliased (nth 5 f) (nth 4 f)))
+                   (rcls (cond ((or (eq rty 'f32) (eq rty 'f64)) "fp")
+                               ((or (eq rty 'i64) (eq rty 'u64)) "gpr")
+                               (t ""))))
+              (cond
+                ((or (fx= (len lsym) 0) (not (or (null ps) (pairp ps))) (not (eq arr '->)) (fx= (len rcls) 0))
+                 (cons nil (cat "malformed (extern-leaf ...) signature for: " lsym)))
+                ((has m lsym)
+                 (cons nil (cat "duplicate (extern-leaf ...) declaration for: " lsym)))
+                (t (xac-fs-collect-ext-specs (cdr forms)
+                     (put m lsym (cons (xac-fs-ext-param-ngpr ps 0) rcls))
+                     (cons lsym order)))))))
+        (xac-fs-collect-ext-specs (cdr forms) m order)))))
+
+;; Index top-level `(def|def-|defun|defun-local name () body)` forms into `(cons def-map dup-map)` for `--quoted-def` scan.
+(def- xac-fs-index-qdefs ((forms list) (m (map str any)) (dups xac-StrSet)) -> (pair (map str any) xac-StrSet)
+  (if (not (pairp forms))
+    (cons m dups)
+    (let ((f (car forms)))
+      (if (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'defun) (eq (car f) 'defun-local))
+               (fx= (len f) 4) (symbolp (nth 1 f)) (null (nth 2 f)))
+        (let ((nm (symbol-to-string (nth 1 f))))
+          (if (has m nm)
+            (xac-fs-index-qdefs (cdr forms) m (put dups nm t))
+            (xac-fs-index-qdefs (cdr forms) (put m nm (nth 3 f)) dups)))
+        (xac-fs-index-qdefs (cdr forms) m dups)))))
+
+;; Prepend reversed elements of `xs` onto `acc`.
+(def- xac-fs-rev-prepend ((xs list) (acc list)) -> list
+  (if (not (pairp xs)) acc (xac-fs-rev-prepend (cdr xs) (cons (car xs) acc))))
+
+;; Split comma-separated string `s` into non-empty tokens onto `acc`.
+(def- xac-fs-split-csv-loop ((s str) (i i64) (start i64) (n i64) (acc xac-StrList)) -> xac-StrList
+  (cond
+    ((fx>= i n) (let ((p (sub s start n))) (if (fx> (len p) 0) (cons p acc) acc)))
+    ((fx= (byte s i) 44)
+     (let ((p (sub s start i)))
+       (xac-fs-split-csv-loop s (fx+ i 1) (fx+ i 1) n (if (fx> (len p) 0) (cons p acc) acc))))
+    (t (xac-fs-split-csv-loop s (fx+ i 1) start n acc))))
+
+;; Split comma-separated `--quoted-def` flag values onto `acc`.
+(def- xac-fs-split-qnames ((items xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null items)
+    (reverse acc)
+    (xac-fs-split-qnames (cdr items) (xac-fs-split-csv-loop (car items) 0 0 (len (car items)) acc))))
+
+;; Validate `(append (d1) (d2) ...)` sub-call list, failing closed on any non-0-arg call element.
+(def- xac-fs-qdef-sub-calls ((xs list) (d i64) (acc (list any))) -> (xac-Result any)
+  (cond
+    ((null xs) (cons t (reverse acc)))
+    ((not (pairp xs)) (cons nil "malformed (append ...) in --quoted-def"))
+    (t
+     (let ((a (car xs)))
+       (if (and (pairp a) (symbolp (car a)) (null (cdr a)))
+         (xac-fs-qdef-sub-calls (cdr xs) d (cons (cons (symbol-to-string (car a)) d) acc))
+         (cons nil "unsupported element in --quoted-def (append ...)"))))))
+
+;; Expand 2-shape `--quoted-def` bodies (`'(...)` or `(append (d1) ...)`) with cycle guard (`vis`), depth `<= 16`, and budget `<= 4096`.
+(def- xac-fs-expand-qdefs-src ((stk (list any)) (dm (map str any)) (dups xac-StrSet) (vis xac-StrSet) (cnt i64) (acc list)) -> (xac-Result any)
+  (if (null stk)
+    (cons t (reverse acc))
+    (let ((it (car stk)) (rest (cdr stk)))
+      (if (and (pairp it) (eq (car it) 'pop))
+        (xac-fs-expand-qdefs-src rest dm dups (del vis (cdr it)) cnt acc)
+        (let* ((nm (car it)) (d (cdr it)))
+          (cond
+            ((fx> d 16) (cons nil (cat "--quoted-def nesting exceeds 16: " nm)))
+            ((has dups nm) (cons nil (cat "duplicate --quoted-def definition: " nm)))
+            ((has vis nm) (cons nil (cat "cyclic --quoted-def reference: " nm)))
+            ((not (has dm nm)) (cons nil (cat "unknown --quoted-def: " nm)))
+            (t
+             (let ((b (get dm nm)))
+               (cond
+                 ((and (pairp b) (eq (car b) 'quote) (pairp (cdr b)) (null (cdr (cdr b)))
+                       (or (null (nth 1 b)) (pairp (nth 1 b))))
+                  (let* ((fs (nth 1 b)) (nc (fx+ cnt (len fs))))
+                    (if (fx> nc 4096)
+                      (cons nil "--quoted-def expansion exceeds 4096 forms")
+                      (xac-fs-expand-qdefs-src rest dm dups vis nc (xac-fs-rev-prepend fs acc)))))
+                 ((and (pairp b) (eq (car b) 'append))
+                  (let ((sr (xac-fs-qdef-sub-calls (cdr b) (fx+ d 1) nil)))
+                    (if (null (car sr))
+                      sr
+                      (xac-fs-expand-qdefs-src (append (cdr sr) (cons (cons 'pop nm) rest)) dm dups (put vis nm t) cnt acc))))
+                 (t (cons nil (cat "unsupported --quoted-def body shape in: " nm))))))))))))
+
+;; Join string list `xs` with `","` separator.
+(def- xac-fs-join-csv ((xs xac-StrList) (acc xac-StrList)) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (xac-fs-join-csv (cdr xs) (if (null acc) (cons (car xs) acc) (cons (car xs) (cons "," acc))))))
+
+;; Wrap quoted-def names into `(name . 0)` worklist entries.
+(def- xac-fs-qnames-stk ((qns xac-StrList) (acc (list any))) -> (list any)
+  (if (null qns) (reverse acc) (xac-fs-qnames-stk (cdr qns) (cons (cons (car qns) 0) acc))))
+
+;; Cross-check source `(extern-leaf ...)` declarations against explicit caller `--allow-extern-leaf` allowlist.
+(def- xac-fs-check-ext-allow ((order xac-StrList) (src-m (map str any)) (allow-m (map str any)) (acc xac-StrList)) -> (xac-Result any)
+  (if (null order)
+    (cons t (if (null acc) nil (xac-fs-join-csv (reverse acc) nil)))
+    (let* ((lsym (car order)) (sp (get src-m lsym)) (s-ng (car sp)) (s-ret (cdr sp)))
+      (if (not (has allow-m lsym))
+        (cons nil (cat "extern-leaf '" lsym "' is not authorized by --allow-extern-leaf"))
+        (let* ((ap (get allow-m lsym)) (u-ng (car ap)) (u-ret (cdr ap)))
+          (cond
+            ((and (fx>= u-ng 0) (not (fx= u-ng s-ng)))
+             (cons nil (cat "--allow-extern-leaf GPR count mismatch for '" lsym "': allowed " (str u-ng) ", source declares " (str s-ng))))
+            ((and (fx> (len u-ret) 0) (not (equal u-ret s-ret)))
+             (cons nil (cat "--allow-extern-leaf return class mismatch for '" lsym "': allowed " u-ret ", source declares " s-ret)))
+            (t (xac-fs-check-ext-allow (cdr order) src-m allow-m
+                 (cons (cat lsym ":" (str s-ng) ":" s-ret) acc)))))))))
+
+;; Authorize in-memory snapshot `src-bytes` against explicit caller `--allow-extern-leaf` (zero second filesystem read).
+(def- xac-fs-authorize-ext-leaves ((opts xac-Opts) (src-bytes str)) -> (xac-Result any)
+  (let ((pr (try-parse-lisp src-bytes)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
+      (cons nil "failed to parse source snapshot for --allow-extern-leaf verification")
+      (let* ((raw (at pr 1))
+             (qrev (map-get-or opts "quoted-defs-rev" nil))
+             (fr (if (null qrev)
+                   (cons t raw)
+                   (let* ((ix (xac-fs-index-qdefs raw (map) (map)))
+                          (qns (xac-fs-split-qnames (reverse qrev) nil)))
+                     (xac-fs-expand-qdefs-src (xac-fs-qnames-stk qns nil) (car ix) (cdr ix) (map) 0 nil)))))
+        (if (null (car fr))
+          fr
+          (let ((sr (xac-fs-collect-ext-specs (cdr fr) (map) nil)))
+            (if (null (car sr))
+              sr
+              (let* ((src-m (car (cdr sr))) (order (cdr (cdr sr)))
+                     (ar (xac-fs-parse-allow-ext-list (reverse (map-get-or opts "allow-extern-leaf-rev" nil)) (map))))
+                (if (null (car ar))
+                  ar
+                  (xac-fs-check-ext-allow order src-m (cdr ar) nil))))))))))
+
+;; Run independent Tier-B alien-ir-verify over the staged MIR dump using caller-authorized allowlist (never auto-granted from source).
+(def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (ext-arg any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
   (if (not (xac-regular-file-p mir-path))
     (cons nil (xac-err-opts opts "verify-ir" "compiler produced no MIR dump for --verify-ir" 1 t0))
     (let* ((r0 (reverse (list irv-bin "--target" (xac-target-name opts) "--air-file" mir-path "--strict-unpriv")))
@@ -483,7 +732,8 @@
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
            (r4 (xac-push-opt-flag r3 "--allow-fp-simd" (get opts "allow-fp-simd")))
-           (ex (sys-exec (reverse (xac-push-opt-flag r4 "--allow-crc32" (get opts "allow-crc32"))) ""))
+           (r5 (xac-push-opt-kv r4 "--allow-extern-leaf" ext-arg))
+           (ex (sys-exec (reverse (xac-push-opt-flag r5 "--allow-crc32" (get opts "allow-crc32"))) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))
@@ -496,10 +746,10 @@
               (xac-emit-json-err "verify-ir" (xac-pick-err-msg out err "alien-ir-verify failed") frc t0)
               (progn (xac-forward-io out err) frc))))))))
 
-;; Execute staged freestanding compile, optional independent MIR verification, and atomic publication.
-(def- xac-fs-exec-staged ((opts xac-Opts) (compiler str) (irv-bin any) (staged (list (vec any)))
-                          (all-dirs xac-StrList) (tmp-mir any) (t0 i64)) -> i64 (!io !fs !exec !try)
-  (let* ((ex (sys-exec (xac-fs-compile-argv opts compiler staged tmp-mir) ""))
+;; Execute staged freestanding compile over immutable snapshot `snap-file`/`src-bytes`, optional independent MIR verification, and atomic publication.
+(def- xac-fs-exec-staged ((opts xac-Opts) (compiler str) (irv-bin any) (snap-file str) (src-bytes str)
+                          (staged (list (vec any))) (all-dirs xac-StrList) (tmp-mir any) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((ex (sys-exec (xac-fs-compile-argv opts compiler snap-file staged tmp-mir) ""))
          (rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex)))
@@ -513,21 +763,26 @@
             (if (get opts "json")
               (xac-emit-json-err "compile" (xac-pick-err-msg out err miss-err) 1 t0)
               (progn (xac-forward-io out err) (xac-err miss-err))))
-          (let* ((mir-path (or tmp-mir (xac-fs-find-staged staged "emit-mir")))
-                 (iv-res (if (get opts "verify-ir")
-                           (xac-fs-run-ir-verify opts irv-bin mir-path t0)
-                           (cons t 0))))
-            (if (null (car iv-res))
-              (progn (xac-fs-rm-dirs all-dirs) (cdr iv-res))
-              (let ((pub-err (xac-fs-publish-staged staged)))
-                (xac-fs-rm-dirs all-dirs)
-                (if (not (null pub-err))
-                  (xac-err-opts opts "compile" pub-err 1 t0)
-                  (let ((primary (or (get opts "out-obj") (get opts "bin") (get opts "out-bin"))))
-                    (xac-emit-build-ok opts primary "freestanding" err t0)
-                    0))))))))))
+          (let* ((need-auth (or (get opts "verify-ir") (not (null (get opts "allow-extern-leaf-rev")))))
+                 (auth-res (if need-auth (xac-fs-authorize-ext-leaves opts src-bytes) (cons t nil))))
+            (if (null (car auth-res))
+              (progn (xac-fs-rm-dirs all-dirs)
+                     (xac-err-opts opts (if (get opts "verify-ir") "verify-ir" "cli") (cdr auth-res) 1 t0))
+              (let* ((mir-path (or tmp-mir (xac-fs-find-staged staged "emit-mir")))
+                     (iv-res (if (get opts "verify-ir")
+                               (xac-fs-run-ir-verify opts irv-bin mir-path (cdr auth-res) t0)
+                               (cons t 0))))
+                (if (null (car iv-res))
+                  (progn (xac-fs-rm-dirs all-dirs) (cdr iv-res))
+                  (let ((pub-err (xac-fs-publish-staged staged)))
+                    (xac-fs-rm-dirs all-dirs)
+                    (if (not (null pub-err))
+                      (xac-err-opts opts "compile" pub-err 1 t0)
+                      (let ((primary (or (get opts "out-obj") (get opts "bin") (get opts "out-bin"))))
+                        (xac-emit-build-ok opts primary "freestanding" err t0)
+                        0))))))))))))
 
-;; Top-level freestanding target dispatcher: validate allowlist/aliases, resolve tools, stage, verify, and publish.
+;; Top-level freestanding target dispatcher: validate allowlist/aliases, snapshot source once, resolve tools, stage, verify, and publish.
 (def xac-dispatch-freestanding ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((pre (xac-fs-pre-err opts)))
     (if (not (null pre))
@@ -535,28 +790,41 @@
       (let ((file-p (get opts "file")))
         (if (not (xac-regular-file-p file-p))
           (xac-err-opts opts "cli" (cat "input file not found: " file-p) 1 t0)
-          (let ((specs (xac-fs-output-specs opts)))
-            (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-              ((compiler (xac-resolve-compiler opts self-dir)))
-              (xac-let-ok-with (e (xac-err-opts opts "verify-ir" e 1 t0))
-                ((irv-bin (if (get opts "verify-ir") (xac-resolve-ir-verify-bin opts self-dir) (cons t nil))))
-                (let ((t-err (or (xac-fs-check-tool-alias specs compiler "compiler")
-                                 (if (stringp irv-bin) (xac-fs-check-tool-alias specs irv-bin "ir verifier") nil))))
-                  (if (not (null t-err))
-                    (xac-err-opts opts "compile" t-err 1 t0)
-                    (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-                      ((st-pair (xac-fs-stage-alloc specs (map) nil (map) nil)))
-                      (let ((sdirs (car st-pair))
-                            (staged (cdr st-pair)))
-                        (xac-let-ok-with (e (progn (xac-fs-rm-dirs sdirs)
-                                                   (xac-err-opts opts "compile" e 1 t0)))
-                          ((tmir (if (and (get opts "verify-ir") (null (get opts "emit-mir")))
-                                   (xac-let-ok ((mdir (xac-mktemp-dir "xa_cli_fs_mir")))
-                                     (cons t (cons mdir (xac-path-join mdir "verify.mir"))))
-                                   (cons t nil))))
-                          (let ((all-dirs (if (null tmir) sdirs (cons (car tmir) sdirs)))
-                                (tmp-mir (if (null tmir) nil (cdr tmir))))
-                            (xac-fs-exec-staged opts compiler irv-bin staged all-dirs tmp-mir t0)))))))))))))))
+          (let ((rf (xa-try (lambda () -> str (read-file file-p)))))
+            (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
+              (xac-err-opts opts "cli" (cat "could not read input file: " file-p) 1 t0)
+              (let ((src-bytes (at rf 1))
+                    (specs (xac-fs-output-specs opts)))
+                (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+                  ((compiler (xac-resolve-compiler opts self-dir)))
+                  (xac-let-ok-with (e (xac-err-opts opts "verify-ir" e 1 t0))
+                    ((irv-bin (if (get opts "verify-ir") (xac-resolve-ir-verify-bin opts self-dir) (cons t nil))))
+                    (let ((t-err (or (xac-fs-check-tool-alias specs compiler "compiler")
+                                     (if (stringp irv-bin) (xac-fs-check-tool-alias specs irv-bin "ir verifier") nil))))
+                      (if (not (null t-err))
+                        (xac-err-opts opts "compile" t-err 1 t0)
+                        (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+                          ((st-pair (xac-fs-stage-alloc specs (map) nil (map) nil)))
+                          (let ((sdirs (car st-pair))
+                                (staged (cdr st-pair)))
+                            (xac-let-ok-with (e (progn (xac-fs-rm-dirs sdirs)
+                                                       (xac-err-opts opts "compile" e 1 t0)))
+                              ((sdir (xac-mktemp-dir "xa_cli_fs_src")))
+                              (let* ((sdirs1 (cons sdir sdirs))
+                                     (snap-file (xac-path-join sdir "input.aln"))
+                                     (wr (xa-try (lambda () -> i64 (progn (write-file snap-file src-bytes) 0)))))
+                                (if (not (and (vecp wr) (eq (at wr 0) 'ok)))
+                                  (progn (xac-fs-rm-dirs sdirs1)
+                                         (xac-err-opts opts "compile" "could not write private source snapshot" 1 t0))
+                                  (xac-let-ok-with (e (progn (xac-fs-rm-dirs sdirs1)
+                                                             (xac-err-opts opts "compile" e 1 t0)))
+                                    ((tmir (if (and (get opts "verify-ir") (null (get opts "emit-mir")))
+                                             (xac-let-ok ((mdir (xac-mktemp-dir "xa_cli_fs_mir")))
+                                               (cons t (cons mdir (xac-path-join mdir "verify.mir"))))
+                                             (cons t nil))))
+                                    (let ((all-dirs (if (null tmir) sdirs1 (cons (car tmir) sdirs1)))
+                                          (tmp-mir (if (null tmir) nil (cdr tmir))))
+                                      (xac-fs-exec-staged opts compiler irv-bin snap-file src-bytes staged all-dirs tmp-mir t0))))))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Direct --lean --alien-s Passthrough (Bypassing Hosted Bundling/Macros/Opt)

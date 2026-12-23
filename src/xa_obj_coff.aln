@@ -2222,3 +2222,375 @@
       (let ((lfn (xa-be-leaf-untag-air (car hit) params ret-ty)))
         (if (null lfn) nil (xa-be-a64-leaf-compile-clone-opts lfn flbl c-sym params "void" t)))
       nil)))
+
+;;; ============================================================================
+;;; Typed Alien-S Cross-Module `extern-leaf` Helpers (ELF64 & Mach-O64)
+;;; ============================================================================
+
+;; Scan module forms for `(extern-leaf ...)` declarations, enforcing `--allow-fp-simd` policy on signatures.
+;; Returns list of `(list raw-nm link-sym params-meta abi-words ret-ty ngpr nfregs)`.
+(def xa-fs-scan-ext-leaves (forms allow-fp acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (and (pairp f) (xa-air-proper-list-p f) (eq (car f) 'extern-leaf))
+        (let* ((ex (xa-air-rt-s-parse-extern-leaf f))
+               (raw-nm (nth 0 ex)) (lsym (nth 1 ex)) (ngpr (nth 4 ex)) (nfregs (nth 5 ex))
+               (raw-ps (nth 6 ex)) (rty (nth 7 ex))
+               (_fp (xa-fs-check-leaf-fp raw-nm raw-ps rty nil nil allow-fp))
+               (pm (xa-fs-parse-params-meta raw-ps nil 0)))
+          (xa-fs-scan-ext-leaves (cdr forms) allow-fp
+            (cons (list raw-nm lsym (car pm) (cdr pm) rty ngpr nfregs) acc)))
+        (xa-fs-scan-ext-leaves (cdr forms) allow-fp acc)))))
+
+;; Collect both raw and emitted symbol names of all defined leaves into `m` for collision checks.
+(def- xa-fs-def-sym-set (leaves m)
+  (if (null leaves)
+    m
+    (let ((lf (car leaves)))
+      (xa-fs-def-sym-set (cdr leaves) (put (put m (nth 0 lf) t) (nth 1 lf) t)))))
+
+;; Validate `extern-leaf` symbols against reserved names, `--trap-mode`, duplicates, local leaves, and `.rodata`; returns `{link-sym -> meta}`.
+(def- xa-fs-validate-ext-loop (exts def-m ro-set trap-mode trap-sym ext-m)
+  (if (null exts)
+    ext-m
+    (let* ((ex (car exts)) (lsym (nth 1 ex)))
+      (cond
+        ((not (xa-air-rt-s-ext-sym-ok-p lsym))
+         (error (cat "freestanding: invalid or reserved extern-leaf symbol: " (str lsym))))
+        ((equal lsym "rt_prim_oob")
+         (error "freestanding: extern-leaf symbol collides with reserved rt_prim_oob"))
+        ((and (not (eq trap-mode 'inline)) (equal lsym trap-sym))
+         (error (cat "freestanding: extern-leaf symbol collides with --trap-mode target: " trap-sym)))
+        ((has def-m lsym)
+         (error (cat "freestanding: extern-leaf symbol collides with defined leaf symbol: " lsym)))
+        ((and (mapp ro-set) (has ro-set lsym))
+         (error (cat "freestanding: extern-leaf symbol collides with .rodata symbol: " lsym)))
+        ((has ext-m lsym)
+         (error (cat "freestanding: duplicate extern-leaf symbol: " lsym)))
+        (t (xa-fs-validate-ext-loop (cdr exts) def-m ro-set trap-mode trap-sym (put ext-m lsym ex)))))))
+
+;; Validate all `extern-leaf` declarations and return map `{link-sym -> ext-meta}`.
+(def xa-fs-validate-ext-syms (ext-leaves leaves ro-set trap-mode trap-sym)
+  (if (null ext-leaves)
+    (map)
+    (xa-fs-validate-ext-loop ext-leaves (xa-fs-def-sym-set leaves (map)) ro-set trap-mode trap-sym (map))))
+
+;; Format one parsed Typed Alien-S parameter kind into its canonical link-time ABI signature token.
+(def- xa-fs-sig-pkind (pk)
+  (cond
+    ((eq pk 'i64) "i64")
+    ((eq pk 'u64) "u64")
+    ((eq pk 'f32) "f32")
+    ((eq pk 'f64) "f64")
+    ((eq pk 'slice-ro) "slice:u8:ro")
+    ((eq pk 'slice-mut) "slice:u8:mut")
+    ((and (pairp pk) (eq (car pk) 'slice))
+     (cat "slice:" (cat (str (nth 1 pk)) (if (nth 2 pk) ":mut" ":ro"))))
+    ((and (pairp pk) (eq (car pk) 'ptr))
+     (cat "ptr:" (cat (str (nth 1 pk)) (if (nth 2 pk) ":mut" ":ro"))))
+    (t (str pk))))
+
+;; Join canonical parameter kind strings with `","`.
+(def- xa-fs-sig-params-str (ps acc)
+  (if (null ps)
+    (bytes-concat (reverse acc))
+    (let ((tok (xa-fs-sig-pkind (nth 1 (car ps)))))
+      (xa-fs-sig-params-str (cdr ps) (if (null acc) (cons tok acc) (cons tok (cons "," acc)))))))
+
+;; Compute the deterministic link-time ABI companion symbol `xa_leafsig_<sym>_<sha256_16>` for a public or external leaf.
+(def xa-fs-leaf-sig-sym (sym params ret-ty)
+  (let* ((s (cat "(" (cat (xa-fs-sig-params-str params nil) (cat ")->" (str ret-ty)))))
+         (h (sub (xa-xif-sha256-hex s) 0 16)))
+    (cat "xa_leafsig_" (cat sym (cat "_" h)))))
+
+;; Build global definitions for public `def` leaves PLUS zero-size `xa_leafsig_<emit>_<h16>` ABI companion symbols.
+(def xa-fs-layout-to-gdefs-sig (lay leaves hidden-p acc)
+  (if (or (null lay) (null leaves))
+    (reverse acc)
+    (let* ((e (car lay)) (lf (car leaves)))
+      (if (nth 8 e)
+        (xa-fs-layout-to-gdefs-sig (cdr lay) (cdr leaves) hidden-p acc)
+        (let* ((emit (nth 2 e)) (off (nth 3 e)) (sz (nth 4 e))
+               (sig (xa-fs-leaf-sig-sym emit (nth 2 lf) (nth 6 lf)))
+               (g1 (if hidden-p (list emit 'text off sz 'func 'hidden)
+                     (xa-obj-mk-sym emit 'text off sz 'func)))
+               (g2 (if hidden-p (list sig 'text off 0 'func 'hidden)
+                     (xa-obj-mk-sym sig 'text off 0 'func))))
+          (xa-fs-layout-to-gdefs-sig (cdr lay) (cdr leaves) hidden-p (cons g2 (cons g1 acc))))))))
+
+;; Collect deduplicated referenced `extern-leaf` symbol names (excluding trap symbols) from `trelocs`.
+(def- xa-fs-used-ext-leaf-syms (trelocs ext-set seen acc)
+  (if (null trelocs)
+    (reverse acc)
+    (let* ((r (car trelocs)) (sk (xa-obj-tr-skind r)) (sn (xa-obj-tr-sname r)))
+      (if (and (or (eq sk 'ext) (equal sk "ext")) (mapp ext-set) (pairp (get ext-set sn)) (not (has seen sn)))
+        (xa-fs-used-ext-leaf-syms (cdr trelocs) ext-set (put seen sn t) (cons sn acc))
+        (xa-fs-used-ext-leaf-syms (cdr trelocs) ext-set seen acc)))))
+
+;; Append ELF64 `R_*_NONE` (`r_type = 0`, offset `0`, addend `0`) signature-check relocs & `UND` symbols for referenced externs.
+;; Returns `(list trelocs' r4s' exts' ext-set')`.
+(def- xa-fs-elf-sig-loop (syms ext-set trels r4s exts es)
+  (if (null syms)
+    (list trels r4s exts es)
+    (let* ((sn (car syms)) (ex (get ext-set sn))
+           (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
+      (xa-fs-elf-sig-loop (cdr syms) ext-set
+        (xa-append-fast trels (list (xa-obj-mk-treloc 0 'elf-none 'ext sig 0 0)))
+        (xa-append-fast r4s (list (list 0 0 sig 0)))
+        (xa-append-fast exts (list sig))
+        (put es sig 'sig)))))
+
+(def xa-fs-append-elf-sigs (trelocs r4s exts ext-set)
+  (let ((used (xa-fs-used-ext-leaf-syms trelocs ext-set (map) nil)))
+    (if (null used)
+      (list trelocs r4s exts ext-set)
+      (xa-fs-elf-sig-loop used ext-set trelocs r4s exts ext-set))))
+
+;; Append Mach-O64 unreachable `brk #0` + `b _xa_leafsig_<sym>_<h16>` trailer when external leaves are referenced.
+;; Returns `(list code' trelocs' r4s' exts' ext-set')`.
+(def- xa-fs-macho-sig-loop (syms ext-set pos chunks trels r4s exts es)
+  (if (null syms)
+    (list (bytes-concat (reverse chunks)) trels r4s exts es)
+    (let* ((sn (car syms)) (ex (get ext-set sn))
+           (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
+      (xa-fs-macho-sig-loop (cdr syms) ext-set (fx+ pos 4)
+        (cons (bytes-u32 335544320) chunks)
+        (xa-append-fast trels (list (xa-obj-mk-treloc pos 'a64-jump26 'ext sig 0 (fx+ pos 4))))
+        (xa-append-fast r4s (list (list pos 282 sig 0)))
+        (xa-append-fast exts (list sig))
+        (put es sig 'sig)))))
+
+(def xa-fs-append-macho-sigs (code-bytes trelocs r4s exts ext-set)
+  (let ((used (xa-fs-used-ext-leaf-syms trelocs ext-set (map) nil)))
+    (if (null used)
+      (list code-bytes trelocs r4s exts ext-set)
+      (let* ((pos0 (len code-bytes))
+             (r (xa-fs-macho-sig-loop used ext-set (fx+ pos0 4) (list (bytes-u32 3558866944)) trelocs r4s exts ext-set)))
+        (list (cat code-bytes (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r))))))
+
+;; True when any declared `extern-leaf` passes > 6 GPR parameter words (requiring `tier2-v1` MIR v2 dump).
+(def xa-fs-exts-has-fs-stack-p (ext-leaves)
+  (cond
+    ((null ext-leaves) nil)
+    ((fx> (nth 5 (car ext-leaves)) 6) t)
+    (t (xa-fs-exts-has-fs-stack-p (cdr ext-leaves)))))
+
+;; Insert `extern-leaf` link symbols into direct backend `fn-lbl-map` `m`.
+(def xa-fs-add-ext-lmap (ext-leaves m)
+  (if (null ext-leaves)
+    m
+    (let ((ex (car ext-leaves)))
+      (xa-fs-add-ext-lmap (cdr ext-leaves) (put m (nth 1 ex) (list (nth 1 ex) nil (nth 3 ex)))))))
+
+;; Insert `extern-leaf` link symbols into MIR audit `call-m` (`'fs-stack` for `>6` GPR words, `t` for legacy `<=6`).
+(def xa-fs-add-ext-call-set (ext-leaves m)
+  (if (null ext-leaves)
+    m
+    (let* ((ex (car ext-leaves)) (v (if (fx> (nth 5 ex) 6) 'fs-stack t)))
+      (xa-fs-add-ext-call-set (cdr ext-leaves) (put m (nth 1 ex) v)))))
+
+;; Insert `extern-leaf` link symbols into AIR-L allowed `call.rt` target map `m`.
+(def xa-fs-add-ext-leaf-set (ext-leaves m)
+  (if (null ext-leaves)
+    m
+    (xa-fs-add-ext-leaf-set (cdr ext-leaves) (put m (nth 1 (car ext-leaves)) t))))
+
+;; True when any instruction in flattened `ir` calls or tail-jumps to an external leaf symbol in `ext-set`.
+(def xa-fs-ir-uses-ext-p (xs ext-set is-x64)
+  (cond
+    ((or (null xs) (not (mapp ext-set)) (fx= (map-len ext-set) 0)) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins))
+            (hit (if is-x64
+                   (and (or (fx= op 9) (fx= op 7)) (stringp (nth 1 ins)) (has ext-set (nth 1 ins)))
+                   (and (eq op 'bl) (stringp (nth 1 ins)) (has ext-set (nth 1 ins))))))
+       (if hit t (xa-fs-ir-uses-ext-p (cdr xs) ext-set is-x64))))))
+
+;; Collect deduplicated referenced external symbol names from `trelocs` (plus `trap-sym` when `has-ext-trap`).
+(def- xa-fs-collect-used-exts-loop (trelocs ext-set seen acc)
+  (if (null trelocs)
+    (reverse acc)
+    (let* ((r (car trelocs)) (sk (xa-obj-tr-skind r)) (sn (xa-obj-tr-sname r)))
+      (if (and (or (eq sk 'ext) (equal sk "ext")) (mapp ext-set) (has ext-set sn) (not (has seen sn)))
+        (xa-fs-collect-used-exts-loop (cdr trelocs) ext-set (put seen sn t) (cons sn acc))
+        (xa-fs-collect-used-exts-loop (cdr trelocs) ext-set seen acc)))))
+
+;; Build exact referenced `UND` external symbol list for ELF64/Mach-O64 emission (zero bogus unused externs).
+(def xa-fs-collect-used-exts (trelocs ext-set trap-sym has-ext-trap)
+  (let* ((seen0 (if has-ext-trap (put (map) trap-sym t) (map)))
+         (acc0 (if has-ext-trap (list trap-sym) nil)))
+    (xa-fs-collect-used-exts-loop trelocs ext-set seen0 acc0)))
+
+;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on x86-64 traps (`PLT32`+`ud2`), extern leaves (`PLT32`), ABI sigs (`NONE`), and `.rodata` (`PC32`).
+(def xa-fs-x64-verify-relocs-ext (r4s code trap-sym ext-set)
+  (if (null r4s)
+    t
+    (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
+      (cond
+        ((and (fx= rt 0) (fx= off 0) (fx= add 0) (mapp ext-set) (eq (get ext-set sym) 'sig))
+         (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        ((and (fx= rt 4) (equal sym trap-sym) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 6) (len code))
+              (fx= (char-code-at code (fx- off 1)) 232)
+              (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
+              (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0)
+              (fx= (char-code-at code (fx+ off 4)) 15) (fx= (char-code-at code (fx+ off 5)) 11))
+         (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        ((and (fx= rt 4) (mapp ext-set) (pairp (get ext-set sym)) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 4) (len code))
+              (let ((opb (char-code-at code (fx- off 1)))) (or (fx= opb 232) (fx= opb 233)))
+              (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
+              (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0))
+         (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        ((and (fx= rt 2) (fx>= off 3) (fx<= (fx+ off 4) (len code))
+              (let ((rex (char-code-at code (fx- off 3)))) (or (fx= rex 72) (fx= rex 76)))
+              (fx= (char-code-at code (fx- off 2)) 141)
+              (fx= (fxand (char-code-at code (fx- off 1)) 199) 5)
+              (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
+              (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0))
+         (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        (t (error "freestanding: x86-64 relocation site-opcode binding check failed"))))))
+
+;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on AArch64 traps (`CALL26`+`brk`), extern leaves (`CALL26`), ABI sigs (`NONE`), and `.rodata`.
+(def xa-fs-a64-verify-relocs-ext (r4s code trap-sym ext-set)
+  (if (null r4s)
+    t
+    (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
+      (cond
+        ((and (fx= rt 0) (fx= off 0) (fx= add 0) (mapp ext-set) (eq (get ext-set sym) 'sig))
+         (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        ((and (fx= rt 283) (equal sym trap-sym) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 8) (len code))
+              (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))
+              (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))
+         (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        ((and (fx= rt 283) (mapp ext-set) (pairp (get ext-set sym)) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 4) (len code))
+              (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968)))
+         (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        ((and (fx= rt 275) (fx>= off 0) (fx<= (fx+ off 4) (len code))
+              (fx= (fxand (xa-macho-u32-at code off) 4294967264) 2415919104))
+         (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        ((and (fx= rt 277) (fx>= off 0) (fx<= (fx+ off 4) (len code))
+              (fx= (fxand (xa-macho-u32-at code off) 4294966272) 2432696320))
+         (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
+        (t (error "freestanding: AArch64 relocation site-opcode binding check failed"))))))
+
+;; Build expected Mach-O `_`-prefixed undefined symbol set `(map . unique-count)` in O(U) without sorting.
+(def- xa-fs-macho-want-und-set (exts m cnt)
+  (if (null exts)
+    (cons m cnt)
+    (let ((nm (cat "_" (car exts))))
+      (if (has m nm)
+        (xa-fs-macho-want-und-set (cdr exts) m cnt)
+        (xa-fs-macho-want-und-set (cdr exts) (put m nm t) (fx+ cnt 1))))))
+
+;; Verify emitted Mach-O `undefs` matches expected `exts` with zero duplicates, extras, or omissions in O(U) expected time.
+(def- xa-fs-macho-chk-und-loop (undefs want-m seen cnt)
+  (if (null undefs)
+    cnt
+    (let ((nm (car undefs)))
+      (if (or (not (has want-m nm)) (has seen nm))
+        -1
+        (xa-fs-macho-chk-und-loop (cdr undefs) want-m (put seen nm t) (fx+ cnt 1))))))
+
+(def xa-fs-macho-und-ok-p (undefs exts)
+  (let* ((w (xa-fs-macho-want-und-set exts (map) 0))
+         (got (xa-fs-macho-chk-und-loop undefs (car w) (map) 0)))
+    (fx= got (cdr w))))
+
+;; Split x86-64 MIR vector `v` (`0..n-1`) into basic blocks `(vec (start . end) ...)` and label-to-block map `l2b`.
+(def- xa-fs-x64-cfg-split (v i n bs bid blks l2b)
+  (if (fx>= i n)
+    (let ((b2 (if (fx< bs n) (cons (cons bs n) blks) blks)))
+      (cons (apply vec (reverse b2)) l2b))
+    (let* ((ins (at v i)) (op (car ins))
+           (is-lbl (fx= op 0))
+           (is-term (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 75))))
+      (cond
+        ((and is-lbl (fx> i bs))
+         (let ((nb (fx+ bid 1)))
+           (xa-fs-x64-cfg-split v (fx+ i 1) n i nb (cons (cons bs i) blks) (put l2b (nth 1 ins) nb))))
+        (is-lbl
+         (xa-fs-x64-cfg-split v (fx+ i 1) n bs bid blks (put l2b (nth 1 ins) bid)))
+        (is-term
+         (xa-fs-x64-cfg-split v (fx+ i 1) n (fx+ i 1) (fx+ bid 1) (cons (cons bs (fx+ i 1)) blks) l2b))
+        (t (xa-fs-x64-cfg-split v (fx+ i 1) n bs bid blks l2b))))))
+
+;; Step CFG frame/stack state `(vec framed depth sp-off fp-off)` through block `v[i..e)`, checking `[rbp-d]`, red-zone, and tail `jmp`.
+(def- xa-fs-x64-cfg-step-blk (v i e fn-nm loc-m st prev)
+  (if (fx>= i e)
+    st
+    (let* ((ins (at v i)) (op (car ins))
+           (framed (at st 0)) (depth (at st 1)) (sp-off (at st 2)) (fp-off (at st 3))
+           (_tj (if (and (fx= op 7) (not (has loc-m (nth 1 ins))) (not (equal (nth 1 ins) "rt_prim_oob"))
+                         (or framed (not (fx= sp-off 0))))
+                  (error (cat "freestanding MIR audit: disallowed x86-64 jmp target " (cat (str (nth 1 ins)) (cat " in " fn-nm)))) t))
+           (is-fp-set (and (equal ins '(1 5 4)) (equal prev '(18 5))))
+           (is-fp-pop (equal ins '(19 5)))
+           (framed1 (cond (is-fp-set t) (is-fp-pop nil) (t framed)))
+           (fp-off1 (cond (is-fp-set sp-off) (is-fp-pop -1) (t fp-off)))
+           (sp-off1 (cond
+                      ((fx< sp-off 0) -1)
+                      ((or (fx= op 18) (fx= op 20)) (fx+ sp-off 8))
+                      ((fx= op 19) (fx- sp-off 8))
+                      ((and (fx= op 12) (fx= (nth 1 ins) 4) (numberp (nth 2 ins))) (fx+ sp-off (nth 2 ins)))
+                      ((and (fx= op 11) (fx= (nth 1 ins) 4) (numberp (nth 2 ins))) (fx- sp-off (nth 2 ins)))
+                      ((and (equal ins '(1 4 5)) (fx>= fp-off1 0)) fp-off1)
+                      (t sp-off)))
+           (depth1 (cond
+                     ((or is-fp-set is-fp-pop (equal ins '(1 4 5))) 0)
+                     ((or (fx= op 18) (fx= op 20)) (fx+ depth 8))
+                     ((fx= op 19) (if (fx>= depth 8) (fx- depth 8) 0))
+                     ((and (fx= op 12) (fx= (nth 1 ins) 4) (numberp (nth 2 ins))) (fx+ depth (nth 2 ins)))
+                     ((and (fx= op 11) (fx= (nth 1 ins) 4) (numberp (nth 2 ins))) (if (fx>= depth (nth 2 ins)) (fx- depth (nth 2 ins)) 0))
+                     (t depth)))
+           (mbd (xa-fs-x64-mem-bd ins))
+           (_rz (if (null mbd) t
+                  (let ((b (car mbd)) (d (cdr mbd)))
+                    (cond
+                      ((and (fx= b 4) (fx< d 0))
+                       (error (cat "freestanding MIR audit: x86-64 red-zone [rsp" (cat (str d) (cat "] forbidden in " fn-nm)))))
+                      ((and (fx= b 5) (fx< d 0) (or (not framed1) (fx< d (fx- 0 depth1))))
+                       (error (cat "freestanding MIR audit: x86-64 out-of-frame [rbp" (cat (str d) (cat "] in " fn-nm)))))
+                      (t t))))))
+      (xa-fs-x64-cfg-step-blk v (fx+ i 1) e fn-nm loc-m (vec framed1 depth1 sp-off1 fp-off1) ins))))
+
+;; Propagate `(vec framed depth sp-off fp-off)` to successor block `tgt` using conservative monotone intersection join.
+(def- xa-fs-x64-cfg-push (tgt st in-m wl)
+  (cond
+    ((fx< tgt 0) (cons in-m wl))
+    ((not (has in-m tgt)) (cons (put in-m tgt st) (cons tgt wl)))
+    (t
+     (let* ((old (get in-m tgt))
+            (nf (and (at old 0) (at st 0)))
+            (nd (if (fx< (at st 1) (at old 1)) (at st 1) (at old 1)))
+            (ns (if (fx= (at old 2) (at st 2)) (at old 2) -1))
+            (np (if (fx= (at old 3) (at st 3)) (at old 3) -1)))
+       (if (and (eq nf (at old 0)) (fx= nd (at old 1)) (fx= ns (at old 2)) (fx= np (at old 3)))
+         (cons in-m wl)
+         (cons (put in-m tgt (vec nf nd ns np)) (cons tgt wl)))))))
+
+;; CFG worklist enforcing sound x86-64 `[rbp-d]` frame depth, red-zone ban, and tail `jmp` stack balance across shrink-wrapped layouts.
+(def- xa-fs-x64-cfg-wl (v blks nb l2b fn-nm loc-m in-m wl)
+  (if (null wl)
+    t
+    (let* ((b (car wl)) (se (at blks b)) (s (car se)) (e (cdr se))
+           (out (xa-fs-x64-cfg-step-blk v s e fn-nm loc-m (get in-m b) nil))
+           (last (if (fx> e s) (at v (fx- e 1)) '(0)))
+           (op (car last))
+           (t-lbl (cond ((or (fx= op 5) (fx= op 6)) (nth 2 last))
+                        ((or (fx= op 7) (fx= op 8)) (nth 1 last))
+                        (t nil)))
+           (t-bid (if (and (not (null t-lbl)) (has l2b t-lbl)) (get l2b t-lbl) -1))
+           (f-bid (if (and (fx< (fx+ b 1) nb) (not (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 75)))) (fx+ b 1) -1))
+           (p1 (xa-fs-x64-cfg-push t-bid out in-m (cdr wl)))
+           (p2 (xa-fs-x64-cfg-push f-bid out (car p1) (cdr p1))))
+      (xa-fs-x64-cfg-wl v blks nb l2b fn-nm loc-m (car p2) (cdr p2)))))
+
+(def xa-fs-audit-x64-cfg (ir fn-nm loc-m)
+  (if (null ir)
+    t
+    (let* ((v (apply vec ir)) (n (vec-len v))
+           (sp (xa-fs-x64-cfg-split v 0 n 0 0 nil (map)))
+           (blks (car sp)) (l2b (cdr sp)) (nb (vec-len blks)))
+      (if (fx<= nb 0)
+        t
+        (xa-fs-x64-cfg-wl v blks nb l2b fn-nm loc-m (put (map) 0 (vec nil 0 0 -1)) (list 0))))))

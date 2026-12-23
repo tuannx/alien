@@ -151,15 +151,25 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/xa_air
   - `(field-put! Name field mut-slice base-off val)` stores `val` into the field after verifying both bounds and sub-64-bit value range.
   - Both validate `base-off` against `offset + width` **before** adding `offset` so integer wraparound cannot forge an in-bounds address.
 
-### Acyclic Leaf Calls (`call-leaf`)
+### Acyclic Leaf Calls (`call-leaf`) and Cross-Module Linking (`extern-leaf`)
 
-- **Call form:** `(call-leaf callee arg ...)` invokes another Typed Alien-S leaf defined in the same module.
+- **Call form:** `(call-leaf callee arg ...)` invokes either another Typed Alien-S leaf defined in the same module or an external leaf declared via `(extern-leaf ...)` in a separately compiled `.o` module.
+- **Cross-module external leaf declaration (`--out-obj` only):**
+  - Direct form: `(extern-leaf name ((p1 ty1) ...) -> ret-ty)` declares an external Typed Alien-S leaf whose link symbol is `name`.
+  - Aliased form: `(extern-leaf local-name "link_sym" ((p1 ty1) ...) -> ret-ty)` binds `local-name` to an explicit external link symbol `"link_sym"` (preserving exact ASCII case, e.g., when the defining module was compiled with `--sym-prefix`).
+  - Uses the exact same type/ABI/mutability/alias rules as local `def` leaves (`<= 16` flattened GPR parameter words, `<= 8` FP parameter registers, `i64`/`u64`/`f32`/`f64`, `(slice u8|f32|f64 [mut])`, `(ptr u8|u16|u32|u64|i64|f32|f64 [mut])`, and `--allow-fp-simd` gating).
+  - Emits standard relocatable external symbol references (`R_X86_64_PLT32` on ELF64 x86-64, `R_AARCH64_CALL26` on ELF64 AArch64, and `ARM64_RELOC_BRANCH26` with `_`-prefixed `N_UNDF|N_EXT` symbols on Apple Mach-O64) only for external leaves actually referenced by emitted code; unused `extern-leaf` declarations emit zero `UND` symbols and never appear in `--emit-header`.
+  - **Link-time ABI/signature enforcement:** Every public `def` leaf also defines a zero-size companion symbol `xa_leafsig_<emit_sym>_<sha256_16>` keyed by its canonical parameter kinds (including element types and `ro`/`mut` qualifiers) and return type, and every importing module referencing an `extern-leaf` emits a linker-enforced dependency on that exact companion symbol (`R_X86_64_NONE` / `R_AARCH64_NONE` on ELF64 with zero extra `.text` bytes; unreachable `brk #0` + `b` `ARM64_RELOC_BRANCH26` trailer on Mach-O64) so mismatched declarations (such as `(slice u8 mut)` vs `(slice f32 mut)`) fail closed at link time across both direct `.o` links and `ar` archives.
+  - `--hidden` applies only to defined globals of the module (`STV_HIDDEN` / `N_PEXT`), leaving external `UND` imports linkable across separately compiled `.o` objects or static archives (`ar`).
+  - Conservatively propagates synchronization effects (`sync`), preserves full ABI caller-saved register clobbers (never IPRA-narrowed), forbids `(attrs isr)` on `extern-leaf` and forbids `(attrs isr)` leaves from calling external leaves, requires strict C/linker identifiers `[A-Za-z][A-Za-z0-9_]*`, rejects reserved namespaces (`rt_`, `_`, `xa_`, `m4b_`, `acr_`, `xfn_`, `xfn:`, `alien_`, `xbx_`, `xjtbl_`, `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) and local-leaf/`.rodata`/`--trap-mode` collisions, and fails closed on `--out-elf`, `--out-bin`, `wasm32-none`, hosted `wasm32`, Win64, and direct `--lean --alien-s` extraction.
+  - **Tier-B opt-in trust boundary (`--verify-ir` + `--allow-extern-leaf`):** Under `--verify-ir`, `build/alien` NEVER auto-approves `(extern-leaf ...)` declarations from the source file. The integrator must explicitly pass `--allow-extern-leaf <sym[:ngpr[:gpr|fp]],...>` (every allowlisted symbol is part of the TCB). `build/alien` reads `--file` once into an immutable private snapshot (zero TOCTOU re-read), cross-checks every source `(extern-leaf ...)` against the caller's allowlist (failing closed on any unauthorized symbol, GPR count mismatch, return-class mismatch, or malformed/over-budget `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp` specs to `alien-ir-verify --strict-unpriv`, which enforces raw-only Alien-S gating, exact Tier-2 stack-argument slots, 16-byte framed/unframed SP alignment, GPR + XMM caller-saved liveness and return-register class binding, closed ISR boundaries, and `.rodata`/`local-buf` non-escape across registers, stack slots, and local wrappers.
 - **Compile-time safety checks:**
   - Inherits the module leaf `<= 16` flattened ABI word cap (6 register words + up to 10 ordered stack words on x86-64; 8 register words + up to 8 ordered stack words on AArch64; sibling tail-call elimination is disabled for `fs-stack` callees).
   - Allows narrowing `(slice u8 mut) -> (slice u8)` automatically, while rejecting `(slice u8) -> (slice u8 mut)`.
-  - Rejects direct or mutual recursion cycles statically (guaranteeing bounded stack depth).
+  - Rejects direct or mutual recursion cycles statically within each module (guaranteeing bounded per-module stack depth; across separately compiled `.o` modules linked via `extern-leaf`, whole-program acyclicity, no-GC behavior, and total cross-module stack depth are link-time trust assumptions, while `(attrs isr)` leaves stay isolated by the ISR-to-extern ban).
   - Rejects passing the same mutable slice variable twice as `(slice u8 mut)` in one call (preventing same-parameter mutable aliasing).
 - **Lowering:** Compiles to `call.rt` with `(nogc t)` and zero MIR safepoints on both x86-64 and AArch64.
+- **Verification suite:** [`tests/multi_target/alien_s_xmod_call_leaf_test.aln`](../tests/multi_target/alien_s_xmod_call_leaf_test.aln) verifies separate compilation, linking (`ld`/`clang`/`ar`/`ld.lld`/`ld64.lld`), native x86-64 and `qemu-aarch64` execution, ELF64/Mach-O64 relocations and link-time ABI signature enforcement, `--hidden`/`--sym-prefix`/`--emit-header`/`--verify-ir`/`--allow-extern-leaf`, fail-closed `wasm32-none`/Win64 `--alien-s` rejection (plus hosted Win64 COFF `extern-c` regression), and exhaustive fail-closed compile-time and IR-verifier negatives.
 
 ```lisp
 ;; Fixed 32-byte capability slot and bounds-check-elided lookup using sar-scaled entry count.
@@ -402,7 +412,7 @@ On x86-64, all portable runtime routines (including Typed Alien-S runtime leaves
 
 Every unprivileged Typed Alien-S systems module is checked mechanically by `build/alien-ir-verify --strict-unpriv` ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), [`tools/ir_verify/xa_irv_mir_policy.aln`](../tools/ir_verify/xa_irv_mir_policy.aln)), which enforces:
 
-- Zero GC safepoints, zero `val`/tagged-heap operations, zero allocation, and zero forbidden runtime/FFI/capability calls.
+- Zero GC safepoints, zero `val`/tagged-heap operations, zero allocation, and zero forbidden runtime/FFI/capability calls (external `extern-leaf` calls fail closed unless explicitly authorized via `--allow-extern-leaf`, and every allowlisted symbol is part of the TCB).
 - Fail-closed rejection of privileged ISA opcodes (`in`/`out`, `rdmsr`/`wrmsr`, `hlt`, AArch64 system instructions) in unprivileged dumps.
 - Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,058 x86-64 and 874 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
 - For freestanding linked KVM/bare-metal images, build drivers additionally audit final linked `.alien.leaves` bytes against expected symbol maps, zero indirect calls, zero constant-pool leaks, and zero unexpected SIMD/FP opcodes.

@@ -2473,6 +2473,8 @@
            (xa-air-rt-s-param-kinds (cdr ps) (cons sk kinds-rev) (fx+ nwords 2) nfregs)))
         ((not (null pi)) (xa-air-rt-s-param-kinds (cdr ps) (cons (list 'ptr (car pi) (cdr pi)) kinds-rev) (fx+ nwords 1) nfregs))
         (t (error "Alien-S: expected i64|u64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr u8|u16|u32|u64|i64|f32|f64 [mut]) parameter"))))))
+;; Public wrapper over `xa-air-rt-s-param-kinds` for cross-module `extern-leaf` parsing in `src/xa_air_rt_link.aln`.
+(def xa-air-rt-s-param-kinds-pub (ps) (xa-air-rt-s-param-kinds ps nil 0 0))
 ;; Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice/ptr mutability and double-mut lint.
 (def- xa-air-rt-s-call-args (args kinds env fs seen-sl acc)
   (cond
@@ -2528,8 +2530,8 @@
       (if (eq a 'isr)
         (xa-air-rt-s-check-def-attrs (cdr as) t)
         (error (cat "Alien-S: unsupported leaf attribute " (format-sexp a)))))))
-;; Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
-;; Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
+;; Selects a sync-bearing call when the checked module graph marks the callee as doing I/O or targeting an `extern-leaf`.
+;; Enforces that `(attrs isr)` leaves may only call local `(attrs isr)` leaves (never external leaves).
 (def- xa-air-rt-s-expand-call-leaf (callee args env fs)
   (let* ((cnm (xa-air-rt-s-name callee))
          (ftbl (xa-sb-get-val "xa-s-fns" env))
@@ -2540,27 +2542,38 @@
              (callee-isr (nth 0 info))
              (ret-ty (nth 1 info))
              (kinds (nth 2 info))
+             (target-sym (if (fx>= (xa-list-len info) 4) (nth 3 info) cnm))
+             (ext-p (and (fx>= (xa-list-len info) 5) (nth 4 info)))
              (_isr (if (and (xa-sb-get-val "xa-s-isr" env) (not callee-isr))
                      (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm)) t))
              (syncs (xa-sb-get-val "xa-s-syncs" env))
-             (sync-p (eq (xa-sb-get-val cnm syncs) 'sync))
+             (sync-p (or ext-p (eq (xa-sb-get-val cnm syncs) 'sync)))
              (op (cond
                    ((eq ret-ty 'f32) (if sync-p 'xa-s-call-leaf-f32-sync 'xa-s-call-leaf-f32))
                    ((eq ret-ty 'f64) (if sync-p 'xa-s-call-leaf-f64-sync 'xa-s-call-leaf-f64))
                    (t (if sync-p 'xa-s-call-leaf-sync 'xa-s-call-leaf)))))
-        (cons ret-ty (cons op (cons cnm (xa-air-rt-s-call-args args kinds env fs (map) nil))))))))
-;; Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
-(def- xa-air-rt-s-scan-mod (forms stbl ftbl edges defs names)
+        (cons ret-ty (cons op (cons target-sym (xa-air-rt-s-call-args args kinds env fs (map) nil))))))))
+;; Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names ext-names ext-syms)`.
+(def- xa-air-rt-s-scan-mod (forms stbl ftbl edges defs names ext-names ext-syms)
   (if (null forms)
-    (list stbl ftbl edges (reverse defs) (reverse names))
+    (list stbl ftbl edges (reverse defs) (reverse names) (reverse ext-names) ext-syms)
     (let ((f (car forms)))
       (cond
         ((not (and (pairp f) (xa-air-proper-list-p f)))
-         (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def ...) in module"))
+         (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (extern-leaf ...), or (def ...) in module"))
         ((eq (car f) 'struct-layout)
-         (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct f stbl) ftbl edges defs names))
+         (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct f stbl) ftbl edges defs names ext-names ext-syms))
         ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes))
-         (xa-air-rt-s-scan-mod (cdr forms) stbl ftbl edges defs names))
+         (xa-air-rt-s-scan-mod (cdr forms) stbl ftbl edges defs names ext-names ext-syms))
+        ((eq (car f) 'extern-leaf)
+         (let* ((ex (xa-air-rt-s-parse-extern-leaf f))
+                (nm (nth 0 ex))
+                (lsym (nth 1 ex))
+                (_dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def/extern-leaf " nm))))
+                (_dls (if (null (xa-sb-get lsym ext-syms)) t (error (cat "Alien-S: duplicate extern-leaf symbol " lsym)))))
+           (xa-air-rt-s-scan-mod (cdr forms) stbl
+             (xa-sb-put nm (list nil (nth 2 ex) (nth 3 ex) lsym t) ftbl)
+             edges defs names (cons nm ext-names) (xa-sb-put lsym t ext-syms))))
         ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (xa-air-rt-s-scalar-ty-p (nth 4 f)))
          (let* ((nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
@@ -2571,9 +2584,9 @@
                 (isr-p (car ap))
                 (src (cdr ap))
                 (dep (xa-air-rt-s-collect-deps src nil nil)))
-           (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (list isr-p ret-ty kinds) ftbl)
-             (xa-sb-put nm dep edges) (cons f defs) (cons nm names))))
-        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def name (params...) -> i64|u64|f32|f64 ...) in module"))))))
+           (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (list isr-p ret-ty kinds nm nil) ftbl)
+             (xa-sb-put nm dep edges) (cons f defs) (cons nm names) ext-names ext-syms)))
+        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (extern-leaf ...), or (def name (params...) -> i64|u64|f32|f64 ...) in module"))))))
 ;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, and `-Os` tables into a noguard routine form.
 (def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
@@ -2626,13 +2639,14 @@
   (let* ((ro (xa-air-rt-s-collect-rodata forms))
          (ctbl (nth 1 ro))
          (lmap (nth 2 ro))
-         (sc (xa-air-rt-s-scan-mod forms (map) (map) (map) nil nil))
+         (sc (xa-air-rt-s-scan-mod forms (map) (map) (map) nil nil nil (map)))
          (stbl (nth 0 sc))
          (ftbl (nth 1 sc))
          (edges (nth 2 sc))
          (defs (nth 3 sc))
          (names (nth 4 sc))
-         (syncs (xa-air-rt-s-check-dag names edges (map))))
+         (_ecol (xa-air-rt-s-chk-ext-def-col names (nth 6 sc)))
+         (syncs (xa-air-rt-s-check-dag names edges (xa-air-rt-s-seed-ext-syncs (nth 5 sc) (map)))))
     (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size nil)))
 ;; Expands a typed Alien-S module containing `struct-layout`, `const-table`, `const-bytes`, and `def` leaves.
 (def xa-air-rt-s-expand-mod (forms) (xa-air-rt-s-expand-mod-opts forms nil))

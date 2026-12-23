@@ -301,3 +301,141 @@
         (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)
         (xav-fp-bfs-explicit-targets (list ent) (put (map) ent t) bm cbm self-lbl ulbl iset m)))
     (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)))
+
+;;; ============================================================================
+;;; Typed Alien-S Cross-Module `extern-leaf` Helpers (x86-64 XMM Liveness & AArch64 .rodata Non-Escape)
+;;; ============================================================================
+
+;; Unpack `--allow-extern-leaf` entry value `v` into GPR count (`-1..16`, `-1` = omitted) and FP-return flag.
+(def xav-ext-val-ngpr ((v i64)) -> i64 (fx- (fxand v 255) 1))
+(def xav-ext-val-fp-ret-p ((v i64)) -> bool (not (fx= (fxand v 256) 0)))
+
+;; Pack `(ngpr, fp-ret-p)` (`ngpr` in `-1..16`) into a non-negative integer for `ext-m`.
+(def xav-ext-val-pack ((ngpr i64) (fp-ret bool)) -> i64 (fxor (fx+ ngpr 1) (if fp-ret 256 0)))
+
+;; Extract per-function return-class map `{fn-name -> 1(fp)|0(gpr)}` from `tier2-v1` headers of raw `x64-alien-s` `fents`.
+(def- xav-raw-s-ret-cls-loop ((fents list) (allow-fp bool) (m xai-str-int-map)) -> xai-str-int-map
+  (if (not (pairp fents))
+    m
+    (let* ((fe (car fents))
+           (fn (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil))
+           (t2 (if (and (stringp fn) (fx= (xav-list-len fe) 7)) (xav-t2-find-section (nth 6 fe)) nil))
+           (sig (if (and (pairp t2) (fx= (xav-list-len t2) 7)) (nth 1 t2) nil))
+           (rets (if (and (pairp sig) (fx= (xav-list-len sig) 4) (pairp (nth 2 sig))) (cdr (nth 2 sig)) nil))
+           (rid (if (and (pairp rets) (null (cdr rets))) (xav-air-id (car rets)) "")))
+      (xav-raw-s-ret-cls-loop (cdr fents) allow-fp
+        (cond
+          ((not (stringp fn)) m)
+          ((and allow-fp (or (equal rid "f32") (equal rid "f64"))) (put m fn 1))
+          ((equal rid "i64") (put m fn 0))
+          (t m))))))
+
+(def xav-raw-s-ret-cls-map ((fents list) (allow-fp bool)) -> xai-str-int-map
+  (xav-raw-s-ret-cls-loop fents allow-fp (map)))
+
+;; Return `1` (FP in `xmm0`), `0` (GPR in `rax`), or `-1` (unknown/v1 local) for `nm` inside a raw `x64-alien-s` dump.
+(def xav-rt-raw-s-ret-cls ((rt-tbls any) (nm any)) -> i64
+  (if (or (not (stringp nm)) (not (xav-rt-raw-s-p rt-tbls)))
+    -1
+    (let ((em (xav-rt-ext-leaves rt-tbls)))
+      (if (and (mapp em) (has em nm))
+        (if (xav-ext-val-fp-ret-p (get em nm)) 1 0)
+        (let ((ss (xav-rt-tbl rt-tbls 27 nil)))
+          (if (and (vecp ss) (fx> (vec-len ss) 5) (mapp (at ss 5)) (has (at ss 5) nm))
+            (get (at ss 5) nm)
+            -1))))))
+
+;; Reject reading any call-clobbered dead XMM register (`fpm[52]`) in raw `x64-alien-s` MIR.
+(def xav-amir-xmm-read-err ((xrm i64) (fpm xai-fp-map) (fn-name str) (idx i64)) -> str
+  (if (or (fx= xrm 0) (fx= (map-len fpm) 0))
+    ""
+    (let ((hit (fxand (get-or fpm 52 0) xrm)))
+      (if (fx= hit 0)
+        ""
+        (cat fn-name "@" (str idx) ": read of call-clobbered XMM register xmm"
+             (str (xav-first-bit-loop hit 0)))))))
+
+;; Return XMM write mask `xwm` of `ins` when `fpm[52]` is active, else 0 (fast-path skipping rw-masks when no dead XMMs).
+(def xav-amir-fpm-step-xmm ((fpm xai-fp-map) (ins list)) -> xai-fp-map
+  (if (or (fx= (map-len fpm) 0) (not (has fpm 52)))
+    fpm
+    (bind (_r _w _xr xwm) (xav-amir-rw-masks ins)
+      (if (fx= xwm 0)
+        fpm
+        (let ((nx (fxand (get fpm 52) (fxand (fxxor xwm 65535) 65535))))
+          (if (fx= nx 0) (del fpm 52) (put fpm 52 nx)))))))
+
+;; Update `fpm[52]` dead-XMM bitmask after a returning call with clobber mask `xset` and defined return mask `xclr`.
+(def xav-amir-fpm-call-xmm ((fpm xai-fp-map) (xset i64) (xclr i64)) -> xai-fp-map
+  (if (and (fx= xset 0) (fx= xclr 0))
+    fpm
+    (let* ((old (get-or fpm 52 0))
+           (nx (fxor (fxand old (fxand (fxxor xclr 65535) 65535)) xset)))
+      (if (fx= nx 0) (if (has fpm 52) (del fpm 52) fpm) (put fpm 52 nx)))))
+
+;; Clobber masks `(values gset gclr xset xclr)` for a non-IPRA direct call to `tgt` inside raw `x64-alien-s`.
+(def xav-amir-raw-s-call-clob ((tgt any) (rt-tbls any)) -> (values i64 i64 i64 i64)
+  (let ((rc (xav-rt-raw-s-ret-cls rt-tbls tgt)))
+    (cond
+      ((fx= rc 1) (values 4039 0 65534 1))
+      ((fx= rc 0) (values 4038 1 65535 0))
+      (t (values 4038 1 0 0)))))
+
+;; Return-register check for `ret` (`op 21`): enforces `xmm0` liveness on FP-returning raw Alien-S functions and
+;; `rax` provenance/liveness on GPR-returning functions (catching wrong-register-class results across `extern-leaf`).
+(def xav-amir-ret-prov-r0-err ((st xai-amir-st) (rt-tbls any) (fn-name str) (idx i64)) -> str
+  (let* ((fpm (at st 10))
+         (dm (xav-cd-dead (at st 13)))
+         (raw-s (xav-rt-raw-s-p rt-tbls))
+         (rc (if raw-s (xav-rt-raw-s-ret-cls rt-tbls fn-name) -1)))
+    (cond
+      ((and (not raw-s) (xav-str-ends-with-p fn-name "$f64")) "")
+      ((fx= rc 1)
+       (if (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 52 0) 1) 0)))
+         (cat fn-name "@" (str idx) ": return of call-clobbered XMM register xmm0")
+         ""))
+      (t (xav-amir-check-arg-reg 0 fpm dm "<return>" -1 -1 -1 fn-name idx)))))
+
+;; Reject sibling tail `jmp` (`op 7`) in raw `x64-alien-s` when caller and callee return in different register classes.
+(def xav-amir-raw-s-tail-ret-err ((tgt any) (rt-tbls any) (fn-name str) (idx i64)) -> str
+  (if (not (and (xav-rt-raw-s-p rt-tbls) (stringp tgt)))
+    ""
+    (let ((c1 (xav-rt-raw-s-ret-cls rt-tbls fn-name))
+          (c2 (xav-rt-raw-s-ret-cls rt-tbls tgt)))
+      (if (and (fx>= c1 0) (fx>= c2 0) (not (fx= c1 c2)))
+        (cat fn-name "@" (str idx) ": tail jmp return-class mismatch to " tgt)
+        ""))))
+
+;; Seed AArch64 `sa-info` initial `sums` map with fail-closed `.rodata` store-sink entries for every allowlisted `extern-leaf`
+;; (`x0..x{min(ngpr,8)-1}` + FP bit 256, `cs=0`, and optional slot 10 = outgoing stack-arg word count `mc`).
+(def xav-a64-sa-seed-ext-sums (ext-m) -> map
+  (if (or (not (mapp ext-m)) (fx= (map-len ext-m) 0))
+    (map)
+    (map-fold (lambda ((acc map) (sym str) (v i64)) -> map
+                (let* ((ng (xav-ext-val-ngpr v))
+                       (n8 (cond ((fx< ng 0) 8) ((fx> ng 8) 8) (t ng)))
+                       (g8 (if (fx<= n8 0) 0 (fx- (fxshl 1 n8) 1)))
+                       (mc (if (fx> ng 8) (fx- ng 8) 0))
+                       (stin (fxor g8 256)))
+                  (put acc sym (if (fx> mc 0) (vec 0 0 0 0 0 stin 0 0 0 0 'ext-stk) (vec 0 0 0 0 0 stin 0 0 0 0)))))
+      (map) ext-m)))
+
+;; Fail-closed AArch64 `.rodata` non-escape check for allowlisted `extern-leaf` calls (`x0..x7`, `d0..d7`, and outgoing Tier-2 stack slots).
+(def xav-a64-ext-ro-err ((tgt str) (st vec) (ctx vec) (fn-name str) (idx i64)) -> str
+  (if (not (and (fx> (vec-len ctx) 16) (vecp (at ctx 14)) (mapp (at ctx 16)) (has (at ctx 16) tgt)))
+    ""
+    (let* ((ng (xav-ext-val-ngpr (get (at ctx 16) tgt)))
+           (n8 (cond ((fx< ng 0) 8) ((fx> ng 8) 8) (t ng)))
+           (need (if (fx<= n8 0) 0 (fx- (fxshl 1 n8) 1)))
+           (mc (if (fx> ng 8) (fx- ng 8) 0))
+           (sa-raw (at st 25))
+           (sa-all (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)))
+           (hit-g (fxand (fxand sa-all 255) need))
+           (hit-f (if (fx= (fxand (at st 28) 255) 0) 0 256)))
+      (cond
+        ((not (fx= hit-g 0)) (xav-a64-sa-sink-msg hit-g tgt fn-name idx))
+        ((not (fx= hit-f 0)) (xav-a64-sa-sink-msg 256 tgt fn-name idx))
+        ((and (fx> mc 0)
+              (xav-a64-word-bit-overlap-p (at st 23) (at st 0) (fx+ (at st 0) (fx* 8 mc)) 18))
+         (cat fn-name "@" (str idx) ": forbidden static code/data label address passed in outgoing stack slot to " tgt))
+        (t "")))))

@@ -2089,3 +2089,84 @@
     (if (fx> (car vr) 6)
       (cons (list "abi" (list '(fs-stack) (cons 'params (cdr vr)) (list 'rets rty))) base)
       base)))
+
+;; True when every byte of `s` is a valid C/linker identifier character `[A-Za-z][A-Za-z0-9_]*`.
+(def- xa-air-rt-s-sym-chars-p (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (if (fx= i 0)
+            (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)))
+            (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+        (xa-air-rt-s-sym-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Validate an external `extern-leaf` link symbol string, rejecting empty, non-identifier, and reserved runtime/internal prefixes.
+(def xa-air-rt-s-ext-sym-ok-p (s)
+  (and (stringp s) (fx> (len s) 0) (xa-air-rt-s-sym-chars-p s 0 (len s))
+       (not (xa-air-rt-s-pfx-p s "rt_")) (not (xa-air-rt-s-pfx-p s "_"))
+       (not (xa-air-rt-s-pfx-p s "xa_")) (not (xa-air-rt-s-pfx-p s "m4b_"))
+       (not (xa-air-rt-s-pfx-p s "acr_")) (not (xa-air-rt-s-pfx-p s "xfn_"))
+       (not (xa-air-rt-s-pfx-p s "xfn:")) (not (xa-air-rt-s-pfx-p s "alien_"))
+       (not (xa-air-rt-s-pfx-p s "xbx_")) (not (xa-air-rt-s-pfx-p s "xjtbl_"))
+       (not (xa-air-rt-s-pfx-p s "xstr_")) (not (xa-air-rt-s-pfx-p s "xglb_"))
+       (not (xa-air-rt-s-pfx-p s "xpc_")) (not (xa-air-rt-s-pfx-p s "l_xa_"))
+       (not (equal s "main"))))
+
+;; Validate parameter names of an `(extern-leaf ...)` prototype, rejecting malformed or duplicate parameter identifiers.
+(def- xa-air-rt-s-ext-pnames-ok (ps seen)
+  (if (null ps)
+    t
+    (let* ((p (car ps))
+           (_ok (if (xa-air-rt-s-form-p p 2) t (error "Alien-S: expected (name type) parameter in extern-leaf")))
+           (nm (xa-air-rt-s-name (car p)))
+           (_dup (if (null (xa-sb-get nm seen)) t (error (cat "Alien-S: duplicate parameter " nm)))))
+      (xa-air-rt-s-ext-pnames-ok (cdr ps) (xa-sb-put nm t seen)))))
+
+;; Count `(cons ngpr nfregs)` from parsed Typed Alien-S parameter kinds list.
+(def xa-air-rt-s-kinds-abi-counts (ks ngpr nfregs)
+  (if (null ks)
+    (cons ngpr nfregs)
+    (let ((k (car ks)))
+      (cond
+        ((xa-air-rt-s-fp-type-p k) (xa-air-rt-s-kinds-abi-counts (cdr ks) ngpr (fx+ nfregs 1)))
+        ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
+         (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 2) nfregs))
+        (t (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 1) nfregs))))))
+
+;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty) ...) -> ret-ty)` into
+;; `(list local-nm link-sym ret-ty kinds ngpr nfregs raw-params)`. Rejects `(attrs ...)` and bodies fail-closed.
+(def xa-air-rt-s-parse-extern-leaf (f)
+  (let* ((n (xa-list-len f))
+         (aliased (and (fx= n 6) (stringp (nth 2 f))))
+         (_shape (if (or (fx= n 5) aliased) t
+                   (error "Alien-S: expected (extern-leaf name [\"sym\"] (params...) -> i64|u64|f32|f64)")))
+         (raw-nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
+         (link-sym (if aliased (nth 2 f) raw-nm))
+         (_symok (if (xa-air-rt-s-ext-sym-ok-p link-sym) t
+                   (error (cat "Alien-S: invalid or reserved extern-leaf symbol " (str link-sym)))))
+         (ps (if aliased (nth 3 f) (nth 2 f)))
+         (arr (if aliased (nth 4 f) (nth 3 f)))
+         (rty-raw (if aliased (nth 5 f) (nth 4 f)))
+         (_hdr (if (and (xa-air-proper-list-p ps) (eq arr '->) (xa-air-rt-s-scalar-ty-p rty-raw)) t
+                 (error "Alien-S: expected (extern-leaf name [\"sym\"] (params...) -> i64|u64|f32|f64)")))
+         (_pn (xa-air-rt-s-ext-pnames-ok ps (map)))
+         (kinds (xa-air-rt-s-param-kinds-pub ps))
+         (ret-ty (if (eq rty-raw 'u64) 'i64 rty-raw))
+         (cnts (xa-air-rt-s-kinds-abi-counts kinds 0 0)))
+    (list raw-nm link-sym ret-ty kinds (car cnts) (cdr cnts) ps rty-raw)))
+
+;; Seed DAG synchronization state with `'sync` for every declared `extern-leaf` name so external calls conservatively carry sync.
+(def xa-air-rt-s-seed-ext-syncs (ext-names state)
+  (if (null ext-names)
+    state
+    (xa-air-rt-s-seed-ext-syncs (cdr ext-names) (xa-sb-put (car ext-names) 'sync state))))
+
+;; Reject any local `def`/`def-` name in `def-names` colliding with an `extern-leaf` link symbol in `ext-syms`.
+(def xa-air-rt-s-chk-ext-def-col (def-names ext-syms)
+  (cond
+    ((null def-names) t)
+    ((not (null (xa-sb-get (car def-names) ext-syms)))
+     (error (cat "Alien-S: leaf def collides with extern-leaf link symbol " (car def-names))))
+    (t (xa-air-rt-s-chk-ext-def-col (cdr def-names) ext-syms))))
