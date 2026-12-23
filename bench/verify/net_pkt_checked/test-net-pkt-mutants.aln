@@ -1,0 +1,1282 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated property fuzzer
+;;; for lib/net_pkt_checked.aln (Ethernet II + 802.1Q/802.1ad VLAN + IPv4 RFC 791 +
+;;; IPv6 RFC 8200 + TCP RFC 9293 / UDP RFC 768 / ICMPv4 / ICMPv6 wire packet framing
+;;; anti-CVE validator and canonical Ethernet II + IPv4 + UDP encoder).
+;;;
+;;; 1. Runs 500,000 deterministic decorrelated property fuzz iterations using
+;;;    xorshift32 + 32-bit splitmix avalanche mixing (`rng-mix`) with a fresh
+;;;    independent PRNG draw per field, branch-local draws, and `rng-advance` past
+;;;    byte-fill loops across 5 suites (28 distinct, non-coupled scenario buckets:
+;;;    flags/meta/caps/err-msg/RFC 1071 checksum, Ethernet + 0/1/2/3 VLAN + raw L3,
+;;;    IPv4 IHL/total_len/csum/options/fragments/overflow, IPv6 ext-hdr/RH0/Fragment
+;;;    + TCP/UDP/ICMP/trailing/max-payload, and canonical encoder roundtrip at
+;;;    non-zero wp and non-zero pay_off with 0xAA canaries and payload identity).
+;;; 2. Reads bench/verify/net_pkt_checked/net_pkt_roots.txt, precompiles
+;;;    AlienPrelude.olean + AlienTypedPrelude.olean + NetPktCheckedExtracted.olean
+;;;    once, positive-control checks unmutated NetPktCheckedProof.lean on Lean 4.36.0,
+;;;    indexes all top-level public `theorem` declarations in one single-pass O(lines)
+;;;    scan stopping at `#print axioms `, validates the 100-mutant catalog in O(M) via
+;;;    `(map str bool)` (exact count 100, zero duplicate IDs, zero duplicate edits,
+;;;    unique needles, 26/26 public theorems), injects 100 real-production faults into
+;;;    temp copies of lib/net_pkt_checked.aln, re-extracts NetPktCheckedExtracted
+;;;    with `--typed --import-prelude`, enforces result-count == mutant-count across
+;;;    all 4 parallel phases, and asserts Lean rejects each mutant inside its pinned
+;;;    PUBLIC theorem span.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import net_pkt_checked :as np)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; True iff needle occurs exactly once in haystack.
+(def- needle-unique? ((haystack str) (needle str)) -> bool
+  (let ((idx (string-find haystack needle 0)))
+    (and (fx>= idx 0) (fx< (string-find haystack needle (fx+ idx 1)) 0))))
+
+;; Lookup roots column for mod-name in bench/verify/net_pkt_checked/net_pkt_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
+(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len st))
+    (if seen acc -1)
+    (let ((c (byte st i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when line is a genuine non-linter/non-timeout Lean error in proof-file.
+(def- genuine-proof-error-line? ((ln str) (pfx str)) -> bool
+  (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+       (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+       (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+       (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0)))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (genuine-proof-error-line? ln pfx)
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; True when Lean diagnostic contains at least one genuine proof error in proof-file.
+(def- diag-has-genuine-error? ((lines (list str)) (pfx str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((genuine-proof-error-line? (car lines) pfx) t)
+    (t (diag-has-genuine-error? (cdr lines) pfx))))
+
+;; True when `#print axioms NetPktCheckedProof.<target-thm>` reports `sorryAx` (direct dependency failed).
+(def- diag-thm-has-sorry-axiom? ((diag str) (target-thm str)) -> bool
+  (let* ((key (cat "'NetPktCheckedProof." target-thm "' depends on axioms: ["))
+         (idx (string-find diag key 0)))
+    (if (fx< idx 0)
+      nil
+      (let* ((start (fx+ idx (len key)))
+             (close (string-find diag "]" start)))
+        (if (fx< close 0)
+          nil
+          (fx>= (string-find (sub diag start close) "sorryAx" 0) 0))))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated 500,000-Iteration Property Fuzzer (xorshift32 + splitmix)
+;; ============================================================================
+
+;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Full-avalanche 32-bit splitmix bijection (multiplier 0x45d9f3b = 73244475 < 2^27, 61-bit safe).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Advance PRNG state k steps to decorrelate past variable-length byte-fill loops.
+(def- rng-advance ((st i64) (k i64)) -> i64
+  (if (fx<= k 0) st (rng-advance (rng-step st) (fx- k 1))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (st i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-step st)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- span-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (span-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- bump-cov ((cov !i64-vec) (idx i64)) -> !i64-vec
+  (i64-vec-set cov idx (fx+ (i64-vec-ref cov idx) 1)))
+
+(def- count-cov-pos ((cov &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-cov-pos cov (fx+ i 1) n (if (fx> (i64-vec-ref cov i) 0) (fx+ acc 1) acc))))
+
+(def- put-be16 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+
+;; Build a minimal valid raw IPv4 + UDP packet at buf[0..28+plen) with exact RFC 1071 checksum.
+(def- write-raw-ipv4-udp ((b !u8-vec) (p3 i64) (plen i64) (sp i64) (dp i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b p3 (fx+ 28 plen) 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 p3 69) (fx+ p3 8) 64))
+         ((b2 !u8-vec) (put-be16 (u8-vec-set b1 (fx+ p3 9) 17) (fx+ p3 2) (fx+ 28 plen)))
+         ((b3 !u8-vec) (put-be16 b2 (fx+ p3 6) 16384))
+         (cs (np/net-ipv4-checksum b3 p3 20))
+         ((b4 !u8-vec) (put-be16 b3 (fx+ p3 10) cs))
+         ((b5 !u8-vec) (put-be16 (put-be16 b4 (fx+ p3 20) sp) (fx+ p3 22) dp)))
+    (put-be16 b5 (fx+ p3 24) (fx+ 8 plen))))
+
+;; Build a minimal valid raw IPv6 + UDP packet at buf[p3..p3+48+plen).
+(def- write-raw-ipv6-udp ((b !u8-vec) (p3 i64) (plen i64) (sp i64) (dp i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b p3 (fx+ 48 plen) 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 p3 96) (fx+ p3 6) 17))
+         ((b2 !u8-vec) (put-be16 b1 (fx+ p3 4) (fx+ 8 plen)))
+         ((b3 !u8-vec) (put-be16 (put-be16 b2 (fx+ p3 40) sp) (fx+ p3 42) dp)))
+    (put-be16 b3 (fx+ p3 44) (fx+ 8 plen))))
+
+;; Suite 1 (cov 0..5): flags, err-msg, short 0..9-slot meta clearing, MAX_FIXNUM caps, bad args (-1), csum, valid?.
+(def- fuzz-suite1-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 6 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         (let* (((c1 !i64-vec) (bump-cov cov 0))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (fl (fx- (fxmod (rng-mix s2) 76) 6))
+                (ec (fx- (fxmod (rng-mix s3) 18) 14))
+                (fv (np/net-pkt-flags-valid? fl))
+                (em (np/net-pkt-err-msg ec)))
+           (if (and (if fv (and (fx>= fl 0) (fx<= fl 63)) (or (fx< fl 0) (fx> fl 63)))
+                    (fx> (len em) 0)
+                    (if (fx= ec 0) (equal em "ok") t))
+             (fuzz-suite1-loop (fx- rem 1) s3 buf meta c1)
+             (values 101 s3 0))))
+        ((fx= mode 1)
+         (let* (((c1 !i64-vec) (bump-cov cov 1))
+                (s2 (rng-step s1))
+                (sk (fxmod (rng-mix s2) 10))
+                ((sm0 !i64-vec) (i64-vec-make sk 888))
+                ((sm1 !i64-vec) (np/net-pkt-validate-into buf 0 28 0 4 8 1500 sm0)))
+           (if (and (fx= (i64-vec-len sm1) sk) (fx= (np/net-pkt-meta-rc sm1) -1) (all-i64-eq? sm1 0 sk -1))
+             (fuzz-suite1-loop (fx- rem 1) s2 buf meta c1)
+             (values 102 s2 0))))
+        ((fx= mode 2)
+         (let* (((c1 !i64-vec) (bump-cov cov 2))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (sp (fxand (rng-mix s2) 65535))
+                (dp (fxand (rng-mix s3) 65535))
+                ((b0 !u8-vec) (write-raw-ipv4-udp buf 0 4 sp dp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b0 0 32 62 1152921504606846975 1152921504606846975 1152921504606846975 m0)))
+           (if (and (fx= (np/net-pkt-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 4) (fx= (i64-vec-ref m1 2) 17)
+                    (fx= (i64-vec-ref m1 7) 4) (fx= (i64-vec-ref m1 8) sp) (fx= (i64-vec-ref m1 9) dp))
+             (fuzz-suite1-loop (fx- rem 1) s3 b0 m1 c1)
+             (values 103 s3 0))))
+        ((fx= mode 3)
+         (let* (((c1 !i64-vec) (bump-cov cov 3))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 7))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec)
+                 (case which
+                   (0 (np/net-pkt-validate-into buf 0 28 -1 4 8 1500 m0))
+                   (1 (np/net-pkt-validate-into buf 0 28 64 4 8 1500 m0))
+                   (2 (np/net-pkt-validate-into buf 0 28 0 0 8 1500 m0))
+                   (3 (np/net-pkt-validate-into buf 0 28 0 4 0 1500 m0))
+                   (4 (np/net-pkt-validate-into buf 0 28 0 4 8 0 m0))
+                   (5 (np/net-pkt-validate-into buf -1 28 0 4 8 1500 m0))
+                   (else (np/net-pkt-validate-into buf 0 400 0 4 8 1500 m0)))))
+           (if (and (fx= (np/net-pkt-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite1-loop (fx- rem 1) s2 buf m1 c1)
+             (values 104 s2 0))))
+        ((fx= mode 4)
+         (let* (((c1 !i64-vec) (bump-cov cov 4))
+                (s2 (rng-step s1))
+                (slen (fx+ 1 (fxmod (rng-mix s2) 40)))
+                ((b0 !u8-vec) (fill-rand-u8 buf 0 slen s2))
+                (s3 (rng-advance s2 slen))
+                (cs (np/net-ipv4-checksum b0 0 slen))
+                (bad (np/net-ipv4-checksum b0 -1 slen)))
+           (if (and (fx>= cs 0) (fx<= cs 65535) (fx= bad -1))
+             (fuzz-suite1-loop (fx- rem 1) s3 b0 meta c1)
+             (values 105 s3 0))))
+        (else
+         (let* (((c1 !i64-vec) (bump-cov cov 5))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (sp (fxand (rng-mix s2) 65535))
+                (dp (fxand (rng-mix s3) 65535))
+                ((b0 !u8-vec) (write-raw-ipv4-udp buf 0 2 sp dp))
+                (ok1 (np/net-pkt-valid? b0 0 30 62 4 8 1500))
+                (ok2 (np/net-pkt-valid? b0 0 30 64 4 8 1500)))
+           (if (and ok1 (not ok2))
+             (fuzz-suite1-loop (fx- rem 1) s3 b0 meta c1)
+             (values 106 s3 0))))))))
+
+;; Suite 2 (cov 6..11): Ethernet II + 0/1/2/3 VLAN tags + raw L3 + IP version mismatch (-2, -3).
+(def- fuzz-suite2-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 6 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         (let* (((c1 !i64-vec) (bump-cov cov 0))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                ((b0 !u8-vec) (put-be16 (fill-u8 buf 0 14 0) 12 2048))
+                ((b1 !u8-vec) (write-raw-ipv4-udp b0 14 6 (fxand (rng-mix s2) 65535) (fxand (rng-mix s3) 65535)))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b1 0 48 63 4 8 1500 (dirty-i64 meta 0 10 555))))
+           (if (and (fx= (np/net-pkt-meta-rc m1) 0) (fx= (i64-vec-ref m1 3) 0) (fx= (i64-vec-ref m1 4) 14)
+                    (fx= (i64-vec-ref m1 5) 34) (fx= (i64-vec-ref m1 6) 42) (fx= (i64-vec-ref m1 7) 6))
+             (fuzz-suite2-loop (fx- rem 1) s3 b1 m1 c1)
+             (values 201 s3 0))))
+        ((fx= mode 1)
+         (let* (((c1 !i64-vec) (bump-cov cov 1))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (vt (if (fx= (fxand (rng-mix s2) 1) 0) 33024 34984))
+                ((b0 !u8-vec) (put-be16 (put-be16 (fill-u8 buf 0 18 0) 12 vt) 16 2048))
+                ((b1 !u8-vec) (write-raw-ipv4-udp b0 18 5 (fxand (rng-mix s3) 65535) (fxand (rng-mix s4) 65535)))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b1 0 51 63 4 8 1500 (dirty-i64 meta 0 10 555))))
+           (if (and (fx= (np/net-pkt-meta-rc m1) 0) (fx= (i64-vec-ref m1 3) 1) (fx= (i64-vec-ref m1 4) 18)
+                    (fx= (i64-vec-ref m1 5) 38) (fx= (i64-vec-ref m1 6) 46) (fx= (i64-vec-ref m1 7) 5))
+             (fuzz-suite2-loop (fx- rem 1) s4 b1 m1 c1)
+             (values 202 s4 0))))
+        ((fx= mode 2)
+         (let* (((c1 !i64-vec) (bump-cov cov 2))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                ((b0 !u8-vec) (put-be16 (put-be16 (put-be16 (fill-u8 buf 0 22 0) 12 34984) 16 33024) 20 34525))
+                ((b1 !u8-vec) (write-raw-ipv6-udp b0 22 7 (fxand (rng-mix s2) 65535) (fxand (rng-mix s3) 65535)))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b1 0 77 63 4 8 1500 (dirty-i64 meta 0 10 555))))
+           (if (and (fx= (np/net-pkt-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 6) (fx= (i64-vec-ref m1 3) 2)
+                    (fx= (i64-vec-ref m1 4) 22) (fx= (i64-vec-ref m1 5) 62) (fx= (i64-vec-ref m1 6) 70)
+                    (fx= (i64-vec-ref m1 7) 7))
+             (fuzz-suite2-loop (fx- rem 1) s3 b1 m1 c1)
+             (values 203 s3 0))))
+        ((fx= mode 3)
+         (let* (((c1 !i64-vec) (bump-cov cov 3))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec)
+                 (case which
+                   (0 (fill-u8 buf 0 13 0))
+                   (1 (put-be16 (fill-u8 buf 0 17 0) 12 33024))
+                   (2 (put-be16 (put-be16 (put-be16 (fill-u8 buf 0 26 0) 12 33024) 16 33024) 20 33024))
+                   (else (put-be16 (fill-u8 buf 0 34 0) 12 2054))))
+                (slen (case which (0 13) (1 17) (2 26) (else 34)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b0 0 slen 1 4 8 1500 m0)))
+           (if (and (fx= (np/net-pkt-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 m1 c1)
+             (values 204 s2 0))))
+        ((fx= mode 4)
+         (let* (((c1 !i64-vec) (bump-cov cov 4))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec)
+                 (case which
+                   (0 (write-raw-ipv4-udp buf 0 3 100 200))
+                   (1 (write-raw-ipv6-udp buf 0 3 100 200))
+                   (else buf)))
+                (slen (case which (0 31) (1 51) (else 0)))
+                (want (if (fx= which 2) -2 0))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b0 0 slen 62 4 8 1500 m0)))
+           (if (fx= (np/net-pkt-meta-rc m1) want)
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 m1 c1)
+             (values 205 s2 0))))
+        (else
+         (let* (((c1 !i64-vec) (bump-cov cov 5))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec)
+                 (case which
+                   (0 (u8-vec-set (put-be16 (fill-u8 buf 0 34 0) 12 2048) 14 96))
+                   (1 (u8-vec-set (put-be16 (fill-u8 buf 0 54 0) 12 34525) 14 69))
+                   (else (u8-vec-set (fill-u8 buf 0 20 0) 0 80))))
+                (slen (case which (0 34) (1 54) (else 20)))
+                (fl (if (fx= which 2) 0 1))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b0 0 slen fl 4 8 1500 m0)))
+           (if (and (fx= (np/net-pkt-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 m1 c1)
+             (values 206 s2 0))))))))
+
+;; Suite 3 (cov 12..17): IPv4 IHL/total_len (-4), csum (-5), options TLV (-5/-7), fragments & overflow (-6).
+(def- fuzz-suite3-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 6 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         (let* (((c1 !i64-vec) (bump-cov cov 0))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec) (fill-u8 buf 0 24 0))
+                ((b1 !u8-vec)
+                 (case which
+                   (0 (put-be16 (u8-vec-set b0 0 68) 2 20))
+                   (1 (put-be16 (u8-vec-set b0 0 71) 2 28))
+                   (2 (put-be16 (u8-vec-set b0 0 69) 2 19))
+                   (else (put-be16 (u8-vec-set b0 0 69) 2 25))))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b1 0 24 0 4 8 1500 m0)))
+           (if (fx= (np/net-pkt-meta-rc m1) -4)
+             (fuzz-suite3-loop (fx- rem 1) s2 b1 m1 c1)
+             (values 301 s2 0))))
+        ((fx= mode 1)
+         (let* (((c1 !i64-vec) (bump-cov cov 1))
+                (s2 (rng-step s1))
+                ((b0 !u8-vec) (write-raw-ipv4-udp buf 0 4 500 600))
+                (old-hi (u8-vec-ref b0 10))
+                ((b1 !u8-vec) (u8-vec-set b0 10 (fxxor old-hi 1)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (np/net-pkt-validate-into b1 0 32 2 4 8 1500 m0))
+                ((m2 !i64-vec) (np/net-pkt-validate-into b1 0 32 0 4 8 1500 m1)))
+           (if (and (fx= (np/net-pkt-meta-rc m2) 0) (fx= (np/net-pkt-validate b1 0 32 2 4 8 1500) -5))
+             (fuzz-suite3-loop (fx- rem 1) s2 b1 m2 c1)
+             (values 302 s2 0))))
+        ((fx= mode 2)
+         (let* (((c1 !i64-vec) (bump-cov cov 2))
+                (s2 (rng-step s1))
+                ((b0 !u8-vec) (fill-u8 buf 0 32 0))
+                ((b1 !u8-vec) (put-be16 (u8-vec-set (u8-vec-set b0 0 70) 9 17) 2 32))
+                ((b2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b1 20 1) 21 7) 22 3))
+                ((b3 !u8-vec) (put-be16 b2 28 8))
+                (rc-ok (np/net-pkt-validate b3 0 32 0 4 8 1500))
+                (rc-no (np/net-pkt-validate b3 0 32 8 4 8 1500)))
+           (if (and (fx= rc-ok 0) (fx= rc-no -7))
+             (fuzz-suite3-loop (fx- rem 1) s2 b3 meta c1)
+             (values 303 s2 0))))
+        ((fx= mode 3)
+         (let* (((c1 !i64-vec) (bump-cov cov 3))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (fill-u8 buf 0 24 0))
+                ((b1 !u8-vec) (put-be16 (u8-vec-set (u8-vec-set b0 0 70) 9 99) 2 24))
+                ((b2 !u8-vec)
+                 (case which
+                   (0 (u8-vec-set (u8-vec-set b1 20 7) 21 1))
+                   (1 (u8-vec-set (u8-vec-set b1 20 7) 21 5))
+                   (else (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b1 20 1) 21 1) 22 1) 23 7))))
+                (rc (np/net-pkt-validate b2 0 24 0 4 8 1500)))
+           (if (fx= rc -5)
+             (fuzz-suite3-loop (fx- rem 1) s2 b2 meta c1)
+             (values 304 s2 0))))
+        ((fx= mode 4)
+         (let* (((c1 !i64-vec) (bump-cov cov 4))
+                (s2 (rng-step s1))
+                (foff (fx+ 1 (fxmod (rng-mix s2) 100)))
+                ((b0 !u8-vec) (fill-u8 buf 0 24 0))
+                ((b1 !u8-vec) (put-be16 (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 17) 2 24) 6 foff))
+                (rc-forb (np/net-pkt-validate b1 0 24 4 4 8 1500))
+                (rc-allow (np/net-pkt-validate b1 0 24 0 4 8 1500)))
+           (if (and (fx= rc-forb -6) (fx= rc-allow 0))
+             (fuzz-suite3-loop (fx- rem 1) s2 b1 meta c1)
+             (values 305 s2 0))))
+        (else
+         (let* (((c1 !i64-vec) (bump-cov cov 5))
+                (s2 (rng-step s1))
+                ((b0 !u8-vec) (fill-u8 buf 0 36 0))
+                ((b1 !u8-vec) (put-be16 (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 17) 2 36) 6 8190))
+                (rc (np/net-pkt-validate b1 0 36 0 4 8 1500)))
+           (if (fx= rc -6)
+             (fuzz-suite3-loop (fx- rem 1) s2 b1 meta c1)
+             (values 306 s2 0))))))))
+
+;; Suite 4 (cov 18..23): IPv6 plen/ext-hdr/RH0/Frag + TCP opts/flags + UDP/ICMP/trailing/max-pay.
+(def- fuzz-suite4-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 6 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         (let* (((c1 !i64-vec) (bump-cov cov 0))
+                (s2 (rng-step s1))
+                (which (fxand (rng-mix s2) 1))
+                ((b0 !u8-vec) (put-be16 (u8-vec-set (fill-u8 buf 0 40 0) 0 96) 4 1))
+                (rc (np/net-pkt-validate b0 0 (if (fx= which 0) 39 40) 0 4 8 1500)))
+           (if (fx= rc (if (fx= which 0) -2 -4))
+             (fuzz-suite4-loop (fx- rem 1) s2 b0 meta c1)
+             (values 401 s2 0))))
+        ((fx= mode 1)
+         (let* (((c1 !i64-vec) (bump-cov cov 1))
+                (s2 (rng-step s1))
+                ((b1 !u8-vec) (put-be16 (u8-vec-set (u8-vec-set (fill-u8 buf 0 64 0) 0 96) 6 0) 4 24))
+                ((b3 !u8-vec) (put-be16 (u8-vec-set (u8-vec-set b1 40 60) 48 17) 60 8)))
+           (if (and (fx= (np/net-pkt-validate b3 0 64 0 2 8 1500) 0)
+                    (fx= (np/net-pkt-validate b3 0 64 0 1 8 1500) -7)
+                    (fx= (np/net-pkt-validate b3 0 64 8 4 8 1500) -7))
+             (fuzz-suite4-loop (fx- rem 1) s2 b3 meta c1)
+             (values 402 s2 0))))
+        ((fx= mode 2)
+         (let* (((c1 !i64-vec) (bump-cov cov 2))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (fill-u8 buf 0 48 0))
+                ((b1 !u8-vec)
+                 (case which
+                   (0 (put-be16 (u8-vec-set (u8-vec-set (u8-vec-set b0 0 96) 6 43) 40 99) 4 8))
+                   (1 (put-be16 (u8-vec-set (u8-vec-set (u8-vec-set b0 0 96) 6 44) 40 99) 4 8))
+                   (else (put-be16 (u8-vec-set (u8-vec-set b0 0 96) 6 44) 4 4))))
+                (fl (if (fx= which 1) 4 0))
+                (slen (if (fx= which 2) 44 48))
+                (want (if (fx= which 0) -7 -6))
+                (rc (np/net-pkt-validate b1 0 slen fl 4 8 1500)))
+           (if (fx= rc want)
+             (fuzz-suite4-loop (fx- rem 1) s2 b1 meta c1)
+             (values 403 s2 0))))
+        ((fx= mode 3)
+         (let* (((c1 !i64-vec) (bump-cov cov 3))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec) (fill-u8 buf 0 44 0))
+                ((b1 !u8-vec) (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 6) 2 44))
+                ((b2 !u8-vec)
+                 (case which
+                   (0 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b1 32 96) 33 18) 40 2) 41 4))
+                   (1 (u8-vec-set (u8-vec-set b1 32 64) 33 18))
+                   (2 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b1 32 96) 33 18) 40 2) 41 1))
+                   (else (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b1 32 96) 33 18) 40 1) 41 1))))
+                (mto (if (fx= which 3) 1 8))
+                (want (if (fx= which 0) 0 -9))
+                (rc (np/net-pkt-validate b2 0 44 16 4 mto 1500)))
+           (if (fx= rc want)
+             (fuzz-suite4-loop (fx- rem 1) s2 b2 meta c1)
+             (values 404 s2 0))))
+        ((fx= mode 4)
+         (let* (((c1 !i64-vec) (bump-cov cov 4))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 6))
+                (tf (case which (0 3) (1 6) (2 5) (3 0) (4 41) (else 32)))
+                ((b0 !u8-vec) (fill-u8 buf 0 40 0))
+                ((b1 !u8-vec) (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 6) 2 40))
+                ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 32 80) 33 tf))
+                (r-st (np/net-pkt-validate b2 0 40 16 4 8 1500))
+                (r-lo (np/net-pkt-validate b2 0 40 0 4 8 1500)))
+           (if (and (fx= r-st -9) (fx= r-lo 0))
+             (fuzz-suite4-loop (fx- rem 1) s2 b2 meta c1)
+             (values 405 s2 0))))
+        (else
+         (let* (((c1 !i64-vec) (bump-cov cov 5))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 5))
+                ((b0 !u8-vec) (fill-u8 buf 0 32 0))
+                ((b1 !u8-vec)
+                 (case which
+                   (0 (put-be16 (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 17) 2 30) 24 8))
+                   (1 (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 1) 2 24))
+                   (2 (put-be16 (u8-vec-set (u8-vec-set (u8-vec-set b0 0 69) 9 1) 20 8) 2 28))
+                   (3 (put-be16 (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 17) 2 28) 24 8))
+                   (else (put-be16 (put-be16 (u8-vec-set (u8-vec-set b0 0 69) 9 17) 2 32) 24 12))))
+                (slen (case which (0 30) (1 24) (2 28) (3 30) (else 32)))
+                (fl (case which (0 32) (3 32) (else 0)))
+                (mp (if (fx= which 4) 2 1500))
+                (want (case which (0 -8) (1 -8) (2 0) (3 -10) (else -11)))
+                (rc (np/net-pkt-validate b1 0 slen fl 4 8 mp)))
+           (if (fx= rc want)
+             (fuzz-suite4-loop (fx- rem 1) s2 b1 meta c1)
+             (values 406 s2 0))))))))
+
+;; Suite 5 (cov 24..27): Canonical encoder roundtrip at non-zero wp & pay_off, 0xAA canaries, error -12.
+(def- fuzz-suite5-loop ((rem i64) (st i64) (pay !u8-vec) (dst !u8-vec) (meta !i64-vec) (cov !i64-vec))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 4 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 4)))
+      (cond
+        ((fx= mode 0)
+         (let* (((c1 !i64-vec) (bump-cov cov 0))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (s5 (rng-step s4))
+                (s6 (rng-step s5))
+                (s7 (rng-step s6))
+                (s8 (rng-step s7))
+                (wp (fx+ 1 (fxmod (rng-mix s2) 32)))
+                (poff (fx+ 1 (fxmod (rng-mix s3) 32)))
+                (plen (fxmod (rng-mix s4) 200))
+                (sip (rng-mix s5))
+                (dip (rng-mix s6))
+                (sp (fxand (rng-mix s7) 65535))
+                (dp (fxand (rng-mix s8) 65535))
+                ((p0 !u8-vec) (fill-rand-u8 pay poff plen s8))
+                (s9 (rng-advance s8 plen))
+                (need (fx+ 42 plen))
+                (dlen (u8-vec-len dst))
+                ((d0 !u8-vec) (fill-u8 dst 0 dlen 170))
+                ((d1 !u8-vec) (np/net-pkt-encode-eth-ipv4-udp-into sip dip sp dp p0 poff plen d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (np/net-pkt-validate-into d1 wp need 63 4 8 1500 m0)))
+           (if (and (all-u8-eq? d1 0 wp 170)
+                    (all-u8-eq? d1 (fx+ wp need) dlen 170)
+                    (span-u8-eq? d1 (fx+ wp 42) p0 poff plen)
+                    (fx= (np/net-ipv4-checksum d1 (fx+ wp 14) 20) 0)
+                    (fx= (np/net-pkt-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 4) (fx= (i64-vec-ref m1 2) 17)
+                    (fx= (i64-vec-ref m1 3) 0) (fx= (i64-vec-ref m1 4) 14) (fx= (i64-vec-ref m1 5) 34)
+                    (fx= (i64-vec-ref m1 6) 42) (fx= (i64-vec-ref m1 7) plen)
+                    (fx= (i64-vec-ref m1 8) sp) (fx= (i64-vec-ref m1 9) dp))
+             (fuzz-suite5-loop (fx- rem 1) s9 p0 d1 m1 c1)
+             (values 501 s9 0))))
+        ((fx= mode 1)
+         (let* (((c1 !i64-vec) (bump-cov cov 1))
+                (s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (s5 (rng-step s4))
+                (poff (fx+ 1 (fxmod (rng-mix s2) 16)))
+                (plen (fxmod (rng-mix s3) 64))
+                (sp (fxand (rng-mix s4) 65535))
+                (dp (fxand (rng-mix s5) 65535))
+                ((p0 !u8-vec) (fill-rand-u8 pay poff plen s5))
+                (s6 (rng-advance s5 plen))
+                (enc (np/net-pkt-encode-eth-ipv4-udp 167772161 167772162 sp dp p0 poff plen))
+                (need (fx+ 42 plen)))
+           (if (and (fx= (u8-vec-len enc) need)
+                    (span-u8-eq? enc 42 p0 poff plen)
+                    (fx= (np/net-pkt-validate enc 0 need 63 4 8 1500) 0))
+             (fuzz-suite5-loop (fx- rem 1) s6 p0 dst meta c1)
+             (values 502 s6 0))))
+        ((fx= mode 2)
+         (let* (((c1 !i64-vec) (bump-cov cov 2))
+                (s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 6))
+                (rc (case which
+                      (0 (np/net-pkt-encode-eth-ipv4-udp-size -1))
+                      (1 (np/net-pkt-encode-eth-ipv4-udp-size 65508))
+                      (2 (np/net-pkt-encode-eth-ipv4-udp-check -1 0 0 0 pay 0 0 64 0))
+                      (3 (np/net-pkt-encode-eth-ipv4-udp-check 0 4294967296 0 0 pay 0 0 64 0))
+                      (4 (np/net-pkt-encode-eth-ipv4-udp-check 0 0 65536 0 pay 0 0 64 0))
+                      (else (np/net-pkt-encode-eth-ipv4-udp-check 0 0 0 65536 pay 0 0 64 0))))
+                (ok (np/net-pkt-encode-eth-ipv4-udp-size 65507)))
+           (if (and (fx= rc -12) (fx= ok 65549))
+             (fuzz-suite5-loop (fx- rem 1) s2 pay dst meta c1)
+             (values 503 s2 0))))
+        (else
+         (let* (((c1 !i64-vec) (bump-cov cov 3))
+                (s2 (rng-step s1))
+                (dlen (u8-vec-len dst))
+                ((d0 !u8-vec) (fill-u8 dst 0 dlen 170))
+                ((d1 !u8-vec) (np/net-pkt-encode-eth-ipv4-udp-into 0 0 0 0 pay 0 10 d0 (fx- dlen 20)))
+                (emp (np/net-pkt-encode-eth-ipv4-udp 0 0 0 0 pay 0 65508)))
+           (if (and (all-u8-eq? d1 0 dlen 170) (fx= (u8-vec-len emp) 0))
+             (fuzz-suite5-loop (fx- rem 1) s2 pay d1 meta c1)
+             (values 504 s2 0))))))))
+
+;; Run all 5 decorrelated fuzz suites totaling `total-iters` iterations (28 independent buckets).
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (fx/ total-iters 5))
+         (rem0 (fx- total-iters (fx* per 4)))
+         ((buf !u8-vec) (u8-vec-make 320 0))
+         ((pay !u8-vec) (u8-vec-make 256 0))
+         ((dst !u8-vec) (u8-vec-make 320 170))
+         ((meta !i64-vec) (i64-vec-make 10 -1)))
+    (bind ((e1 i64) (st1 i64) (c1 i64)) (fuzz-suite1-loop rem0 314159265 buf meta (i64-vec-make 6 0))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] net_pkt fuzzer suite 1 violation code=" (str e1))) 1)
+        (bind ((e2 i64) (st2 i64) (c2 i64)) (fuzz-suite2-loop per st1 (u8-vec-make 320 0) (i64-vec-make 10 -1) (i64-vec-make 6 0))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] net_pkt fuzzer suite 2 violation code=" (str e2))) 1)
+            (bind ((e3 i64) (st3 i64) (c3 i64)) (fuzz-suite3-loop per st2 (u8-vec-make 320 0) (i64-vec-make 10 -1) (i64-vec-make 6 0))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] net_pkt fuzzer suite 3 violation code=" (str e3))) 1)
+                (bind ((e4 i64) (st4 i64) (c4 i64)) (fuzz-suite4-loop per st3 (u8-vec-make 320 0) (i64-vec-make 10 -1) (i64-vec-make 6 0))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] net_pkt fuzzer suite 4 violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (_st5 i64) (c5 i64)) (fuzz-suite5-loop per st4 pay dst (i64-vec-make 10 -1) (i64-vec-make 4 0))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] net_pkt fuzzer suite 5 violation code=" (str e5))) 1)
+                        (let ((hit (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5))))))
+                          (progn
+                            (print (cat "[PASS] net_pkt property fuzzer: " (str total-iters)
+                                        " iterations, " (str hit) "/28 scenario buckets hit, 0 violations"))
+                            0))))))))))))))
+
+;; ============================================================================
+;; 3. 100 Real-Production Semantic Mutants Across All 26/26 Public Theorems
+;; ============================================================================
+
+;; Mutants 1..25: flags, constants, span/accessors, meta, clear-short-meta, bad-args, csum.
+(def- mutants-part1 () -> (list (list str))
+  (list
+    (list "m01_flag_has_eth" "net_pkt_checked.aln" "net_pkt_flags_and_constants_universal"
+          "(def NET-FLAG-HAS-ETH () -> i64 1)" "(def NET-FLAG-HAS-ETH () -> i64 0)")
+    (list "m02_flag_verify_csum" "net_pkt_checked.aln" "net_pkt_flags_and_constants_universal"
+          "(def NET-FLAG-VERIFY-IPV4-CSUM () -> i64 2)" "(def NET-FLAG-VERIFY-IPV4-CSUM () -> i64 3)")
+    (list "m03_flag_forbid_frags" "net_pkt_checked.aln" "net_pkt_flags_and_constants_universal"
+          "(def NET-FLAG-FORBID-FRAGMENTS () -> i64 4)" "(def NET-FLAG-FORBID-FRAGMENTS () -> i64 5)")
+    (list "m04_flag_forbid_l3_opts" "net_pkt_checked.aln" "net_pkt_flags_and_constants_universal"
+          "(def NET-FLAG-FORBID-L3-OPTIONS () -> i64 8)" "(def NET-FLAG-FORBID-L3-OPTIONS () -> i64 9)")
+    (list "m05_flag_strict_tcp" "net_pkt_checked.aln" "net_pkt_flags_and_constants_universal"
+          "(def NET-FLAG-STRICT-TCP-FLAGS () -> i64 16)" "(def NET-FLAG-STRICT-TCP-FLAGS () -> i64 17)")
+    (list "m06_flags_valid_hi" "net_pkt_checked.aln" "net_pkt_flags_and_constants_universal"
+          "(and (>= flags 0) (<= flags 63))" "(and (>= flags 0) (<= flags 64))")
+    (list "m07_check_span_slen_gt0" "net_pkt_checked.aln" "net_pkt_check_span_and_accessors_universal"
+          "(and (>= n 0) (>= off 0) (<= off n) (>= slen 0) (<= slen (- n off)))"
+          "(and (>= n 0) (>= off 0) (<= off n) (> slen 0) (<= slen (- n off)))")
+    (list "m08_check_span_off_lt_n" "net_pkt_checked.aln" "net_pkt_check_span_and_accessors_universal"
+          "(and (>= n 0) (>= off 0) (<= off n) (>= slen 0) (<= slen (- n off)))"
+          "(and (>= n 0) (>= off 0) (< off n) (>= slen 0) (<= slen (- n off)))")
+    (list "m09_get_be16_shift" "net_pkt_checked.aln" "net_pkt_check_span_and_accessors_universal"
+          "(+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1)))"
+          "(+ (* (get-u8 buf p) 128) (get-u8 buf (+ p 1)))")
+    (list "m10_put_be16_lo_mask" "net_pkt_checked.aln" "net_pkt_check_span_and_accessors_universal"
+          "(put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255))"
+          "(put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 127))")
+    (list "m11_put_be32_hi_mask" "net_pkt_checked.aln" "net_pkt_check_span_and_accessors_universal"
+          "(put-u8 dst p (fxand (fxshr v 24) 255))"
+          "(put-u8 dst p (fxand (fxshr v 24) 127))")
+    (list "m12_meta_new_init" "net_pkt_checked.aln" "net_pkt_meta_new_rc_write_fail_universal"
+          "(i64-vec-make 10 -1)" "(i64-vec-make 10 0)")
+    (list "m13_meta_new_len" "net_pkt_checked.aln" "net_pkt_meta_new_rc_write_fail_universal"
+          "(i64-vec-make 10 -1)" "(i64-vec-make 9 -1)")
+    (list "m14_meta_rc_short" "net_pkt_checked.aln" "net_pkt_meta_new_rc_write_fail_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (list "m15_meta_fail_slot1" "net_pkt_checked.aln" "net_pkt_meta_new_rc_write_fail_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (list "m16_clear_short_meta_val" "net_pkt_checked.aln" "net_pkt_clear_short_meta_universal"
+          "(clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))"
+          "(clear-short-meta-loop (put-i64 meta (- rem 1) 0) (- rem 1))")
+    (list "m17_clear_short_meta_skip0" "net_pkt_checked.aln" "net_pkt_clear_short_meta_universal"
+          "(if (<= rem 0)\n      meta\n      (clear-short-meta-loop"
+          "(if (<= rem 1)\n      meta\n      (clear-short-meta-loop")
+    (list "m18_validate_short_meta_guard" "net_pkt_checked.aln" "net_pkt_validate_bad_args_and_short_meta_universal"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((< (i64-vec-len meta) 9) (clear-short-meta meta))")
+    (list "m19_validate_max_ext_zero" "net_pkt_checked.aln" "net_pkt_validate_bad_args_and_short_meta_universal"
+          "(<= max-ext-hdrs 0)" "(< max-ext-hdrs 0)")
+    (list "m20_validate_max_tcp_zero" "net_pkt_checked.aln" "net_pkt_validate_bad_args_and_short_meta_universal"
+          "(<= max-tcp-opts 0)" "(< max-tcp-opts 0)")
+    (list "m21_validate_max_pay_zero" "net_pkt_checked.aln" "net_pkt_validate_bad_args_and_short_meta_universal"
+          "(<= max-payload 0)" "(< max-payload 0)")
+    (list "m22_validate_bad_args_err" "net_pkt_checked.aln" "net_pkt_validate_bad_args_and_short_meta_universal"
+          "(not (check-span (u8-vec-len buf) off slen)))\n       (meta-fail meta -1))"
+          "(not (check-span (u8-vec-len buf) off slen)))\n       (meta-fail meta -2))")
+    (list "m23_csum_fold_invert" "net_pkt_checked.aln" "net_pkt_csum_fold_and_loop_universal"
+          "(- 65535 (mod s4 65536))" "(- 65534 (mod s4 65536))")
+    (list "m24_csum_fold_no_invert" "net_pkt_checked.aln" "net_pkt_csum_fold_and_loop_universal"
+          "(- 65535 (mod s4 65536))" "(mod s4 65536)")
+    (list "m25_csum_fold_drop_carry" "net_pkt_checked.aln" "net_pkt_csum_fold_and_loop_universal"
+          "(s1 (+ (mod acc 65536) (/ acc 65536)))" "(s1 (mod acc 65536))")))
+
+;; Mutants 26..50: csum loop, VLAN/Ethernet dispatch, IPv4 options, IPv4 errors & dispatch.
+(def- mutants-part2 () -> (list (list str))
+  (list
+    (list "m26_csum_bad_span_ret" "net_pkt_checked.aln" "net_pkt_csum_fold_and_loop_universal"
+          "(if (not (check-span (u8-vec-len buf) off slen))\n      -1"
+          "(if (not (check-span (u8-vec-len buf) off slen))\n      -2")
+    (list "m27_csum_loop_rem_short" "net_pkt_checked.aln" "net_pkt_csum_fold_and_loop_universal"
+          "(csum-loop buf off (+ off slen) 0 (+ (/ slen 2) 1))"
+          "(csum-loop buf off (+ off slen) 0 (/ slen 4))")
+    (list "m28_vlan_8021q_drop" "net_pkt_checked.aln" "net_pkt_vlan_and_dispatch_eth_l3_universal"
+          "(or (= et 33024) (= et 34984))" "(= et 34984)")
+    (list "m29_vlan_8021ad_drop" "net_pkt_checked.aln" "net_pkt_vlan_and_dispatch_eth_l3_universal"
+          "(or (= et 33024) (= et 34984))" "(= et 33024)")
+    (list "m30_dispatch_ipv4_etype" "net_pkt_checked.aln" "net_pkt_vlan_and_dispatch_eth_l3_universal"
+          "((= etype 2048)" "((= etype 2049)")
+    (list "m31_dispatch_bad_etype_err" "net_pkt_checked.aln" "net_pkt_vlan_and_dispatch_eth_l3_universal"
+          "(t (meta-fail meta -2)))))" "(t (meta-fail meta -3)))))")
+    (list "m32_eth_min_len_err" "net_pkt_checked.aln" "net_pkt_validate_eth_universal"
+          "(if (< slen 14)\n      (meta-fail meta -2)" "(if (< slen 14)\n      (meta-fail meta -3)")
+    (list "m33_eth_vlan1_count" "net_pkt_checked.aln" "net_pkt_validate_eth_universal"
+          "(dispatch-eth-l3 buf off slen 18 1 et1" "(dispatch-eth-l3 buf off slen 18 0 et1")
+    (list "m34_eth_vlan2_count" "net_pkt_checked.aln" "net_pkt_validate_eth_universal"
+          "(dispatch-eth-l3 buf off slen 22 2 et2" "(dispatch-eth-l3 buf off slen 22 1 et2")
+    (list "m35_eth_vlan3_err" "net_pkt_checked.aln" "net_pkt_validate_eth_universal"
+          "(if (vlan-etype? et2)\n                    (meta-fail meta -2)"
+          "(if (vlan-etype? et2)\n                    (meta-fail meta -3)")
+    (list "m36_raw_l3_empty_err" "net_pkt_checked.aln" "net_pkt_validate_eth_universal"
+          "((< slen 1) (meta-fail meta -2))" "((< slen 1) (meta-fail meta -3))")
+    (list "m37_raw_l3_bad_ver_err" "net_pkt_checked.aln" "net_pkt_validate_eth_universal"
+          "(t (meta-fail meta -3)))))))" "(t (meta-fail meta -4)))))))")
+    (list "m38_ipv4_opts_eol_err" "net_pkt_checked.aln" "net_pkt_ipv4_opts_loop_universal"
+          "((= kind 0) 0)\n           ((= kind 1) (check-ipv4-opts-loop"
+          "((= kind 0) -5)\n           ((= kind 1) (check-ipv4-opts-loop")
+    (list "m39_ipv4_opts_nop_step" "net_pkt_checked.aln" "net_pkt_ipv4_opts_loop_universal"
+          "((= kind 1) (check-ipv4-opts-loop buf (+ cur 1) opt-end (- rem 1)))"
+          "((= kind 1) (check-ipv4-opts-loop buf (+ cur 2) opt-end (- rem 1)))")
+    (list "m40_ipv4_opts_olen_lt2" "net_pkt_checked.aln" "net_pkt_ipv4_opts_loop_universal"
+          "(if (or (< olen 2) (> olen (- opt-end cur)))\n                  -5"
+          "(if (or (< olen 1) (> olen (- opt-end cur)))\n                  -5")
+    (list "m41_ipv4_opts_trunc_hdr" "net_pkt_checked.aln" "net_pkt_ipv4_opts_loop_universal"
+          "(if (< (- opt-end cur) 2)\n              -5" "(if (< (- opt-end cur) 3)\n              -5")
+    (list "m42_ipv4_min_len" "net_pkt_checked.aln" "net_pkt_validate_ipv4_errors_universal"
+          "(if (< avail 20)\n      (meta-fail meta -2)" "(if (< avail 21)\n      (meta-fail meta -2)")
+    (list "m43_ipv4_bad_ver_err" "net_pkt_checked.aln" "net_pkt_validate_ipv4_errors_universal"
+          "((not (= ver 4)) (meta-fail meta -3))" "((not (= ver 4)) (meta-fail meta -4))")
+    (list "m44_ipv4_ihl_lt5" "net_pkt_checked.aln" "net_pkt_validate_ipv4_errors_universal"
+          "(< ihl 5)" "(< ihl 4)")
+    (list "m45_ipv4_totlen_lt_ihl" "net_pkt_checked.aln" "net_pkt_validate_ipv4_errors_universal"
+          "(< tot-len ihl-bytes)" "(< tot-len (- ihl-bytes 1))")
+    (list "m46_ipv4_csum_err_code" "net_pkt_checked.aln" "net_pkt_validate_ipv4_errors_universal"
+          "((and (flag-set? flags 2) (not (= (net-ipv4-checksum buf p3 ihl-bytes) 0)))\n           (meta-fail meta -5))"
+          "((and (flag-set? flags 2) (not (= (net-ipv4-checksum buf p3 ihl-bytes) 0)))\n           (meta-fail meta -4))")
+    (list "m47_ipv4_forbid_opts_err" "net_pkt_checked.aln" "net_pkt_validate_ipv4_errors_universal"
+          "((and (> ihl 5) (flag-set? flags 8))\n           (meta-fail meta -7))"
+          "((and (> ihl 5) (flag-set? flags 8))\n           (meta-fail meta -5))")
+    (list "m48_ipv4_frag_overflow" "net_pkt_checked.aln" "net_pkt_validate_ipv4_errors_universal"
+          "((and is-frag (> (+ (* frag-off 8) (- tot-len ihl-bytes)) 65535))\n           (meta-fail meta -6))"
+          "((and is-frag (> (+ (* frag-off 8) (- tot-len ihl-bytes)) 65536))\n           (meta-fail meta -6))")
+    (list "m49_ipv4_dispatch_l4_off" "net_pkt_checked.aln" "net_pkt_validate_ipv4_dispatch_universal"
+          "(validate-l4 buf off 4 proto vlans l3-off (+ l3-off ihl-bytes) (- tot-len ihl-bytes)"
+          "(validate-l4 buf off 4 proto vlans l3-off (+ l3-off (+ ihl-bytes 1)) (- tot-len ihl-bytes)")
+    (list "m50_ipv4_dispatch_l4_len" "net_pkt_checked.aln" "net_pkt_validate_ipv4_dispatch_universal"
+          "(+ l3-off ihl-bytes) (- tot-len ihl-bytes)" "(+ l3-off ihl-bytes) (- avail ihl-bytes)")))
+
+;; Mutants 51..75: IPv4 nonfirst, IPv6 ext-hdr & RH0 & Fragment, TCP flags & options.
+(def- mutants-part3 () -> (list (list str))
+  (list
+    (list "m51_ipv4_dispatch_nonfirst" "net_pkt_checked.aln" "net_pkt_validate_ipv4_dispatch_universal"
+          "tot-len avail (not (= frag-off 0))" "tot-len avail (= frag-off 0)")
+    (list "m52_ipv6_ext_drop_hbh" "net_pkt_checked.aln" "net_pkt_ipv6_ext_hdr_pred_and_validate_ipv6_universal"
+          "(or (= nh 0) (= nh 43) (= nh 44) (= nh 60))" "(or (= nh 43) (= nh 44) (= nh 60))")
+    (list "m53_ipv6_ext_drop_dstopt" "net_pkt_checked.aln" "net_pkt_ipv6_ext_hdr_pred_and_validate_ipv6_universal"
+          "(or (= nh 0) (= nh 43) (= nh 44) (= nh 60))" "(or (= nh 0) (= nh 43) (= nh 44))")
+    (list "m54_ipv6_min_len" "net_pkt_checked.aln" "net_pkt_ipv6_ext_hdr_pred_and_validate_ipv6_universal"
+          "(if (< avail 40)\n      (meta-fail meta -2)" "(if (< avail 41)\n      (meta-fail meta -2)")
+    (list "m55_ipv6_bad_ver_err" "net_pkt_checked.aln" "net_pkt_ipv6_ext_hdr_pred_and_validate_ipv6_universal"
+          "((not (= ver 6)) (meta-fail meta -3))" "((not (= ver 6)) (meta-fail meta -4))")
+    (list "m56_ipv6_plen_oob" "net_pkt_checked.aln" "net_pkt_ipv6_ext_hdr_pred_and_validate_ipv6_universal"
+          "((> plen (- avail 40)) (meta-fail meta -4))" "((> plen (- avail 39)) (meta-fail meta -4))")
+    (list "m57_ipv6_frag_forbid_err" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_errors_universal"
+          "((flag-set? flags 4) (meta-fail meta -6))" "((flag-set? flags 4) (meta-fail meta -7))")
+    (list "m58_ipv6_frag_short_err" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_errors_universal"
+          "((< (- l3-end cur) 8) (meta-fail meta -6))" "((< (- l3-end cur) 9) (meta-fail meta -6))")
+    (list "m59_ipv6_ext_cap_off1" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_errors_universal"
+          "((>= ext-cnt max-ext) (meta-fail meta -7))\n      ((< (- l3-end cur) 8) (meta-fail meta -7))"
+          "((> ext-cnt max-ext) (meta-fail meta -7))\n      ((< (- l3-end cur) 8) (meta-fail meta -7))")
+    (list "m60_ipv6_ext_forbid_opts_err" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_errors_universal"
+          "((flag-set? flags 8) (meta-fail meta -7))\n      ((>= ext-cnt max-ext) (meta-fail meta -7))\n      ((< (- l3-end cur) 8)"
+          "((flag-set? flags 8) (meta-fail meta -6))\n      ((>= ext-cnt max-ext) (meta-fail meta -7))\n      ((< (- l3-end cur) 8)")
+    (list "m61_ipv6_ext_hlen_oob" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_errors_universal"
+          "((> hlen (- l3-end cur)) (meta-fail meta -7))" "((> hlen (+ (- l3-end cur) 1)) (meta-fail meta -7))")
+    (list "m62_ipv6_rh0_allow" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_errors_universal"
+          "((and (= nh 43) (= (get-u8 buf (+ cur 2)) 0)) (meta-fail meta -7))"
+          "((and (= nh 43) (= (get-u8 buf (+ cur 2)) 255)) (meta-fail meta -7))")
+    (list "m63_ipv6_frag_step_len" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_step_universal"
+          "(walk-ipv6-ext-loop buf off l3-off (+ cur 8) l3-end next-nh (+ ext-cnt 1) nf"
+          "(walk-ipv6-ext-loop buf off l3-off (+ cur 16) l3-end next-nh (+ ext-cnt 1) nf")
+    (list "m64_ipv6_frag_foff_shift" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_step_universal"
+          "(foff (fxshr (get-be16 buf (+ cur 2)) 3))" "(foff (fxshr (get-be16 buf (+ cur 2)) 4))")
+    (list "m65_ipv6_ext_hlen_calc" "net_pkt_checked.aln" "net_pkt_walk_ipv6_ext_step_universal"
+          "(hlen (* (+ (get-u8 buf (+ cur 1)) 1) 8))" "(hlen (* (get-u8 buf (+ cur 1)) 8))")
+    (list "m66_tcp_syn_fin_allow" "net_pkt_checked.aln" "net_pkt_tcp_flags_illegal_universal"
+          "(= (fxand tflags 3) 3)" "(= (fxand tflags 3) 7)")
+    (list "m67_tcp_syn_rst_allow" "net_pkt_checked.aln" "net_pkt_tcp_flags_illegal_universal"
+          "(= (fxand tflags 6) 6)" "(= (fxand tflags 6) 7)")
+    (list "m68_tcp_fin_rst_allow" "net_pkt_checked.aln" "net_pkt_tcp_flags_illegal_universal"
+          "(= (fxand tflags 5) 5)" "(= (fxand tflags 5) 7)")
+    (list "m69_tcp_null_allow" "net_pkt_checked.aln" "net_pkt_tcp_flags_illegal_universal"
+          "(= (fxand tflags 63) 0)" "(= (fxand tflags 63) 64)")
+    (list "m70_tcp_xmas_allow" "net_pkt_checked.aln" "net_pkt_tcp_flags_illegal_universal"
+          "(and (= (fxand tflags 41) 41) (= (fxand tflags 16) 0))"
+          "(and (= (fxand tflags 41) 41) (= (fxand tflags 16) 1))")
+    (list "m71_tcp_urg_uptr0_allow" "net_pkt_checked.aln" "net_pkt_tcp_flags_illegal_universal"
+          "(and (not (= (fxand tflags 32) 0)) (= uptr 0))"
+          "(and (not (= (fxand tflags 32) 0)) (= uptr 1))")
+    (list "m72_tcp_opts_eol_err" "net_pkt_checked.aln" "net_pkt_tcp_opts_loop_universal"
+          "((= kind 0) 0)\n           ((>= cnt max-opts) -9)"
+          "((= kind 0) -9)\n           ((>= cnt max-opts) -9)")
+    (list "m73_tcp_opts_cap_off1" "net_pkt_checked.aln" "net_pkt_tcp_opts_loop_universal"
+          "((>= cnt max-opts) -9)" "((> cnt max-opts) -9)")
+    (list "m74_tcp_opts_olen_lt2" "net_pkt_checked.aln" "net_pkt_tcp_opts_loop_universal"
+          "(if (or (< olen 2) (> olen (- opt-end cur)))\n                  -9"
+          "(if (or (< olen 1) (> olen (- opt-end cur)))\n                  -9")
+    (list "m75_tcp_opts_olen_oob" "net_pkt_checked.aln" "net_pkt_tcp_opts_loop_universal"
+          "(if (or (< olen 2) (> olen (- opt-end cur)))\n                  -9"
+          "(if (or (< olen 2) (> olen (+ (- opt-end cur) 1)))\n                  -9")))
+
+;; Mutants 76..100: finish-pkt, L4 UDP/TCP/ICMP, convenience/err-msg, encoder, and 3 witnesses.
+(def- mutants-part4 () -> (list (list str))
+  (list
+    (list "m76_finish_trailing_err" "net_pkt_checked.aln" "net_pkt_finish_pkt_universal"
+          "((and (flag-set? flags 32) (not (= l3-tot avail))) (meta-fail meta -10))"
+          "((and (flag-set? flags 32) (not (= l3-tot avail))) (meta-fail meta -11))")
+    (list "m77_finish_max_pay_off1" "net_pkt_checked.aln" "net_pkt_finish_pkt_universal"
+          "((> pay-len max-pay) (meta-fail meta -11))" "((>= pay-len max-pay) (meta-fail meta -11))")
+    (list "m78_finish_max_pay_err" "net_pkt_checked.aln" "net_pkt_finish_pkt_universal"
+          "((> pay-len max-pay) (meta-fail meta -11))" "((> pay-len max-pay) (meta-fail meta -10))")
+    (list "m79_udp_min_len" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
+          "((= proto 17)\n         (if (< l4-len 8)" "((= proto 17)\n         (if (< l4-len 9)")
+    (list "m80_udp_ulen_lt8" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
+          "(if (or (< ulen 8)\n                     (> ulen l4-len)"
+          "(if (or (< ulen 7)\n                     (> ulen l4-len)")
+    (list "m81_udp_ulen_trailing" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
+          "(and (flag-set? flags 32) (not (= ulen l4-len))))"
+          "(and (flag-set? flags 32) (> ulen l4-len)))")
+    (list "m82_tcp_min_len" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
+          "((= proto 6)\n         (if (< l4-len 20)" "((= proto 6)\n         (if (< l4-len 21)")
+    (list "m83_tcp_doff_lt5" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
+          "((or (< doff 5) (> doff-bytes l4-len)) (meta-fail meta -9))"
+          "((or (< doff 4) (> doff-bytes l4-len)) (meta-fail meta -9))")
+    (list "m84_tcp_strict_flags_err" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
+          "((and (flag-set? flags 16) (tcp-flags-illegal? tflags uptr)) (meta-fail meta -9))"
+          "((and (flag-set? flags 16) (tcp-flags-illegal? tflags uptr)) (meta-fail meta -8))")
+    (list "m85_icmp_min_len" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
+          "((or (= proto 1) (= proto 58))\n         (if (< l4-len 8)"
+          "((or (= proto 1) (= proto 58))\n         (if (< l4-len 9)")
+    (list "m86_valid_pred_invert" "net_pkt_checked.aln" "net_pkt_validate_convenience_and_err_msg_universal"
+          "(= (net-pkt-validate buf off slen flags max-ext-hdrs max-tcp-opts max-payload) 0)"
+          "(>= (net-pkt-validate buf off slen flags max-ext-hdrs max-tcp-opts max-payload) -1)")
+    (list "m87_err_msg_ok" "net_pkt_checked.aln" "net_pkt_validate_convenience_and_err_msg_universal"
+          "(0 \"ok\")" "(0 \"OK\")")
+    (list "m88_err_msg_dup_11_12" "net_pkt_checked.aln" "net_pkt_validate_convenience_and_err_msg_universal"
+          "(-12 \"invalid encoder arguments or destination too small\")"
+          "(-12 \"L4 payload length exceeds max-payload\")")
+    (list "m89_enc_size_max_pay" "net_pkt_checked.aln" "net_pkt_encode_size_and_check_universal"
+          "(if (and (>= pay-len 0) (<= pay-len 65507)) (+ 42 pay-len) -12)"
+          "(if (and (>= pay-len 0) (<= pay-len 65508)) (+ 42 pay-len) -12)")
+    (list "m90_enc_size_hdr_len" "net_pkt_checked.aln" "net_pkt_encode_size_and_check_universal"
+          "(if (and (>= pay-len 0) (<= pay-len 65507)) (+ 42 pay-len) -12)"
+          "(if (and (>= pay-len 0) (<= pay-len 65507)) (+ 44 pay-len) -12)")
+    (list "m91_enc_check_src_port_hi" "net_pkt_checked.aln" "net_pkt_encode_size_and_check_universal"
+          "(< src-port 0) (> src-port 65535)" "(< src-port 0) (> src-port 65536)")
+    (list "m92_enc_check_dst_ip_hi" "net_pkt_checked.aln" "net_pkt_encode_size_and_check_universal"
+          "(< dst-ip 0) (> dst-ip 4294967295)" "(< dst-ip 0) (> dst-ip 4294967296)")
+    (list "m93_enc_into_err_corrupt" "net_pkt_checked.aln" "net_pkt_encode_into_error_untouched_and_canary_universal"
+          "pay pay-off pay-len (u8-vec-len dst) wp) 0))\n      dst"
+          "pay pay-off pay-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
+    (list "m94_enc_payload_off_shift" "net_pkt_checked.aln" "net_pkt_encode_into_payload_identity_and_headers_universal"
+          "(copy-span-loop d4 (+ wp 42) pay pay-off 0 pay-len pay-len)"
+          "(copy-span-loop d4 (+ wp 42) pay (+ pay-off 1) 0 pay-len pay-len)")
+    (list "m95_enc_ipv4_csum_const" "net_pkt_checked.aln" "net_pkt_encode_into_payload_identity_and_headers_universal"
+          "(+ (+ (+ 50449 tot-len)" "(+ (+ (+ 50450 tot-len)")
+    (list "m96_enc_udp_len_hdr" "net_pkt_checked.aln" "net_pkt_encode_into_payload_identity_and_headers_universal"
+          "(put-be16 (put-be16 d3 (+ wp 38) (+ 8 pay-len)) (+ wp 40) 0)"
+          "(put-be16 (put-be16 d3 (+ wp 38) (+ 9 pay-len)) (+ wp 40) 0)")
+    (list "m97_enc_alloc_bad_cap" "net_pkt_checked.aln" "net_pkt_encode_roundtrip_validate_universal"
+          "(> need 65549)" "(> need 65548)")
+    (list "m98_udp_sport_offset" "net_pkt_checked.aln" "witness_eth_vlan_ipv4_udp_and_encoder_roundtrip"
+          "(let ((sport (get-be16 buf p4))\n                 (dport (get-be16 buf (+ p4 2)))\n                 (ulen"
+          "(let ((sport (get-be16 buf (+ p4 2)))\n                 (dport (get-be16 buf (+ p4 2)))\n                 (ulen")
+    (list "m99_tcp_dport_offset" "net_pkt_checked.aln" "witness_ipv6_ext_hdr_tcp_end_to_end"
+          "(dport (get-be16 buf (+ p4 2)))\n                  (doff"
+          "(dport (get-be16 buf (+ p4 4)))\n                  (doff")
+    (list "m100_ipv4_mf_bit_shift" "net_pkt_checked.aln" "witness_all_twelve_error_codes"
+          "(mf (fxand (fxshr ff 13) 1))" "(mf (fxand (fxshr ff 14) 1))")))
+
+;; Full 100-mutant catalog spanning all 26/26 public theorems.
+(def- net-pkt-mutants () -> (list (list str))
+  (append (mutants-part1) (append (mutants-part2) (append (mutants-part3) (mutants-part4)))))
+
+;; Pinned catalog counts.
+(def- expected-mutant-count () -> i64 100)
+(def- expected-public-theorems () -> i64 26)
+
+;; O(M) catalog integrity checks using `(map str bool)` hash maps.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (get seen id) id (find-dup-id (cdr ms) (put seen id t))))))
+
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 1 m) "\n<<N>>\n" (nth 3 m) "\n<<R>>\n" (nth 4 m))))
+      (if (get seen key) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (ndl (nth 3 m))
+           (rpl (nth 4 m)))
+      (if (or (equal ndl rpl) (not (needle-unique? src ndl)))
+        (car m)
+        (find-bad-needle (cdr ms) src)))))
+
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((tgt (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx tgt)) 0) tgt (find-missing-target (cdr ms) thm-idx)))))
+
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (acc i64)) -> i64
+  (if (null ms)
+    acc
+    (let ((tgt (nth 2 (car ms))))
+      (if (get seen tgt)
+        (count-unique-targets (cdr ms) seen acc)
+        (count-unique-targets (cdr ms) (put seen tgt t) (fx+ acc 1))))))
+
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64))) (src str)) -> bool !io
+  (let ((n (length ms))
+        (dup (find-dup-id ms (make-map)))
+        (dup-e (find-dup-edit ms (make-map)))
+        (bad-n (find-bad-needle ms src))
+        (miss (find-missing-target ms thm-idx))
+        (ut (count-unique-targets ms (make-map) 0)))
+    (cond
+      ((not (fx= n (expected-mutant-count)))
+       (progn (print-err (cat "[FAIL] net_pkt mutants: expected " (str (expected-mutant-count))
+                              " mutants, found " (str n))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] net_pkt mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-e) 0)
+       (progn (print-err (cat "[FAIL] net_pkt mutants: duplicate needle/repl edit in " dup-e)) nil))
+      ((fx> (len bad-n) 0)
+       (progn (print-err (cat "[FAIL] net_pkt mutants: non-unique or no-op needle in " bad-n)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] net_pkt mutants: target theorem not public in proof file: " miss)) nil))
+      ((not (fx= ut (expected-public-theorems)))
+       (progn (print-err (cat "[FAIL] net_pkt mutants: expected " (str (expected-public-theorems))
+                              " public theorems covered, found " (str ut))) nil))
+      (t t))))
+
+;; ============================================================================
+;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "NET_PKT_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile AlienPrelude.olean + AlienTypedPrelude.olean + NetPktCheckedExtracted.olean once and verify baseline.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "NetPktCheckedExtracted.olean")
+                                  "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r2)))
+    (if (and (fx= (at r3 0) 0) (fx< (string-find (cat (at r3 1) (at r3 2)) "sorryAx" 0) 0))
+      (progn (print "[PASS] positive control: unmutated NetPktCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/net_pkt_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "net_pkt_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, typed alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "net_pkt_checked.aln"))
+           (expanded (sh/path-join mdir "NetPktCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "NetPktCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "NetPktCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "NetPktCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) (at r 3)))
+           (dlines (s/split-lines diag))
+           (pfx (cat proof-file ":"))
+           (hit (or (diag-hits-target-error? dlines pfx (car span) (cdr span))
+                    (and (diag-has-genuine-error? dlines pfx)
+                         (diag-thm-has-sorry-axiom? diag target-thm)))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (net-pkt-mutants))
+         (n-ms (length ms))
+         (src (sh/read-file-or "lib/net_pkt_checked.aln" ""))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx src))
+      1
+      (sh/with-temp-dir "netpkt-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated NetPktCheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/net_pkt_checked/net_pkt_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "NetPktCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/net_pkt_checked/NetPktCheckedProof.lean")
+              (ms (net-pkt-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] net_pkt mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] net_pkt mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] net_pkt mutants: missing NetPktCheckedExtracted in net_pkt_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] net_pkt mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production net_pkt mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
