@@ -1,0 +1,550 @@
+;;; tests/pdf_checked_test.aln -- ISO 32000 PDF 1.0-2.0 Checked Codec
+;;; Anti-CVE Validator, Canonical Minimal PDF 1.4 Encoder, lib/pdf_write + lib/pdf_read
+;;; Bidirectional Interop, Zero-Alloc Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import pdf_obj :as po)
+(import pdf_read :as rd)
+(import pdf_write :as pw)
+(import pdf_checked :as pc)
+
+;; Convert binary string to fresh !u8-vec.
+(def- str-to-u8-loop ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx< i 0) dst (str-to-u8-loop s (fx- i 1) (u8-vec-set dst i (byte s i)))))
+
+(def- str-to-u8 ((s str)) -> u8-vec
+  (str-to-u8-loop s (fx- (len s) 1) (u8-vec-make (len s) 0)))
+
+;; Convert u8-vec[pos..end) to binary string for lib/pdf_read.aln interop.
+(def- u8-to-str-loop ((buf u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (u8-to-str-loop buf (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref buf i)))))
+
+(def- u8-to-str ((buf u8-vec) (pos i64) (end i64)) -> str
+  (u8-to-str-loop buf pos end (strbuf-new (fx- end pos))))
+
+;; Check all slots [i..n) of i64-vec equal val.
+(def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (i64-all-eq? v (fx+ i 1) n val))))
+
+;; Check all bytes in buf[i..end) equal b.
+(def- u8-span-eq? ((buf &u8-vec) (i i64) (end i64) (b i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) b)) nil)
+    (t (u8-span-eq? buf (fx+ i 1) end b))))
+
+;; Default validator call over full buffer.
+(def- val-def ((buf u8-vec) (flags i64)) -> i64
+  (pc/pdf-validate buf 0 (u8-vec-len buf) flags 1000 16 1048576))
+
+;; Validate a string fixture with given flags.
+(def- val-str ((s str) (flags i64)) -> i64
+  (val-def (str-to-u8 s) flags))
+
+;; Build canonical 329-byte minimal PDF 1.4 via encoder.
+(def- sample-pdf () -> u8-vec
+  (pc/pdf-encode-minimal-into (u8-vec-make 329 170) 0))
+
+;; Build canonical 329-byte minimal PDF 1.4 as string.
+(def- sample-pdf-str () -> str
+  (u8-to-str (sample-pdf) 0 329))
+
+;; Build a minimal PDF string with optional preamble (file-relative offsets), custom header, obj1 body, trailer extras, and tail.
+(def- build-pdf-pre ((pre str) (hdr str) (obj1-body str) (tr-extra str) (tail str)) -> str
+  (let* ((o1 (cat "1 0 obj\n" obj1-body "\nendobj\n"))
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+         (o3 "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n")
+         (off1 (fx+ (len pre) (len hdr)))
+         (off2 (fx+ off1 (len o1)))
+         (off3 (fx+ off2 (len o2)))
+         (xref-off (fx+ off3 (len o3))))
+    (cat pre hdr o1 o2 o3
+         "xref\n0 4\n"
+         "0000000000 65535 f\r\n"
+         (pad10 off1) " 00000 n\r\n"
+         (pad10 off2) " 00000 n\r\n"
+         (pad10 off3) " 00000 n\r\n"
+         "trailer\n<< /Size 4 /Root 1 0 R" tr-extra " >>\nstartxref\n"
+         (str xref-off) "\n" tail)))
+
+;; Build a minimal PDF string with custom header, obj1 body, trailer extras, and tail.
+(def- build-pdf ((hdr str) (obj1-body str) (tr-extra str) (tail str)) -> str
+  (build-pdf-pre "" hdr obj1-body tr-extra tail))
+
+(def- pad10-loop ((s str) (rem i64)) -> str
+  (if (fx<= rem 0) s (pad10-loop (cat "0" s) (fx- rem 1))))
+
+(def- pad10 ((n i64)) -> str
+  (let ((s (str n))) (pad10-loop s (fx- 10 (len s)))))
+
+;; Build a valid 2-section incremental-update PDF with /Prev pointing to first xref.
+(def- build-incremental-pdf ((prev-override i64)) -> str
+  (let* ((base (sample-pdf-str))
+         (upd-obj "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n")
+         (upd-off (len base))
+         (xref2-off (fx+ upd-off (len upd-obj)))
+         (prev-val (if (fx>= prev-override 0) prev-override 186)))
+    (cat base upd-obj
+         "xref\n3 1\n"
+         (pad10 upd-off) " 00000 n\r\n"
+         "trailer\n<< /Size 4 /Root 1 0 R /Prev " (str prev-val) " >>\n"
+         "startxref\n" (str xref2-off) "\n%%EOF\n")))
+
+;; Verify undersized meta lengths 0..9 filled with 777 are cleared to -1 while pdf-meta-rc returns -1.
+(def- check-short-meta-loop ((n i64) (buf u8-vec)) -> bool
+  (if (fx>= n 10)
+    t
+    (let* (((m0 !i64-vec) (pc/pdf-validate-into buf 0 (u8-vec-len buf) 14 1000 16 1048576 (i64-vec-make n 777)))
+           (ok (and (fx= (i64-vec-len m0) n)
+                    (fx= (pc/pdf-meta-rc m0) -1)
+                    (i64-all-eq? m0 0 n -1))))
+      (and ok (check-short-meta-loop (fx+ n 1) buf)))))
+
+;; Test -1 (bad args/bounds/flags/caps/short-meta/MAX_FIXNUM).
+(def- test-err-1-args () -> bool
+  (let* ((ok (sample-pdf))
+         (n (u8-vec-len ok))
+         (max-fx 1152921504606846975)
+         ((m-dirty !i64-vec) (pc/pdf-validate-into ok 0 n 99 1000 16 1048576 (i64-vec-make 10 999)))
+         (rc-dirty (pc/pdf-meta-rc m-dirty))
+         (rest-neg (i64-all-eq? m-dirty 1 10 -1)))
+    (and
+      (pc/pdf-flags-valid? 0) (pc/pdf-flags-valid? 15)
+      (not (pc/pdf-flags-valid? -1)) (not (pc/pdf-flags-valid? 16))
+      (check-short-meta-loop 0 ok)
+      (fx= rc-dirty -1) rest-neg
+      ;; Bad bounds
+      (fx= (pc/pdf-validate ok -1 n 14 1000 16 1048576) -1)
+      (fx= (pc/pdf-validate ok 10 5 14 1000 16 1048576) -1)
+      (fx= (pc/pdf-validate ok 0 (fx+ n 1) 14 1000 16 1048576) -1)
+      ;; Bad flags
+      (fx= (pc/pdf-validate ok 0 n -1 1000 16 1048576) -1)
+      (fx= (pc/pdf-validate ok 0 n 16 1000 16 1048576) -1)
+      ;; Bad caps
+      (fx= (pc/pdf-validate ok 0 n 14 0 16 1048576) -1)
+      (fx= (pc/pdf-validate ok 0 n 14 1000001 16 1048576) -1)
+      (fx= (pc/pdf-validate ok 0 n 14 1000 0 1048576) -1)
+      (fx= (pc/pdf-validate ok 0 n 14 1000 65 1048576) -1)
+      (fx= (pc/pdf-validate ok 0 n 14 1000 16 -1) -1)
+      ;; MAX_FIXNUM max-bytes succeeds with zero overflow
+      (fx= (pc/pdf-validate ok 0 n 14 1000000 64 max-fx) n))))
+
+;; Test -2 (truncated, oversized, bad header, preamble policy, valid versions 1.0..1.7 & 2.0).
+(def- test-err-2-header () -> bool
+  (let* ((ok (sample-pdf))
+         (v10 (build-pdf "%PDF-1.0\n" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF\n"))
+         (v17 (build-pdf "%PDF-1.7\r" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF\r\n"))
+         (v20 (build-pdf "%PDF-2.0\n" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF"))
+         (bad18 (build-pdf "%PDF-1.8\n" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF\n"))
+         (bad21 (build-pdf "%PDF-2.1\n" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF\n"))
+         (bad09 (build-pdf "%PDF-0.9\n" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF\n"))
+         (badsp (build-pdf "%PDF-1.4 " "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF\n"))
+         (pre16 (build-pdf-pre "0123456789abcdef" "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOF\n"))
+         (pre16-u8 (str-to-u8 pre16))
+         ((m-pre !i64-vec) (pc/pdf-validate-into pre16-u8 0 (len pre16) 15 1000 16 1048576 (pc/pdf-meta-new)))
+         (pre16-hdr-rel (cat "0123456789abcdef" (sample-pdf-str)))
+         ;; Shadow-catalog attack: obj 1 placed inside preamble at offset 0 before %PDF-1.4
+         (sh-pre "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+         (sh-hdr "%PDF-1.4\n")
+         (sh-o2 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+         (sh-o3 "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n")
+         (sh-off2 (fx+ (len sh-pre) (len sh-hdr)))
+         (sh-off3 (fx+ sh-off2 (len sh-o2)))
+         (sh-xref (fx+ sh-off3 (len sh-o3)))
+         (shadow-cat (cat sh-pre sh-hdr sh-o2 sh-o3
+                          "xref\n0 4\n"
+                          "0000000000 65535 f\r\n"
+                          "0000000000 00000 n\r\n"
+                          (pad10 sh-off2) " 00000 n\r\n"
+                          (pad10 sh-off3) " 00000 n\r\n"
+                          "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n"
+                          (str sh-xref) "\n%%EOF\n"))
+         (pre1025 (cat (pad10-loop "" 1025) (sample-pdf-str))))
+    (and
+      (pc/pdf-has-header? ok 0 329)
+      (not (pc/pdf-has-header? ok 0 8))
+      (not (pc/pdf-has-header? (str-to-u8 bad18) 0 (len bad18)))
+      ;; Truncated < 64 B and avail > max-bytes
+      (fx= (pc/pdf-validate ok 0 63 14 1000 16 1048576) -2)
+      (fx= (pc/pdf-validate ok 0 329 14 1000 16 328) -2)
+      (fx= (pc/pdf-validate ok 0 329 14 1000 16 0) -2)
+      ;; Valid PDF 1.0, 1.7 (CR), 2.0 (no trailing EOL)
+      (fx= (val-str v10 14) (len v10))
+      (fx= (val-str v17 14) (len v17))
+      (fx= (val-str v20 14) (len v20))
+      ;; Invalid versions & header EOL
+      (fx= (val-str bad18 14) -2)
+      (fx= (val-str bad21 14) -2)
+      (fx= (val-str bad09 14) -2)
+      (fx= (val-str badsp 14) -2)
+      ;; Preamble: rejected when bit 0 unset, accepted with file-relative offsets when bit 0 set
+      (fx= (val-str pre16 14) -2)
+      (fx= (pc/pdf-meta-rc m-pre) (len pre16))
+      (fx= (i64-vec-ref m-pre 3) 16)
+      (fx= (i64-vec-ref m-pre 4) 202)
+      ;; Header-relative preamble offsets & shadow-catalog in preamble rejected!
+      (fx< (val-str pre16-hdr-rel 15) 0)
+      (fx= (val-str shadow-cat 15) -5)
+      (fx= (val-str pre1025 15) -2))))
+
+;; Test -3 (missing %%EOF), -11 (trailing bytes), and -4 (startxref errors).
+(def- test-err-3-4-11-tail () -> bool
+  (let* ((no-eof (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" "" "%%EOX\n"))
+         (trail-junk (cat (sample-pdf-str) "GARBAGE"))
+         (trail-ws (cat (sample-pdf-str) "   \n\n"))
+         (bad-sxref-kw (cat (sub (sample-pdf-str) 0 309) "%%EOF\n"))
+         (sxref-oob (cat (sub (sample-pdf-str) 0 319) "9999\n%%EOF\n"))
+         (sxref-low (cat (sub (sample-pdf-str) 0 319) "5\n%%EOF\n"))
+         (sxref-ovf (cat (sub (sample-pdf-str) 0 319) "1234567890123456\n%%EOF\n"))
+         (sxref-alpha (cat (sub (sample-pdf-str) 0 319) "18x\n%%EOF\n"))
+         ;; Line-framed tail enforcement: space instead of EOL after startxref or digits -> -4
+         (sxref-sp1 (cat (sub (sample-pdf-str) 0 318) " 186\n%%EOF\n"))
+         (sxref-sp2 (cat (sub (sample-pdf-str) 0 319) "186 %%EOF\n")))
+    (and
+      ;; -3 missing %%EOF
+      (fx= (val-str no-eof 14) -3)
+      ;; -11 trailing garbage (strict & lenient) and extra ws (strict=-11, lenient=ok)
+      (fx= (val-str trail-junk 14) -11)
+      (fx= (val-str trail-junk 15) -11)
+      (fx= (val-str trail-ws 14) -11)
+      (fx= (val-str trail-ws 15) (len trail-ws))
+      ;; -4 startxref missing, OOB, too low, overflowing, non-decimal, non-line-framed
+      (fx= (val-str bad-sxref-kw 14) -4)
+      (fx= (val-str sxref-oob 14) -4)
+      (fx= (val-str sxref-low 14) -4)
+      (fx= (val-str sxref-ovf 14) -4)
+      (fx= (val-str sxref-alpha 14) -4)
+      (fx= (val-str sxref-sp1 14) -4)
+      (fx= (val-str sxref-sp2 14) -4))))
+
+;; Test -5 (xref table errors), -6 (trailer /Size & /Root errors), and -7 (/Root anchor errors).
+(def- test-err-5-6-7-xref-trailer () -> bool
+  (let* ((base (sample-pdf-str))
+         ;; -5: bad xref keyword, count==0, bad entry type 'x', in-use offset >= xref_off, cap exceeded
+         (bad-kw (cat (sub base 0 186) "xrex" (sub base 190 329)))
+         (cnt-zero (cat (sub base 0 191) "0 0\n" (sub base 195 329)))
+         (bad-typ (cat (sub base 0 232) "x" (sub base 233 329)))
+         (oob-off (cat (sub base 0 215) "0000000200" (sub base 225 329)))
+         ;; -6: missing <<, bad /Size 5 (mismatch), missing /Root, /Root 4 0 R (>= /Size), /Size 4a
+         (no-dict (cat (sub base 0 283) "   /Size 4 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n"))
+         (bad-sz (cat (sub base 0 283) "<< /Size 5 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n"))
+         (sz-abc (cat (sub base 0 283) "<< /Size 4a /Root 1 0 R >>\nstartxref\n186\n%%EOF\n"))
+         (no-root (cat (sub base 0 283) "<< /Size 4 >>\nstartxref\n186\n%%EOF\n"))
+         (bad-root (cat (sub base 0 283) "<< /Size 4 /Root 4 0 R >>\nstartxref\n186\n%%EOF\n"))
+         ;; -7: /Root entry free ('f'), /Root entry gen mismatch (00001), /Root points to wrong obj header
+         (root-free (cat (sub base 0 232) "f" (sub base 233 329)))
+         (root-gen (cat (sub base 0 230) "1" (sub base 231 329)))
+         (root-hdr (cat (sub base 0 9) "9" (sub base 10 329))))
+    (and
+      ;; -5
+      (fx= (val-str bad-kw 14) -5)
+      (fx= (val-str cnt-zero 14) -5)
+      (fx= (val-str bad-typ 14) -5)
+      (fx= (val-str oob-off 14) -5)
+      (fx= (pc/pdf-validate (sample-pdf) 0 329 14 3 16 1048576) -5)
+      ;; -6
+      (fx= (val-str no-dict 14) -6)
+      (fx= (val-str bad-sz 14) -6)
+      (fx= (val-str sz-abc 14) -6)
+      (fx= (val-str no-root 14) -6)
+      (fx= (val-str bad-root 14) -6)
+      ;; -7
+      (fx= (val-str root-free 14) -7)
+      (fx= (val-str root-gen 14) -7)
+      (fx= (val-str root-hdr 14) -7))))
+
+;; Test -8 (/Prev incremental chain & cycles), -9 (/Encrypt), and -10 (active-content tokens & boundaries).
+(def- test-err-8-9-10-policy () -> bool
+  (let* ((inc-ok (build-incremental-pdf -1))
+         (inc-u8 (str-to-u8 inc-ok))
+         ((m-inc !i64-vec) (pc/pdf-validate-into inc-u8 0 (u8-vec-len inc-u8) 6 1000 16 1048576 (pc/pdf-meta-new)))
+         (inc-rc (pc/pdf-meta-rc m-inc))
+         (inc-secs (i64-vec-ref m-inc 5))
+         ;; /Prev cycle (prev == cur_xref_off == 400) & forward pointer (prev == 450) & too low (prev == 5)
+         (inc-cyc (build-incremental-pdf 400))
+         (inc-fwd (build-incremental-pdf 450))
+         (inc-low (build-incremental-pdf 5))
+         ;; /Encrypt vs /EncryptFoo
+         (enc-pdf (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /Encrypt 2 0 R" "%%EOF\n"))
+         (enc-safe (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /EncryptFoo 2 0 R" "%%EOF\n"))
+         ;; All 7 active-content tokens + safe prefix lookalikes (/JSTest, /AAA, /Launcher, etc.)
+         (act-js1 (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /S /JavaScript >>" "" "%%EOF\n"))
+         (act-js2 (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /JS (x) >>" "" "%%EOF\n"))
+         (act-lnc (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /S /Launch >>" "" "%%EOF\n"))
+         (act-oa  (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /OpenAction 3 0 R >>" "" "%%EOF\n"))
+         (act-aa  (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /AA << >> >>" "" "%%EOF\n"))
+         (act-rm  (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /Subtype /RichMedia >>" "" "%%EOF\n"))
+         (act-ef  (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /EmbeddedFile 3 0 R >>" "" "%%EOF\n"))
+         (safe-tok (build-pdf "%PDF-1.4\n"
+                              "<< /Type /Catalog /Pages 2 0 R /JSTest 1 /AAA 2 /Launcher 3 /OpenActions 4 /RichMedia2 5 /EmbeddedFiles 6 /JavaScripts 7 >>"
+                              "" "%%EOF\n")))
+    (and
+      ;; -8: valid incremental passes with flags=6 (2 sections), fails with flags=14 or max-secs=1
+      (fx= inc-rc (len inc-ok))
+      (fx= inc-secs 2)
+      (fx= (val-def inc-u8 14) -8)
+      (fx= (pc/pdf-validate inc-u8 0 (u8-vec-len inc-u8) 6 1000 1 1048576) -8)
+      ;; Cycle, forward pointer, out-of-range /Prev -> -8
+      (fx= (val-str inc-cyc 6) -8)
+      (fx= (val-str inc-fwd 6) -8)
+      (fx= (val-str inc-low 6) -8)
+      ;; -9: /Encrypt rejected under flags=2/14, allowed under flags=0; /EncryptFoo allowed under flags=14
+      (fx= (val-str enc-pdf 14) -9)
+      (fx= (val-str enc-pdf 2) -9)
+      (fx= (val-str enc-pdf 0) (len enc-pdf))
+      (fx= (val-str enc-safe 14) (len enc-safe))
+      ;; -10: all 7 active tokens rejected under flags=14, allowed under flags=0; safe lookalikes pass
+      (fx= (val-str act-js1 14) -10)
+      (fx= (val-str act-js2 14) -10)
+      (fx= (val-str act-lnc 14) -10)
+      (fx= (val-str act-oa 14) -10)
+      (fx= (val-str act-aa 14) -10)
+      (fx= (val-str act-rm 14) -10)
+      (fx= (val-str act-ef 14) -10)
+      (fx= (val-str act-js1 0) (len act-js1))
+      (fx= (val-str safe-tok 14) (len safe-tok)))))
+
+;; Test encoder canaries (0xAA-filled non-zero wp, untouched on -1/-12) & bidirectional lib/pdf_read + lib/pdf_write interop.
+(def- test-encoder-and-interop () -> bool
+  (let* ((sz (pc/pdf-encode-minimal-size))
+         ;; -1 and -12 checks leave 0xAA buffer completely untouched
+         ((small !u8-vec) (pc/pdf-encode-minimal-into (u8-vec-make 328 170) 0))
+         ((bad-wp !u8-vec) (pc/pdf-encode-minimal-into (u8-vec-make 360 170) 32))
+         (small-ok (u8-span-eq? small 0 328 170))
+         (bad-wp-ok (u8-span-eq? bad-wp 0 360 170))
+         ;; Non-zero wp=17 inside 380-byte 0xAA-filled buffer
+         ((buf !u8-vec) (pc/pdf-encode-minimal-into (u8-vec-make 380 170) 17))
+         (pfx-ok (u8-span-eq? buf 0 17 170))
+         (sfx-ok (u8-span-eq? buf (fx+ 17 sz) 380 170))
+         ;; Round-trip through pdf_checked with flags=14 (all strict policy flags)
+         ((m !i64-vec) (pc/pdf-validate-into buf 17 (fx+ 17 sz) 14 1000 16 1048576 (pc/pdf-meta-new)))
+         (meta-ok (and (fx= (i64-vec-ref m 0) 329)
+                       (fx= (i64-vec-ref m 1) 1)
+                       (fx= (i64-vec-ref m 2) 4)
+                       (fx= (i64-vec-ref m 3) 0)
+                       (fx= (i64-vec-ref m 4) 186)
+                       (fx= (i64-vec-ref m 5) 1)
+                       (fx= (i64-vec-ref m 6) 4)
+                       (fx= (i64-vec-ref m 7) 1)
+                       (fx= (i64-vec-ref m 8) 4)
+                       (fx= (i64-vec-ref m 9) 14)))
+         ;; Round-trip minimal PDF through lib/pdf_read.aln (open-strict + page-count == 1)
+         (min-str (u8-to-str buf 17 (fx+ 17 sz)))
+         (rd-min-ok (match (rd/open-strict min-str (po/default-limits))
+                      ((res/Ok doc) (match (rd/page-count doc) ((res/Ok c) (fx= c 1)) ((res/Err _) nil)))
+                      ((res/Err _) nil)))
+         ;; Bidirectional interop: generate real 2-page PDF with lib/pdf_write.aln, validate with pdf_checked (flags=14)
+         (pw-res (pw/render
+                   (->> (pw/new-writer)
+                        (pw/set-info "Title" "Checked Interop")
+                        (pw/add-page 612.0 792.0)
+                        (pw/set-font "Helvetica" 12.0)
+                        (pw/text 72.0 720.0 "Hello Alien PDF Checked!")
+                        (pw/link-uri 72.0 700.0 200.0 715.0 "https://example.com")
+                        (pw/bookmark "Page 1" 0 792.0)
+                        (pw/end-page)
+                        (pw/add-page 612.0 792.0)
+                        (pw/set-font "Courier" 10.0)
+                        (pw/text 72.0 720.0 "Second page")
+                        (pw/bookmark "Page 2" 0 792.0)
+                        (pw/end-page))))
+         (pw-ok (match pw-res
+                  ((res/Err _) nil)
+                  ((res/Ok pdf-s)
+                   (let* ((u (str-to-u8 pdf-s))
+                          ((mw !i64-vec) (pc/pdf-validate-into u 0 (u8-vec-len u) 14 1000 16 1048576 (pc/pdf-meta-new)))
+                          (chk-ok (and (fx= (i64-vec-ref mw 0) (len pdf-s))
+                                       (fx= (i64-vec-ref mw 1) 1)
+                                       (fx= (i64-vec-ref mw 2) 7)
+                                       (fx= (i64-vec-ref mw 5) 1)
+                                       (fx= (i64-vec-ref mw 7) 1)))
+                          (rd-ok (match (rd/open-strict pdf-s (po/default-limits))
+                                   ((res/Ok d) (match (rd/page-count d) ((res/Ok c) (fx= c 2)) ((res/Err _) nil)))
+                                   ((res/Err _) nil))))
+                     (and chk-ok rd-ok))))))
+    (and
+      (fx= sz 329)
+      (fx= (pc/pdf-encode-minimal-check -1 0) -1)
+      (fx= (pc/pdf-encode-minimal-check 329 -1) -1)
+      (fx= (pc/pdf-encode-minimal-check 329 330) -1)
+      (fx= (pc/pdf-encode-minimal-check 328 0) -12)
+      (fx= (pc/pdf-encode-minimal-check 360 32) -12)
+      (fx= (pc/pdf-encode-minimal-check 329 0) 329)
+      small-ok bad-wp-ok pfx-ok sfx-ok meta-ok rd-min-ok pw-ok)))
+
+;; Zero-alloc steady-state reuse loop (GC64K proof).
+(def- reuse-loop ((i i64) (dst !u8-vec) (meta !i64-vec)) -> bool
+  (if (fx<= i 0)
+    (fx= (pc/pdf-meta-rc meta) 329)
+    (let* (((d1 !u8-vec) (pc/pdf-encode-minimal-into dst 0))
+           ((m1 !i64-vec) (pc/pdf-validate-into d1 0 329 14 1000 16 1048576 meta)))
+      (if (fx= (pc/pdf-meta-rc m1) 329)
+        (reuse-loop (fx- i 1) d1 m1)
+        nil))))
+
+;; Verify all error messages -1..-12 and fallback.
+(def- test-err-msgs () -> bool
+  (and
+    (fx> (len (pc/pdf-err-msg -1)) 0)
+    (fx> (len (pc/pdf-err-msg -2)) 0)
+    (fx> (len (pc/pdf-err-msg -3)) 0)
+    (fx> (len (pc/pdf-err-msg -4)) 0)
+    (fx> (len (pc/pdf-err-msg -5)) 0)
+    (fx> (len (pc/pdf-err-msg -6)) 0)
+    (fx> (len (pc/pdf-err-msg -7)) 0)
+    (fx> (len (pc/pdf-err-msg -8)) 0)
+    (fx> (len (pc/pdf-err-msg -9)) 0)
+    (fx> (len (pc/pdf-err-msg -10)) 0)
+    (fx> (len (pc/pdf-err-msg -11)) 0)
+    (fx> (len (pc/pdf-err-msg -12)) 0)
+    (equal (pc/pdf-err-msg 0) "pdf: malformed")))
+
+;; Round-2 security & conformance regression tests:
+;; - #XX name hex-escape decoding (/Encr#79pt, /J#61vaScript, /J#53, /Open#41ction, /Pr#65v, /XR#65fStm)
+;; - Malformed # escapes in trailer & active scan
+;; - /SubmitForm & /ImportData active tokens + safe lookalikes
+;; - Hybrid /XRefStm (-5)
+;; - /JS(app.alert(1)) delimiter '(', %c\r/Encrypt CR-terminated comment, /X (>>) /Encrypt string in trailer,
+;;   /Info /Encrypt name value vs key
+;; - /Root in 2nd subsection, incremental meta slots 6 (/Size) & 8 (total_entries)
+;; - Cumulative multi-subsection max-objects cap, overlapping subsections, gen=65536 (-5)
+;; - Duplicate /Size, /Root (-6) & /Prev (-8) keys, exact root header (zero leading ws skip)
+;; - Independent hard-coded golden byte comparison for pdf-encode-minimal-into
+(def- test-round2-security-regressions () -> bool
+  (let* ((base (sample-pdf-str))
+         ;; #XX hex-escape tests
+         (esc-enc (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /Encr#79pt 2 0 R" "%%EOF\n"))
+         (esc-js1 (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /S /J#61vaScript >>" "" "%%EOF\n"))
+         (esc-js2 (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /J#53 (x) >>" "" "%%EOF\n"))
+         (esc-oa  (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /Open#41ction 3 0 R >>" "" "%%EOF\n"))
+         (esc-xstm (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /XR#65fStm 100" "%%EOF\n"))
+         (raw-xstm (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /XRefStm 100" "%%EOF\n"))
+         ;; #XX /Pr#65v in incremental PDF
+         (upd-obj "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n")
+         (upd-off (len base))
+         (xref2-off (fx+ upd-off (len upd-obj)))
+         (esc-prev (cat base upd-obj
+                        "xref\n3 1\n" (pad10 upd-off) " 00000 n\r\n"
+                        "trailer\n<< /Size 4 /Root 1 0 R /Pr#65v 186 >>\n"
+                        "startxref\n" (str xref2-off) "\n%%EOF\n"))
+         ;; Incremental metadata slots 6 (/Size=4) & 8 (total_entries=5)
+         (inc-u8 (str-to-u8 (build-incremental-pdf -1)))
+         ((m-inc !i64-vec) (pc/pdf-validate-into inc-u8 0 (u8-vec-len inc-u8) 6 1000 16 1048576 (pc/pdf-meta-new)))
+         ;; Malformed # escapes in trailer (-6) & body active scan (-10)
+         (bad-esc-tr (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /Bad#ZZ 1" "%%EOF\n"))
+         (bad-esc-nul (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /A#00B 1 >>" "" "%%EOF\n"))
+         ;; New active tokens /SubmitForm & /ImportData + safe lookalikes
+         (act-sf (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /S /SubmitForm >>" "" "%%EOF\n"))
+         (act-id (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /S /ImportData >>" "" "%%EOF\n"))
+         (safe-sf (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /SubmitForms 1 /ImportData2 2 >>" "" "%%EOF\n"))
+         ;; /JS(app.alert(1)) delimiter '('
+         (act-js-paren (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R /JS(app.alert(1)) >>" "" "%%EOF\n"))
+         ;; CR-terminated comment %c\r/Encrypt in trailer (-9) & %c\r/JS in body (-10)
+         (cr-enc (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " %c\r/Encrypt 2 0 R" "%%EOF\n"))
+         (cr-js  (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R %c\r/JS (x) >>" "" "%%EOF\n"))
+         ;; String with (>>) inside trailer before /Encrypt (-9) & name VALUE /Info /Encrypt (accepted!)
+         (str-enc (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /X (>>) /Encrypt 2 0 R" "%%EOF\n"))
+         (val-enc (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /Info /Encrypt" "%%EOF\n"))
+         ;; /Root in 2nd subsection (0 1 then 1 3) + cumulative multi-subsection max-objects cap
+         (sub2-pdf (cat (sub base 0 191)
+                        "0 1\n0000000000 65535 f\r\n"
+                        "1 3\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n"
+                        "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n"))
+         (sub2-u8 (str-to-u8 sub2-pdf))
+         ;; Overlapping subsections (0 3 then 2 2) -> -5
+         (ovlp-pdf (cat (sub base 0 191)
+                        "0 3\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n"
+                        "2 2\n0000000058 00000 n\r\n0000000115 00000 n\r\n"
+                        "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n"))
+         ;; gen = 65536 -> -5
+         (gen-65536 (cat (sub base 0 206) "65536" (sub base 211 329)))
+         ;; Duplicate /Root (-6), duplicate /Size (-6), duplicate /Prev (-8)
+         (dup-root (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /Root 1 0 R" "%%EOF\n"))
+         (dup-size (build-pdf "%PDF-1.4\n" "<< /Type /Catalog /Pages 2 0 R >>" " /Size 4" "%%EOF\n"))
+         (dup-prev (cat base upd-obj
+                        "xref\n3 1\n" (pad10 upd-off) " 00000 n\r\n"
+                        "trailer\n<< /Size 4 /Root 1 0 R /Prev 186 /Prev 186 >>\n"
+                        "startxref\n" (str xref2-off) "\n%%EOF\n"))
+         ;; Root offset pointing to leading space before "1 0 obj" -> -7 (zero leading ws skip!)
+         (ws-root-pdf (cat "%PDF-1.4\n 1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                           "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                           "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n"
+                           "xref\n0 4\n"
+                           "0000000000 65535 f\r\n"
+                           "0000000009 00000 n\r\n"
+                           "0000000059 00000 n\r\n"
+                           "0000000116 00000 n\r\n"
+                           "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n187\n%%EOF\n"))
+         ;; Independent hard-coded golden 329-byte minimal PDF 1.4 comparison
+         (golden (cat "%PDF-1.4\n"
+                      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                      "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n"
+                      "xref\n0 4\n"
+                      "0000000000 65535 f\r\n"
+                      "0000000009 00000 n\r\n"
+                      "0000000058 00000 n\r\n"
+                      "0000000115 00000 n\r\n"
+                      "trailer\n<< /Size 4 /Root 1 0 R >>\n"
+                      "startxref\n186\n%%EOF\n")))
+    (and
+      ;; #XX escapes
+      (fx= (val-str esc-enc 14) -9)
+      (fx= (val-str esc-js1 14) -10)
+      (fx= (val-str esc-js2 14) -10)
+      (fx= (val-str esc-oa 14) -10)
+      (fx= (val-str esc-xstm 14) -5)
+      (fx= (val-str raw-xstm 14) -5)
+      (fx= (val-str esc-prev 6) (len esc-prev))
+      (fx= (val-str esc-prev 14) -8)
+      ;; Incremental meta slots 6 (/Size) & 8 (total_entries)
+      (fx= (pc/pdf-meta-rc m-inc) (u8-vec-len inc-u8))
+      (fx= (i64-vec-ref m-inc 6) 4)
+      (fx= (i64-vec-ref m-inc 8) 5)
+      ;; Malformed # escapes
+      (fx= (val-str bad-esc-tr 14) -6)
+      (fx= (val-str bad-esc-nul 14) -10)
+      ;; /SubmitForm & /ImportData + safe lookalikes
+      (fx= (val-str act-sf 14) -10)
+      (fx= (val-str act-id 14) -10)
+      (fx= (val-str safe-sf 14) (len safe-sf))
+      ;; /JS(app.alert(1)), %c\r/Encrypt, %c\r/JS, /X (>>) /Encrypt, /Info /Encrypt
+      (fx= (val-str act-js-paren 14) -10)
+      (fx= (val-str cr-enc 14) -9)
+      (fx= (val-str cr-js 14) -10)
+      (fx= (val-str str-enc 14) -9)
+      (fx= (val-str val-enc 14) (len val-enc))
+      ;; /Root in 2nd subsection + cumulative multi-subsection cap + overlapping subs + gen=65536
+      (fx= (val-def sub2-u8 14) (u8-vec-len sub2-u8))
+      (fx= (pc/pdf-validate sub2-u8 0 (u8-vec-len sub2-u8) 14 3 16 1048576) -5)
+      (fx= (val-str ovlp-pdf 14) -5)
+      (fx= (val-str gen-65536 14) -5)
+      ;; Duplicate trailer keys & exact root header
+      (fx= (val-str dup-root 14) -6)
+      (fx= (val-str dup-size 14) -6)
+      (fx= (val-str dup-prev 6) -8)
+      (fx= (val-str ws-root-pdf 14) -7)
+      ;; Independent golden byte equality for pdf-encode-minimal-into
+      (fx= (len golden) 329)
+      (equal (sample-pdf-str) golden))))
+
+(def main () -> str
+  (cond
+    ((not (test-err-1-args)) (error "pdf_checked_test: test-err-1-args failed"))
+    ((not (test-err-2-header)) (error "pdf_checked_test: test-err-2-header failed"))
+    ((not (test-err-3-4-11-tail)) (error "pdf_checked_test: test-err-3-4-11-tail failed"))
+    ((not (test-err-5-6-7-xref-trailer)) (error "pdf_checked_test: test-err-5-6-7-xref-trailer failed"))
+    ((not (test-err-8-9-10-policy)) (error "pdf_checked_test: test-err-8-9-10-policy failed"))
+    ((not (test-round2-security-regressions)) (error "pdf_checked_test: test-round2-security-regressions failed"))
+    ((not (test-encoder-and-interop)) (error "pdf_checked_test: test-encoder-and-interop failed"))
+    ((not (test-err-msgs)) (error "pdf_checked_test: test-err-msgs failed"))
+    ((not (reuse-loop 2000 (u8-vec-make 329 0) (pc/pdf-meta-new))) (error "pdf_checked_test: reuse-loop failed"))
+    (t "PDF_CHECKED_OK ALL_TESTS_PASSED")))

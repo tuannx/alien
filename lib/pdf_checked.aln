@@ -1,0 +1,980 @@
+;;; Pure, zero-alloc ISO 32000 PDF 1.0-2.0 Header, Reverse-Scan %%EOF/startxref,
+;;; Classic xref Table & Trailer Chain, Active-Content Policy & Bomb-Cap Anti-CVE
+;;; Checked Validator and Canonical Minimal PDF 1.4 Checked Encoder
+;;; (`--caps none --strict-types`, ZERO imports, Wasm32 `--wasm-no-tail-call` safe).
+;;; Honest Scope: validates classic ISO 32000 PDF 1.0-2.0 header (%PDF-1.0..1.7,
+;;; %PDF-2.0), file-relative reverse-scanned line-framed %%EOF and startxref,
+;;; classic 20-byte non-overlapping xref tables (gen <= 65535, cumulative entry
+;;; cap) and single-pass strictly-decreasing /Prev trailer chains (rejecting
+;;; hybrid /XRefStm with -5 and duplicate /Size, /Prev, /Root keys), ISO 32000-1
+;;; #HH name hex-escape decoding with lexical context (comments, literal/hex
+;;; strings, dict key-vs-value tracking), exact /Root object-header anchor,
+;;; /Encrypt and 9-token conservative active-content policies; compressed XRef
+;;; streams (PDF 1.5+), object streams, content-stream operators, and font/image
+;;; stream decoding live in lib/pdf_read.aln.
+;;; Error codes (-1..-12):
+;;;   -1 bad args/bounds/flags/caps or undersized < 10-slot meta (cleared to -1)
+;;;   -2 truncated (< 64 B), invalid %PDF-M.m header, or avail > max-bytes
+;;;   -3 missing/invalid %%EOF marker in last 1024 bytes
+;;;   -4 missing/invalid line-framed startxref, overflowing/bad offset, or OOB
+;;;   -5 invalid classic xref table/subsection/20-byte entry, gen > 65535,
+;;;      overlapping subsections, cumulative cap exceeded, OOB 'n', or /XRefStm
+;;;   -6 missing/malformed trailer dict, malformed #HH name, bad/dup /Size or /Root
+;;;   -7 /Root object entry free/missing/gen-mismatch or bad exact "<N> <G> obj"
+;;;   -8 /Prev violation (FORBID-INCREMENTAL, bad/dup/non-decreasing offset, cap)
+;;;   -9 /Encrypt present in trailer when FLAG-FORBID-ENCRYPT is set
+;;;  -10 active-content name token (or malformed #HH name) when FLAG-FORBID-ACTIVE
+;;;  -11 unexpected trailing bytes after %%EOF
+;;;  -12 destination buffer too small in pdf-encode-minimal-check/into (untouched)
+;;; Flags (0..15): 1=ALLOW-PREAMBLE-TRAILING, 2=FORBID-ENCRYPT, 4=FORBID-ACTIVE,
+;;;                8=FORBID-INCREMENTAL.
+;;; Meta !i64-vec (10 slots, all overwritten on ok/err):
+;;;   [0]=rc (avail>0 or -1..-11), [1]=major, [2]=minor, [3]=hdr_off,
+;;;   [4]=startxref_off, [5]=xref_sections, [6]=size, [7]=root_obj,
+;;;   [8]=total_entries, [9]=flags_seen.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module pdf_checked
+  (export pdf-flags-valid? pdf-has-header? pdf-meta-new pdf-meta-rc
+          pdf-validate-into pdf-validate pdf-valid?
+          pdf-encode-minimal-size pdf-encode-minimal-check pdf-encode-minimal-into
+          pdf-err-msg)
+
+  ;; 1. Bounds, Byte Helpers, Character Classes, Flags & 10-Slot Metadata
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  (def- pdf-ws? ((b i64)) -> bool
+    (or (= b 0) (= b 9) (= b 10) (= b 12) (= b 13) (= b 32)))
+
+  (def- pdf-delim? ((b i64)) -> bool
+    (or (= b 40) (= b 41) (= b 60) (= b 62) (= b 91) (= b 93)
+        (= b 123) (= b 125) (= b 47) (= b 37)))
+
+  (def- pdf-sep? ((b i64)) -> bool
+    (or (pdf-ws? b) (pdf-delim? b)))
+
+  (def- digit? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87))
+      (t -1)))
+
+  (def- sep-at-or-end? ((buf &u8-vec) (p i64) (lim i64)) -> bool
+    (or (>= p lim) (pdf-sep? (get-u8 buf p))))
+
+  ;; True when flags only sets known bits 0..3 (0 <= flags <= 15).
+  (def pdf-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot !i64-vec metadata buffer for pdf-validate-into.
+  (def pdf-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+
+  ;; Read status / avail byte count from meta[0] without consuming meta (-1 if < 10 slots).
+  (def pdf-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) meta (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta))) (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Byte-Sequence Matching, Whitespace, Decimal Parsers & #HH Name Decoder
+  (def- match-b2? ((buf &u8-vec) (p i64) (lim i64) (b0 i64) (b1 i64)) -> bool
+    (and (<= 2 (- lim p)) (= (get-u8 buf p) b0) (= (get-u8 buf (+ p 1)) b1)))
+
+  (def- match-b3? ((buf &u8-vec) (p i64) (lim i64) (b0 i64) (b1 i64) (b2 i64)) -> bool
+    (and (<= 3 (- lim p)) (= (get-u8 buf p) b0) (= (get-u8 buf (+ p 1)) b1)
+         (= (get-u8 buf (+ p 2)) b2)))
+
+  (def- match-b4? ((buf &u8-vec) (p i64) (lim i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
+    (and (<= 4 (- lim p)) (= (get-u8 buf p) b0) (= (get-u8 buf (+ p 1)) b1)
+         (= (get-u8 buf (+ p 2)) b2) (= (get-u8 buf (+ p 3)) b3)))
+
+  (def- match-b5? ((buf &u8-vec) (p i64) (lim i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> bool
+    (and (<= 5 (- lim p)) (= (get-u8 buf p) b0) (= (get-u8 buf (+ p 1)) b1)
+         (= (get-u8 buf (+ p 2)) b2) (= (get-u8 buf (+ p 3)) b3) (= (get-u8 buf (+ p 4)) b4)))
+
+  ;; Fixed ASCII keyword matchers (100% pure typed extraction, zero str indexing).
+  (def- match-pdf-hdr? ((buf &u8-vec) (p i64) (lim i64)) -> bool
+    (match-b5? buf p lim 37 80 68 70 45))
+
+  (def- match-eof? ((buf &u8-vec) (p i64) (lim i64)) -> bool
+    (match-b5? buf p lim 37 37 69 79 70))
+
+  (def- match-xref? ((buf &u8-vec) (p i64) (lim i64)) -> bool
+    (match-b4? buf p lim 120 114 101 102))
+
+  (def- match-obj? ((buf &u8-vec) (p i64) (lim i64)) -> bool
+    (match-b3? buf p lim 111 98 106))
+
+  ;; ISO 32000-1 sec 7.3.5 PDF Name #HH hex-escape decoder (rejects malformed # and #00).
+  (def- name-step-byte ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (if (>= p lim)
+      -1
+      (let ((b (get-u8 buf p)))
+        (cond
+          ((pdf-sep? b) -1)
+          ((= b 35)
+           (if (< (- lim p) 3)
+             -1
+             (let ((h1 (hex-val (get-u8 buf (+ p 1))))
+                   (h2 (hex-val (get-u8 buf (+ p 2)))))
+               (if (or (< h1 0) (< h2 0))
+                 -1
+                 (let ((v (+ (* h1 16) h2)))
+                   (if (= v 0) -1 v))))))
+          (t b)))))
+
+  (def- name-step-next ((buf &u8-vec) (p i64)) -> i64
+    (if (= (get-u8 buf p) 35) (+ p 3) (+ p 1)))
+
+  ;; Scan end of PDF Name token starting after '/' at p; returns -1 on malformed #HH escape.
+  (def- scan-name-end-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= p lim) p)
+      ((pdf-sep? (get-u8 buf p)) p)
+      ((< (name-step-byte buf p lim) 0) -1)
+      (t (scan-name-end-loop buf (name-step-next buf p) lim (- rem 1)))))
+
+  (def- scan-name-end ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) p (scan-name-end-loop buf p lim rem))))
+
+  ;; Target Name IDs:
+  ;;   Trailer keys: 1=Size(4), 2=Prev(4), 3=Encrypt(7), 4=Root(4), 5=XRefStm(7)
+  ;;   Active tokens: 10=JavaScript(10), 11=JS(2), 12=Launch(6), 13=OpenAction(10),
+  ;;     14=AA(2), 15=SubmitForm(10), 16=ImportData(10), 17=RichMedia(9), 18=EmbeddedFile(12)
+  (def- name-target-len ((id i64)) -> i64
+    (case id
+      (1 4) (2 4) (3 7) (4 4) (5 7)
+      (10 10) (11 2) (12 6) (13 10) (14 2) (15 10) (16 10) (17 9) (18 12)
+      (else 0)))
+
+  (def- name-target-byte ((id i64) (idx i64)) -> i64
+    (case id
+      (1 (case idx (0 83) (1 105) (2 122) (3 101) (else -1)))
+      (2 (case idx (0 80) (1 114) (2 101) (3 118) (else -1)))
+      (3 (case idx (0 69) (1 110) (2 99) (3 114) (4 121) (5 112) (6 116) (else -1)))
+      (4 (case idx (0 82) (1 111) (2 111) (3 116) (else -1)))
+      (5 (case idx (0 88) (1 82) (2 101) (3 102) (4 83) (5 116) (6 109) (else -1)))
+      (10 (case idx (0 74) (1 97) (2 118) (3 97) (4 83) (5 99) (6 114) (7 105) (8 112) (9 116) (else -1)))
+      (11 (case idx (0 74) (1 83) (else -1)))
+      (12 (case idx (0 76) (1 97) (2 117) (3 110) (4 99) (5 104) (else -1)))
+      (13 (case idx (0 79) (1 112) (2 101) (3 110) (4 65) (5 99) (6 116) (7 105) (8 111) (9 110) (else -1)))
+      (14 (case idx (0 65) (1 65) (else -1)))
+      (15 (case idx (0 83) (1 117) (2 98) (3 109) (4 105) (5 116) (6 70) (7 111) (8 114) (9 109) (else -1)))
+      (16 (case idx (0 73) (1 109) (2 112) (3 111) (4 114) (5 116) (6 68) (7 97) (8 116) (9 97) (else -1)))
+      (17 (case idx (0 82) (1 105) (2 99) (3 104) (4 77) (5 101) (6 100) (7 105) (8 97) (else -1)))
+      (18 (case idx (0 69) (1 109) (2 98) (3 101) (4 100) (5 100) (6 101) (7 100) (8 70) (9 105) (10 108) (11 101) (else -1)))
+      (else -1)))
+
+  (def- match-name-loop ((buf &u8-vec) (p i64) (lim i64) (id i64) (idx i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (sep-at-or-end? buf p lim)
+      (let ((b (name-step-byte buf p lim)))
+        (if (= b (name-target-byte id idx))
+          (match-name-loop buf (name-step-next buf p) lim id (+ idx 1) (- rem 1))
+          nil))))
+
+  ;; Zero-alloc O(token-len) PDF Name matcher with #HH escape decoding (p starts after '/').
+  (def- match-name-id? ((buf &u8-vec) (p i64) (lim i64) (id i64)) -> bool
+    (let ((tlen (name-target-len id)))
+      (if (<= tlen 0) nil (match-name-loop buf p lim id 0 tlen))))
+
+  (def- skip-ws-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= p lim) p)
+      ((pdf-ws? (get-u8 buf p)) (skip-ws-loop buf (+ p 1) lim (- rem 1)))
+      (t p)))
+
+  (def- skip-ws ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) p (skip-ws-loop buf p lim rem))))
+
+  (def- skip-hsp-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= p lim) p)
+      (t
+       (let ((b (get-u8 buf p)))
+         (if (or (= b 32) (= b 9)) (skip-hsp-loop buf (+ p 1) lim (- rem 1)) p)))))
+
+  (def- skip-hsp ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) p (skip-hsp-loop buf p lim rem))))
+
+  (def- skip-eol ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (if (>= p lim)
+      -1
+      (let ((b (get-u8 buf p)))
+        (cond
+          ((= b 10) (+ p 1))
+          ((= b 13) (if (and (< (+ p 1) lim) (= (get-u8 buf (+ p 1)) 10)) (+ p 2) (+ p 1)))
+          (t -1)))))
+
+  (def- count-digits-loop ((buf &u8-vec) (p i64) (lim i64) (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) cnt)
+      ((>= p lim) cnt)
+      ((digit? (get-u8 buf p)) (count-digits-loop buf (+ p 1) lim (+ cnt 1) (- rem 1)))
+      (t cnt)))
+
+  (def- count-digits ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let* ((avail (- lim p)) (cap (if (< avail 16) avail 16)))
+      (if (<= cap 0) 0 (count-digits-loop buf p lim 0 cap))))
+
+  (def- parse-digits-loop ((buf &u8-vec) (p i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      acc
+      (let ((b (get-u8 buf p)))
+        (if (digit? b) (parse-digits-loop buf (+ p 1) (+ (* acc 10) (- b 48)) (- rem 1)) -1))))
+
+  (def- parse-digits ((buf &u8-vec) (p i64) (nd i64)) -> i64
+    (if (<= nd 0) -1 (parse-digits-loop buf p 0 nd)))
+
+  ;; Parse unsigned decimal token at p (1..15 digits followed by separator/end); -1 on error.
+  (def- parse-uint ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((nd (count-digits buf p lim)))
+      (if (or (< nd 1) (> nd 15) (not (sep-at-or-end? buf (+ p nd) lim)))
+        -1
+        (parse-digits buf p nd))))
+
+  ;; 3. Header (%PDF-M.m), Reverse %%EOF & Line-Framed File-Relative startxref Scanners
+  (def- header-at? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (if (< (- end p) 9)
+      nil
+      (let ((maj (get-u8 buf (+ p 5))) (min (get-u8 buf (+ p 7))) (eol (get-u8 buf (+ p 8))))
+        (and (match-pdf-hdr? buf p end) (= (get-u8 buf (+ p 6)) 46)
+             (or (and (= maj 49) (>= min 48) (<= min 55)) (and (= maj 50) (= min 48)))
+             (or (= eol 10) (= eol 13))))))
+
+  ;; True when buf[pos..end) starts with a valid ISO 32000 %PDF-1.0..1.7 or %PDF-2.0 header.
+  (def pdf-has-header? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end) (header-at? buf pos end)))
+
+  (def- find-header-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (if (header-at? buf p end) p -1))
+      ((header-at? buf p end) p)
+      (t (find-header-loop buf (+ p 1) end (- rem 1)))))
+
+  (def- find-header ((buf &u8-vec) (pos i64) (end i64) (allow-pre bool)) -> i64
+    (if (not allow-pre)
+      (if (header-at? buf pos end) pos -1)
+      (let* ((max-rel (- (- end pos) 9)) (lim-rel (if (< max-rel 1024) max-rel 1024)))
+        (if (< lim-rel 0) -1 (find-header-loop buf pos end lim-rel)))))
+
+  (def- rfind-eof-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (if (match-eof? buf p end) p -1))
+      ((match-eof? buf p end) p)
+      (t (rfind-eof-loop buf (- p 1) end (- rem 1)))))
+
+  (def- find-eof ((buf &u8-vec) (hdr-abs i64) (end i64)) -> i64
+    (let* ((lo0 (- end 1024)) (lo (if (< lo0 hdr-abs) hdr-abs lo0)) (start (- end 5)))
+      (if (< start lo) -1 (rfind-eof-loop buf start end (- start lo)))))
+
+  (def- all-ws-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((>= p lim) t)
+      ((not (pdf-ws? (get-u8 buf p))) nil)
+      (t (all-ws-loop buf (+ p 1) lim (- rem 1)))))
+
+  (def- trailing-ok? ((buf &u8-vec) (after-eof i64) (end i64) (allow-trail bool)) -> bool
+    (let ((tail (- end after-eof)))
+      (cond
+        ((<= tail 0) t)
+        (allow-trail (all-ws-loop buf after-eof end tail))
+        ((= tail 1) (let ((b0 (get-u8 buf after-eof))) (or (= b0 10) (= b0 13))))
+        ((= tail 2) (and (= (get-u8 buf after-eof) 13) (= (get-u8 buf (+ after-eof 1)) 10)))
+        (t nil))))
+
+  (def- startxref-at? ((buf &u8-vec) (p i64) (hdr-abs i64) (eof-abs i64)) -> bool
+    (and (<= 9 (- eof-abs p))
+         (= (get-u8 buf p) 115) (= (get-u8 buf (+ p 1)) 116) (= (get-u8 buf (+ p 2)) 97)
+         (= (get-u8 buf (+ p 3)) 114) (= (get-u8 buf (+ p 4)) 116) (= (get-u8 buf (+ p 5)) 120)
+         (= (get-u8 buf (+ p 6)) 114) (= (get-u8 buf (+ p 7)) 101) (= (get-u8 buf (+ p 8)) 102)
+         (or (= p hdr-abs) (pdf-sep? (get-u8 buf (- p 1))))
+         (< (+ p 9) eof-abs)
+         (let ((b9 (get-u8 buf (+ p 9)))) (or (= b9 10) (= b9 13)))))
+
+  (def- rfind-startxref-loop ((buf &u8-vec) (p i64) (hdr-abs i64) (eof-abs i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (if (startxref-at? buf p hdr-abs eof-abs) p -1))
+      ((startxref-at? buf p hdr-abs eof-abs) p)
+      (t (rfind-startxref-loop buf (- p 1) hdr-abs eof-abs (- rem 1)))))
+
+  (def- parse-startxref ((buf &u8-vec) (pos i64) (hdr-abs i64) (eof-abs i64)) -> i64
+    (let* ((lo0 (- eof-abs 1024)) (lo (if (< lo0 hdr-abs) hdr-abs lo0)) (start (- eof-abs 9)))
+      (if (< start lo)
+        -4
+        (let ((kw (rfind-startxref-loop buf start hdr-abs eof-abs (- start lo))))
+          (if (< kw 0)
+            -4
+            (let ((p0 (skip-eol buf (+ kw 9) eof-abs)))
+              (if (< p0 0)
+                -4
+                (let ((nd (count-digits buf p0 eof-abs)))
+                  (if (or (< nd 1) (> nd 15))
+                    -4
+                    (let* ((off (parse-digits buf p0 nd))
+                           (p1 (skip-eol buf (+ p0 nd) eof-abs))
+                           (min-off (+ (- hdr-abs pos) 9))
+                           (eof-rel (- eof-abs pos)))
+                      (if (and (>= off min-off) (< off eof-rel) (= p1 eof-abs)) off -4)))))))))))
+
+  ;; 4. Classic xref Table & 20-Byte Entry Validator (Non-Overlapping, Cumulative Cap)
+  (def- xref-eol-ok? ((b18 i64) (b19 i64)) -> bool
+    (or (and (= b18 13) (= b19 10)) (and (= b18 32) (= b19 10)) (and (= b18 32) (= b19 13))))
+
+  (def- check-xref-entry ((buf &u8-vec) (ep i64) (min-off i64) (cur-xref-rel i64)) -> bool
+    (let ((off (parse-digits buf ep 10))
+          (gen (parse-digits buf (+ ep 11) 5))
+          (typ (get-u8 buf (+ ep 17))))
+      (and (>= off 0) (= (get-u8 buf (+ ep 10)) 32)
+           (>= gen 0) (<= gen 65535) (= (get-u8 buf (+ ep 16)) 32)
+           (or (= typ 102) (= typ 110))
+           (xref-eol-ok? (get-u8 buf (+ ep 18)) (get-u8 buf (+ ep 19)))
+           (or (= typ 102) (and (>= off min-off) (< off cur-xref-rel))))))
+
+  (def- check-xref-entries-loop ((buf &u8-vec) (p i64) (min-off i64) (cur-xref-rel i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (check-xref-entry buf p min-off cur-xref-rel)) nil)
+      (t (check-xref-entries-loop buf (+ p 20) min-off cur-xref-rel (- rem 1)))))
+
+  (def- check-xref-entries ((buf &u8-vec) (p i64) (min-off i64) (cur-xref-rel i64) (cnt i64)) -> bool
+    (if (<= cnt 0) t (check-xref-entries-loop buf p min-off cur-xref-rel cnt)))
+
+  (def- xref-header-after ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (if (not (match-xref? buf p lim)) -1 (skip-eol buf (skip-hsp buf (+ p 4) lim) lim)))
+
+  (def- trailer-kw-at? ((buf &u8-vec) (p i64) (lim i64)) -> bool
+    (and (<= 7 (- lim p))
+         (= (get-u8 buf p) 116) (= (get-u8 buf (+ p 1)) 114) (= (get-u8 buf (+ p 2)) 97)
+         (= (get-u8 buf (+ p 3)) 105) (= (get-u8 buf (+ p 4)) 108) (= (get-u8 buf (+ p 5)) 101)
+         (= (get-u8 buf (+ p 6)) 114)
+         (sep-at-or-end? buf (+ p 7) lim)))
+
+  (def- xref-sub-next ((buf &u8-vec) (q i64) (lim i64)) -> i64
+    (let* ((d1 (count-digits buf q lim))
+           (q1 (skip-hsp buf (+ q d1) lim))
+           (d2 (count-digits buf q1 lim))
+           (cnt (parse-digits buf q1 d2))
+           (q2 (skip-eol buf (skip-hsp buf (+ q1 d2) lim) lim)))
+      (if (< q2 0) -1 (+ q2 (* cnt 20)))))
+
+  (def- xref-sub-cnt ((buf &u8-vec) (q i64) (lim i64)) -> i64
+    (let* ((d1 (count-digits buf q lim))
+           (q1 (skip-hsp buf (+ q d1) lim))
+           (d2 (count-digits buf q1 lim)))
+      (parse-digits buf q1 d2)))
+
+  (def- xref-sub-end ((buf &u8-vec) (q i64) (lim i64)) -> i64
+    (let* ((d1 (count-digits buf q lim))
+           (first (parse-digits buf q d1))
+           (q1 (skip-hsp buf (+ q d1) lim)))
+      (->> lim
+        (count-digits buf q1)
+        (parse-digits buf q1)
+        (+ first))))
+
+  (def- scan-xref-sub-step ((buf &u8-vec) (q i64) (lim i64) (min-off i64) (cur-xref-rel i64)
+                            (max-objs i64) (prev-end i64) (rem-entries i64)) -> i64
+    (let* ((d1 (count-digits buf q lim))
+           (first (if (or (< d1 1) (> d1 15)) -1 (parse-digits buf q d1)))
+           (q1 (skip-hsp buf (+ q d1) lim))
+           (d2 (count-digits buf q1 lim))
+           (cnt (if (or (< d2 1) (> d2 15)) -1 (parse-digits buf q1 d2)))
+           (q2 (skip-eol buf (skip-hsp buf (+ q1 d2) lim) lim)))
+      (cond
+        ((or (< first 0) (< first prev-end) (<= q1 (+ q d1)) (< cnt 1) (< q2 0)
+             (> first max-objs) (> cnt (- max-objs first)) (> cnt rem-entries)) -5)
+        ((> (* cnt 20) (- lim q2)) -5)
+        ((not (check-xref-entries buf q2 min-off cur-xref-rel cnt)) -5)
+        (t (+ q2 (* cnt 20))))))
+
+  (def- scan-xref-subs-loop ((buf &u8-vec) (p i64) (lim i64) (min-off i64) (cur-xref-rel i64)
+                             (max-objs i64) (prev-end i64) (nsub i64) (rem-entries i64)
+                             (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (let ((q (skip-ws buf p lim))) (if (and (trailer-kw-at? buf q lim) (> nsub 0)) q -5))
+      (let ((q (skip-ws buf p lim)))
+        (cond
+          ((trailer-kw-at? buf q lim) (if (> nsub 0) q -5))
+          ((>= q lim) -5)
+          (t
+           (let ((nxt (scan-xref-sub-step buf q lim min-off cur-xref-rel max-objs prev-end rem-entries)))
+             (if (< nxt 0) -5
+               (let* ((cnt (xref-sub-cnt buf q lim))
+                      (se (xref-sub-end buf q lim)))
+                 (scan-xref-subs-loop buf nxt lim min-off cur-xref-rel max-objs se (+ nsub 1)
+                                      (- rem-entries cnt) (- rem 1))))))))))
+
+  (def- xref-stats-loop ((buf &u8-vec) (p i64) (lim i64) (max-end i64) (tot i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (+ (* max-end 1000001) tot)
+      (let ((q (skip-ws buf p lim)))
+        (if (or (>= q lim) (trailer-kw-at? buf q lim))
+          (+ (* max-end 1000001) tot)
+          (let ((nxt (xref-sub-next buf q lim)))
+            (if (< nxt 0)
+              (+ (* max-end 1000001) tot)
+              (let* ((se (xref-sub-end buf q lim))
+                     (cnt (xref-sub-cnt buf q lim))
+                     (new-max (if (> se max-end) se max-end)))
+                (xref-stats-loop buf nxt lim new-max (+ tot cnt) (- rem 1)))))))))
+
+  (def- xref-lookup-step ((buf &u8-vec) (q i64) (lim i64) (target-obj i64)
+                          (target-gen i64)) -> i64
+    (let* ((d1 (count-digits buf q lim))
+           (first (parse-digits buf q d1))
+           (q1 (skip-hsp buf (+ q d1) lim))
+           (d2 (count-digits buf q1 lim))
+           (cnt (parse-digits buf q1 d2))
+           (q2 (skip-eol buf (skip-hsp buf (+ q1 d2) lim) lim)))
+      (cond
+        ((< q2 0) -2)
+        ((and (>= target-obj first) (< target-obj (+ first cnt)))
+         (let* ((ep (+ q2 (* (- target-obj first) 20)))
+                (typ (get-u8 buf (+ ep 17)))
+                (gen (parse-digits buf (+ ep 11) 5))
+                (off (parse-digits buf ep 10)))
+           (if (and (= typ 110) (= gen target-gen)) off -7)))
+        (t (- -100 (+ q2 (* cnt 20)))))))
+
+  (def- xref-lookup-loop ((buf &u8-vec) (p i64) (lim i64) (target-obj i64)
+                          (target-gen i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      -2
+      (let ((q (skip-ws buf p lim)))
+        (if (or (>= q lim) (trailer-kw-at? buf q lim))
+          -2
+          (let ((r (xref-lookup-step buf q lim target-obj target-gen)))
+            (if (> r -100) r
+              (xref-lookup-loop buf (- -100 r) lim target-obj target-gen (- rem 1))))))))
+
+  ;; 5. Lexical-Context & Trailer Dictionary Scanner (Key-vs-Value, #HH, Duplicate Detection)
+  (def- skip-lit-str-loop ((buf &u8-vec) (p i64) (lim i64) (depth i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) lim)
+      ((>= p lim) lim)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= b 92) (if (< (+ p 1) lim) (skip-lit-str-loop buf (+ p 2) lim depth (- rem 1)) lim))
+           ((= b 40) (skip-lit-str-loop buf (+ p 1) lim (+ depth 1) (- rem 1)))
+           ((= b 41) (if (<= depth 1) (+ p 1) (skip-lit-str-loop buf (+ p 1) lim (- depth 1) (- rem 1))))
+           (t (skip-lit-str-loop buf (+ p 1) lim depth (- rem 1))))))))
+
+  (def- skip-lit-str ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) lim (skip-lit-str-loop buf p lim 1 rem))))
+
+  (def- skip-hex-str-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) lim)
+      ((>= p lim) lim)
+      ((= (get-u8 buf p) 62) (+ p 1))
+      (t (skip-hex-str-loop buf (+ p 1) lim (- rem 1)))))
+
+  (def- skip-hex-str ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) lim (skip-hex-str-loop buf p lim rem))))
+
+  (def- skip-comment-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) lim)
+      ((>= p lim) lim)
+      (t
+       (let ((b (get-u8 buf p)))
+         (if (or (= b 10) (= b 13)) (+ p 1) (skip-comment-loop buf (+ p 1) lim (- rem 1)))))))
+
+  (def- skip-comment ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) lim (skip-comment-loop buf p lim rem))))
+
+  (def- skip-ws-comments-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= p lim) p)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((pdf-ws? b) (skip-ws-comments-loop buf (+ p 1) lim (- rem 1)))
+           ((= b 37) (skip-ws-comments-loop buf (skip-comment buf (+ p 1) lim) lim (- rem 1)))
+           (t p))))))
+
+  (def- skip-ws-comments ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) p (skip-ws-comments-loop buf p lim rem))))
+
+  (def- find-dict-end-loop ((buf &u8-vec) (p i64) (lim i64) (depth i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((>= p lim) -1)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= b 40) (find-dict-end-loop buf (skip-lit-str buf (+ p 1) lim) lim depth (- rem 1)))
+           ((= b 37) (find-dict-end-loop buf (skip-comment buf (+ p 1) lim) lim depth (- rem 1)))
+           ((and (= b 60) (< (+ p 1) lim) (= (get-u8 buf (+ p 1)) 60))
+            (find-dict-end-loop buf (+ p 2) lim (+ depth 1) (- rem 1)))
+           ((= b 60) (find-dict-end-loop buf (skip-hex-str buf (+ p 1) lim) lim depth (- rem 1)))
+           ((and (= b 62) (< (+ p 1) lim) (= (get-u8 buf (+ p 1)) 62))
+            (if (<= depth 1) p (find-dict-end-loop buf (+ p 2) lim (- depth 1) (- rem 1))))
+           (t (find-dict-end-loop buf (+ p 1) lim depth (- rem 1))))))))
+
+  (def- find-dict-end ((buf &u8-vec) (dstart i64) (lim i64)) -> i64
+    (if (>= dstart lim) -1 (find-dict-end-loop buf dstart lim 1 (- lim dstart))))
+
+  (def- skip-array-loop ((buf &u8-vec) (p i64) (lim i64) (depth i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((>= p lim) -1)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= b 40) (skip-array-loop buf (skip-lit-str buf (+ p 1) lim) lim depth (- rem 1)))
+           ((= b 37) (skip-array-loop buf (skip-comment buf (+ p 1) lim) lim depth (- rem 1)))
+           ((and (= b 60) (< (+ p 1) lim) (= (get-u8 buf (+ p 1)) 60))
+            (skip-array-loop buf (+ p 2) lim depth (- rem 1)))
+           ((= b 60) (skip-array-loop buf (skip-hex-str buf (+ p 1) lim) lim depth (- rem 1)))
+           ((= b 91) (skip-array-loop buf (+ p 1) lim (+ depth 1) (- rem 1)))
+           ((= b 93) (if (<= depth 1) (+ p 1) (skip-array-loop buf (+ p 1) lim (- depth 1) (- rem 1))))
+           (t (skip-array-loop buf (+ p 1) lim depth (- rem 1))))))))
+
+  (def- skip-array ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (if (>= p lim) -1 (skip-array-loop buf p lim 1 (- lim p))))
+
+  (def- skip-reg-tok-loop ((buf &u8-vec) (p i64) (lim i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= p lim) p)
+      ((pdf-sep? (get-u8 buf p)) p)
+      (t (skip-reg-tok-loop buf (+ p 1) lim (- rem 1)))))
+
+  (def- skip-reg-tok ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (let ((rem (- lim p))) (if (<= rem 0) p (skip-reg-tok-loop buf p lim rem))))
+
+  (def- skip-pdf-value ((buf &u8-vec) (p i64) (lim i64)) -> i64
+    (if (>= p lim)
+      -1
+      (let ((b (get-u8 buf p)))
+        (cond
+          ((= b 40) (skip-lit-str buf (+ p 1) lim))
+          ((and (= b 60) (< (+ p 1) lim) (= (get-u8 buf (+ p 1)) 60))
+           (let ((de (find-dict-end buf (+ p 2) lim))) (if (< de 0) -1 (+ de 2))))
+          ((= b 60) (skip-hex-str buf (+ p 1) lim))
+          ((= b 91) (skip-array buf (+ p 1) lim))
+          ((= b 47) (scan-name-end buf (+ p 1) lim))
+          ((or (= b 41) (= b 62) (= b 93) (= b 123) (= b 125)) -1)
+          (t
+           (let ((p1 (skip-reg-tok buf p lim)))
+             (cond
+               ((<= p1 p) -1)
+               ((not (digit? b)) p1)
+               (t
+                (let ((p2 (skip-ws-comments buf p1 lim)))
+                  (if (and (< p2 lim) (digit? (get-u8 buf p2)))
+                    (let* ((p3 (skip-reg-tok buf p2 lim))
+                           (p4 (skip-ws-comments buf p3 lim)))
+                      (if (and (< p4 lim) (= (get-u8 buf p4) 82)
+                               (sep-at-or-end? buf (+ p4 1) lim))
+                        (+ p4 1)
+                        p1))
+                    p1))))))))))
+
+  ;; Walk top-level key-value pairs of trailer dict [dstart, dend).
+  ;; Returns: >= 0 value-start offset after unique key, -1 not found,
+  ;;          -2 malformed dict or malformed #HH name, -3 duplicate key.
+  (def- find-trailer-key-loop ((buf &u8-vec) (p i64) (dend i64) (key-id i64)
+                               (found i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (if (>= (skip-ws-comments buf p dend) dend) found -2)
+      (let ((p0 (skip-ws-comments buf p dend)))
+        (cond
+          ((>= p0 dend) found)
+          ((not (= (get-u8 buf p0) 47)) -2)
+          (t
+           (let ((kend (scan-name-end buf (+ p0 1) dend)))
+             (if (< kend 0)
+               -2
+               (let* ((hit (match-name-id? buf (+ p0 1) dend key-id))
+                      (v0 (skip-ws-comments buf kend dend))
+                      (v1 (if (>= v0 dend) -1 (skip-pdf-value buf v0 dend))))
+                 (cond
+                   ((or (< v1 0) (<= v1 v0)) -2)
+                   ((and hit (>= found 0)) -3)
+                   (t (find-trailer-key-loop buf v1 dend key-id (if hit kend found) (- rem 1))))))))))))
+
+  (def- find-trailer-key ((buf &u8-vec) (dstart i64) (dend i64) (key-id i64)) -> i64
+    (if (>= dstart dend) -1 (find-trailer-key-loop buf dstart dend key-id -1 (- dend dstart))))
+
+  (def- parse-indirect-ref ((buf &u8-vec) (p i64) (lim i64) (size i64)) -> i64
+    (let* ((p0 (skip-ws-comments buf p lim))
+           (d1 (count-digits buf p0 lim))
+           (n (if (or (< d1 1) (> d1 15)) -1 (parse-digits buf p0 d1)))
+           (p1 (skip-ws-comments buf (+ p0 d1) lim))
+           (d2 (count-digits buf p1 lim))
+           (g (if (or (< d2 1) (> d2 15)) -1 (parse-digits buf p1 d2)))
+           (p2 (skip-ws-comments buf (+ p1 d2) lim)))
+      (if (and (>= n 1) (< n size) (> p1 (+ p0 d1)) (>= g 0) (<= g 65535) (> p2 (+ p1 d2))
+               (< p2 lim) (= (get-u8 buf p2) 82) (sep-at-or-end? buf (+ p2 1) lim))
+        (+ (* n 65536) g)
+        -1)))
+
+  ;; Exact "<N> <G> obj" header check strictly at abs-off (zero leading whitespace skip).
+  (def- check-obj-header? ((buf &u8-vec) (abs-off i64) (lim i64) (want-n i64) (want-g i64)) -> bool
+    (let* ((d1 (count-digits buf abs-off lim))
+           (n (if (or (< d1 1) (> d1 15)) -1 (parse-digits buf abs-off d1)))
+           (p1 (skip-ws buf (+ abs-off d1) lim))
+           (d2 (count-digits buf p1 lim))
+           (g (if (or (< d2 1) (> d2 15)) -1 (parse-digits buf p1 d2)))
+           (p2 (skip-ws buf (+ p1 d2) lim)))
+      (and (= n want-n) (> p1 (+ abs-off d1)) (= g want-g) (> p2 (+ p1 d2))
+           (match-obj? buf p2 lim) (sep-at-or-end? buf (+ p2 3) lim))))
+
+  ;; 6. Active-Content 9-Token Lexical Policy Scanner (-10, #HH Decoded)
+  ;; Matches: /JavaScript, /JS, /Launch, /OpenAction, /AA, /SubmitForm,
+  ;;          /ImportData, /RichMedia, /EmbeddedFile.
+  (def- active-name-at? ((buf &u8-vec) (p0 i64) (end i64)) -> bool
+    (let ((b0 (name-step-byte buf p0 end)))
+      (case b0
+        (74 (or (match-name-id? buf p0 end 10) (match-name-id? buf p0 end 11)))
+        (76 (match-name-id? buf p0 end 12))
+        (79 (match-name-id? buf p0 end 13))
+        (65 (match-name-id? buf p0 end 14))
+        (83 (match-name-id? buf p0 end 15))
+        (73 (match-name-id? buf p0 end 16))
+        (82 (match-name-id? buf p0 end 17))
+        (69 (match-name-id? buf p0 end 18))
+        (else nil))))
+
+  (def- scan-active-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) nil)
+      ((>= p end) nil)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= b 37) (scan-active-loop buf (skip-comment buf (+ p 1) end) end (- rem 1)))
+           ((= b 40) (scan-active-loop buf (skip-lit-str buf (+ p 1) end) end (- rem 1)))
+           ((and (= b 60) (< (+ p 1) end) (= (get-u8 buf (+ p 1)) 60))
+            (scan-active-loop buf (+ p 2) end (- rem 1)))
+           ((= b 60) (scan-active-loop buf (skip-hex-str buf (+ p 1) end) end (- rem 1)))
+           ((= b 47)
+            (let ((nend (scan-name-end buf (+ p 1) end)))
+              (if (or (< nend 0) (active-name-at? buf (+ p 1) end))
+                t
+                (scan-active-loop buf nend end (- rem 1)))))
+           (t (scan-active-loop buf (+ p 1) end (- rem 1))))))))
+
+  (def- scan-active ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (if (>= p end) nil (scan-active-loop buf p end (- end p))))
+
+  ;; 7. Full Single-Pass O(N) /Prev Xref & Trailer Chain Validator
+  (def- finish-chain ((buf &u8-vec) (pos i64) (avail i64) (hdr-abs i64) (eof-abs i64)
+                      (flags i64) (primary-xref-rel i64) (nsecs i64) (psize i64)
+                      (rn i64) (rg i64) (roff i64) (tot i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< roff 0) (meta-fail meta -7))
+      ((not (check-obj-header? buf (+ pos roff) eof-abs rn rg)) (meta-fail meta -7))
+      ((and (flag-set? flags 4) (scan-active buf hdr-abs (+ pos avail)))
+       (meta-fail meta -10))
+      (t (meta-write meta avail (- (get-u8 buf (+ hdr-abs 5)) 48)
+                     (- (get-u8 buf (+ hdr-abs 7)) 48) (- hdr-abs pos)
+                     primary-xref-rel nsecs psize rn tot flags))))
+
+  (def- validate-chain-step ((buf &u8-vec) (pos i64) (avail i64) (hdr-abs i64) (eof-abs i64)
+                             (cur-limit i64) (flags i64) (max-objs i64) (max-secs i64)
+                             (primary-xref-rel i64) (cur-xref-rel i64) (sec i64) (prim-size i64)
+                             (root-n i64) (root-g i64) (root-off i64) (tot-entries i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (let* ((min-off (+ (- hdr-abs pos) 9))
+           (subs-start (xref-header-after buf (+ pos cur-xref-rel) cur-limit))
+           (tr-pos
+             (cond
+               ((< subs-start 0) -5)
+               ((<= max-objs 0) -5)
+               (t
+                (scan-xref-subs-loop buf subs-start cur-limit min-off cur-xref-rel max-objs 0 0 max-objs max-objs)))))
+      (if (< tr-pos 0)
+        (meta-fail meta tr-pos)
+        (let* ((stats (if (<= max-objs 0) 0 (xref-stats-loop buf subs-start cur-limit 0 0 max-objs)))
+               (max-end (/ stats 1000001))
+               (new-tot (+ tot-entries (mod stats 1000001)))
+               (dict-open (skip-ws buf (+ tr-pos 7) cur-limit))
+               (dstart (+ dict-open 2))
+               (dend (if (match-b2? buf dict-open cur-limit 60 60)
+                       (find-dict-end buf dstart cur-limit)
+                       -1)))
+          (if (< dend 0)
+            (meta-fail meta -6)
+            (let ((xstm-pos (find-trailer-key buf dstart dend 5)))
+              (cond
+                ((or (>= xstm-pos 0) (= xstm-pos -3)) (meta-fail meta -5))
+                ((= xstm-pos -2) (meta-fail meta -6))
+                (t
+                 (let* ((sz-pos (find-trailer-key buf dstart dend 1))
+                        (sz (if (< sz-pos 0) -1 (parse-uint buf (skip-ws-comments buf sz-pos dend) dend)))
+                        (prev-pos (find-trailer-key buf dstart dend 2))
+                        (has-prev (>= prev-pos 0))
+                        (enc-pos (find-trailer-key buf dstart dend 3))
+                        (root-pos (find-trailer-key buf dstart dend 4)))
+                   (cond
+                     ((or (= sz-pos -2) (= sz-pos -3) (= root-pos -2) (= root-pos -3)
+                          (< sz 1) (> sz max-objs) (> max-end sz)) (meta-fail meta -6))
+                     ((and (= sec 0) (not has-prev) (not (= max-end sz))) (meta-fail meta -6))
+                     ((= prev-pos -3) (meta-fail meta -8))
+                     ((and (flag-set? flags 2) (or (>= enc-pos 0) (= enc-pos -3))) (meta-fail meta -9))
+                     (t
+                      (let* ((rpair (if (= sec 0)
+                                      (if (< root-pos 0) -1 (parse-indirect-ref buf root-pos dend sz))
+                                      (+ (* root-n 65536) root-g)))
+                             (rn (/ rpair 65536))
+                             (rg (mod rpair 65536))
+                             (psize (if (= sec 0) sz prim-size)))
+                        (if (< rpair 0)
+                          (meta-fail meta -6)
+                          (let* ((lk (if (< root-off 0)
+                                       (if (<= max-objs 0) -2
+                                         (xref-lookup-loop buf subs-start cur-limit rn rg max-objs))
+                                       root-off))
+                                 (new-roff (if (>= lk 0) lk root-off)))
+                            (cond
+                              ((= lk -7) (meta-fail meta -7))
+                              (has-prev
+                               (let ((prev-off (parse-uint buf (skip-ws-comments buf prev-pos dend) dend)))
+                                 (cond
+                                   ((flag-set? flags 8) (meta-fail meta -8))
+                                   ((or (< prev-off min-off) (>= prev-off cur-xref-rel)) (meta-fail meta -8))
+                                   ((>= (+ sec 1) max-secs) (meta-fail meta -8))
+                                   (t (meta-write meta 0 prev-off psize rn rg new-roff new-tot -1 -1 -1)))))
+                              (t (finish-chain buf pos avail hdr-abs eof-abs flags primary-xref-rel
+                                               (+ sec 1) psize rn rg new-roff new-tot meta)))))))))))))))))
+
+  (def- validate-chain-loop ((buf &u8-vec) (pos i64) (avail i64) (hdr-abs i64) (eof-abs i64)
+                             (cur-limit i64) (flags i64) (max-objs i64) (max-secs i64)
+                             (primary-xref-rel i64) (cur-xref-rel i64) (sec i64) (prim-size i64)
+                             (root-n i64) (root-g i64) (root-off i64) (tot-entries i64) (rem i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (meta-fail meta -8)
+      (let* (((m1 !i64-vec) (validate-chain-step buf pos avail hdr-abs eof-abs cur-limit flags
+                                                 max-objs max-secs primary-xref-rel cur-xref-rel sec
+                                                 prim-size root-n root-g root-off tot-entries meta))
+             (st (get-i64 m1 0)))
+        (if (not (= st 0))
+          m1
+          (validate-chain-loop buf pos avail hdr-abs eof-abs (+ pos cur-xref-rel) flags max-objs
+                               max-secs primary-xref-rel (get-i64 m1 1) (+ sec 1) (get-i64 m1 2)
+                               (get-i64 m1 3) (get-i64 m1 4) (get-i64 m1 5) (get-i64 m1 6)
+                               (- rem 1) m1)))))
+
+  ;; 8. Public Validator APIs (`-into`, `validate`, `valid?`, `err-msg`)
+  ;; Zero-alloc ISO 32000 PDF 1.0-2.0 anti-CVE validator writing all 10 slots into meta.
+  (def pdf-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (max-objects i64) (max-xref-sections i64) (max-bytes i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (pdf-flags-valid? flags))
+           (< max-objects 1) (> max-objects 1000000)
+           (< max-xref-sections 1) (> max-xref-sections 64)
+           (< max-bytes 0))
+       (meta-fail meta -1))
+      (t
+       (let ((avail (- end pos)))
+         (if (or (< avail 64) (> avail max-bytes))
+           (meta-fail meta -2)
+           (let* ((allow-pt (flag-set? flags 1))
+                  (hdr-abs (find-header buf pos end allow-pt)))
+             (if (< hdr-abs 0)
+               (meta-fail meta -2)
+               (let ((eof-abs (find-eof buf hdr-abs end)))
+                 (cond
+                   ((< eof-abs 0) (meta-fail meta -3))
+                   ((not (trailing-ok? buf (+ eof-abs 5) end allow-pt)) (meta-fail meta -11))
+                   (t
+                    (let ((sxref (parse-startxref buf pos hdr-abs eof-abs)))
+                      (if (< sxref 0)
+                        (meta-fail meta -4)
+                        (validate-chain-loop buf pos avail hdr-abs eof-abs eof-abs flags max-objects
+                                             max-xref-sections sxref sxref 0 0 0 0 -1 0
+                                             max-xref-sections meta)))))))))))))
+
+  ;; Convenience validator returning avail > 0 on success or exact error -1..-11.
+  (def pdf-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-objects i64) (max-xref-sections i64) (max-bytes i64)) -> i64
+    (pdf-meta-rc
+      (pdf-validate-into buf pos end flags max-objects max-xref-sections max-bytes
+                         (pdf-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff buf[pos..end) passes pdf-validate.
+  (def pdf-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (max-objects i64) (max-xref-sections i64) (max-bytes i64)) -> bool
+    (> (pdf-validate buf pos end flags max-objects max-xref-sections max-bytes) 0))
+
+  ;; Human-readable diagnostic message for error codes -1..-12.
+  (def pdf-err-msg ((r i64)) -> str
+    (case r
+      (-1 "pdf: bad args/bounds/flags/caps or undersized meta")
+      (-2 "pdf: truncated, oversized, or invalid %PDF-M.m header")
+      (-3 "pdf: missing or invalid %%EOF marker")
+      (-4 "pdf: missing, invalid, or out-of-range startxref offset")
+      (-5 "pdf: invalid classic xref table, 20-byte entry, or unsupported /XRefStm")
+      (-6 "pdf: missing or malformed trailer dictionary, /Size, or /Root")
+      (-7 "pdf: /Root xref entry invalid or object header mismatch")
+      (-8 "pdf: /Prev incremental update chain violation or cycle")
+      (-9 "pdf: /Encrypt dictionary forbidden by policy")
+      (-10 "pdf: active-content name token forbidden by policy")
+      (-11 "pdf: unexpected trailing bytes after %%EOF")
+      (-12 "pdf: destination buffer too small")
+      (else "pdf: malformed")))
+
+  ;; 9. Canonical Minimal PDF 1.4 Checked Encoder (329 bytes, 3 objects)
+  (def pdf-encode-minimal-size () -> i64 329)
+
+  (def pdf-encode-minimal-check ((dst-len i64) (dst-off i64)) -> i64
+    (cond
+      ((or (< dst-len 0) (< dst-off 0) (> dst-off dst-len)) -1)
+      ((< (- dst-len dst-off) 329) -12)
+      (t 329)))
+
+  (def- put-b8 ((dst !u8-vec) (wp i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)
+                 (b4 i64) (b5 i64) (b6 i64) (b7 i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp b0) (+ wp 1) b1)
+      (+ wp 2) b2) (+ wp 3) b3) (+ wp 4) b4) (+ wp 5) b5) (+ wp 6) b6) (+ wp 7) b7))
+
+  ;; Zero-alloc canonical minimal 3-object PDF 1.4 encoder into dst[dst-off..dst-off+329).
+  ;; Leaves dst completely untouched on bad args (-1) or undersized dst (-12).
+  (def pdf-encode-minimal-into ((dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (pdf-encode-minimal-check (u8-vec-len dst) dst-off) 329)
+      dst
+      (let* (((d00 !u8-vec) (put-b8 dst (+ dst-off 0) 37 80 68 70 45 49 46 52))
+             ((d01 !u8-vec) (put-b8 d00 (+ dst-off 8) 10 49 32 48 32 111 98 106))
+             ((d02 !u8-vec) (put-b8 d01 (+ dst-off 16) 10 60 60 32 47 84 121 112))
+             ((d03 !u8-vec) (put-b8 d02 (+ dst-off 24) 101 32 47 67 97 116 97 108))
+             ((d04 !u8-vec) (put-b8 d03 (+ dst-off 32) 111 103 32 47 80 97 103 101))
+             ((d05 !u8-vec) (put-b8 d04 (+ dst-off 40) 115 32 50 32 48 32 82 32))
+             ((d06 !u8-vec) (put-b8 d05 (+ dst-off 48) 62 62 10 101 110 100 111 98))
+             ((d07 !u8-vec) (put-b8 d06 (+ dst-off 56) 106 10 50 32 48 32 111 98))
+             ((d08 !u8-vec) (put-b8 d07 (+ dst-off 64) 106 10 60 60 32 47 84 121))
+             ((d09 !u8-vec) (put-b8 d08 (+ dst-off 72) 112 101 32 47 80 97 103 101))
+             ((d10 !u8-vec) (put-b8 d09 (+ dst-off 80) 115 32 47 75 105 100 115 32))
+             ((d11 !u8-vec) (put-b8 d10 (+ dst-off 88) 91 51 32 48 32 82 93 32))
+             ((d12 !u8-vec) (put-b8 d11 (+ dst-off 96) 47 67 111 117 110 116 32 49))
+             ((d13 !u8-vec) (put-b8 d12 (+ dst-off 104) 32 62 62 10 101 110 100 111))
+             ((d14 !u8-vec) (put-b8 d13 (+ dst-off 112) 98 106 10 51 32 48 32 111))
+             ((d15 !u8-vec) (put-b8 d14 (+ dst-off 120) 98 106 10 60 60 32 47 84))
+             ((d16 !u8-vec) (put-b8 d15 (+ dst-off 128) 121 112 101 32 47 80 97 103))
+             ((d17 !u8-vec) (put-b8 d16 (+ dst-off 136) 101 32 47 80 97 114 101 110))
+             ((d18 !u8-vec) (put-b8 d17 (+ dst-off 144) 116 32 50 32 48 32 82 32))
+             ((d19 !u8-vec) (put-b8 d18 (+ dst-off 152) 47 77 101 100 105 97 66 111))
+             ((d20 !u8-vec) (put-b8 d19 (+ dst-off 160) 120 32 91 48 32 48 32 54))
+             ((d21 !u8-vec) (put-b8 d20 (+ dst-off 168) 49 50 32 55 57 50 93 32))
+             ((d22 !u8-vec) (put-b8 d21 (+ dst-off 176) 62 62 10 101 110 100 111 98))
+             ((d23 !u8-vec) (put-b8 d22 (+ dst-off 184) 106 10 120 114 101 102 10 48))
+             ((d24 !u8-vec) (put-b8 d23 (+ dst-off 192) 32 52 10 48 48 48 48 48))
+             ((d25 !u8-vec) (put-b8 d24 (+ dst-off 200) 48 48 48 48 48 32 54 53))
+             ((d26 !u8-vec) (put-b8 d25 (+ dst-off 208) 53 51 53 32 102 13 10 48))
+             ((d27 !u8-vec) (put-b8 d26 (+ dst-off 216) 48 48 48 48 48 48 48 48))
+             ((d28 !u8-vec) (put-b8 d27 (+ dst-off 224) 57 32 48 48 48 48 48 32))
+             ((d29 !u8-vec) (put-b8 d28 (+ dst-off 232) 110 13 10 48 48 48 48 48))
+             ((d30 !u8-vec) (put-b8 d29 (+ dst-off 240) 48 48 48 53 56 32 48 48))
+             ((d31 !u8-vec) (put-b8 d30 (+ dst-off 248) 48 48 48 32 110 13 10 48))
+             ((d32 !u8-vec) (put-b8 d31 (+ dst-off 256) 48 48 48 48 48 48 49 49))
+             ((d33 !u8-vec) (put-b8 d32 (+ dst-off 264) 53 32 48 48 48 48 48 32))
+             ((d34 !u8-vec) (put-b8 d33 (+ dst-off 272) 110 13 10 116 114 97 105 108))
+             ((d35 !u8-vec) (put-b8 d34 (+ dst-off 280) 101 114 10 60 60 32 47 83))
+             ((d36 !u8-vec) (put-b8 d35 (+ dst-off 288) 105 122 101 32 52 32 47 82))
+             ((d37 !u8-vec) (put-b8 d36 (+ dst-off 296) 111 111 116 32 49 32 48 32))
+             ((d38 !u8-vec) (put-b8 d37 (+ dst-off 304) 82 32 62 62 10 115 116 97))
+             ((d39 !u8-vec) (put-b8 d38 (+ dst-off 312) 114 116 120 114 101 102 10 49))
+             ((d40 !u8-vec) (put-b8 d39 (+ dst-off 320) 56 54 10 37 37 69 79 70)))
+        (put-u8 d40 (+ dst-off 328) 10)))))

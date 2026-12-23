@@ -1,0 +1,1201 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated differential/property
+;;; fuzzer for Checked Codec #34 (`lib/pdf_checked.aln`: ISO 32000 PDF 1.0-2.0
+;;; Header, Reverse-Scan %%EOF/startxref, Classic xref Table & Trailer Chain,
+;;; Active-Content Policy & Bomb-Cap Anti-CVE Validator and Minimal PDF 1.4 Encoder).
+;;;
+;;; 1. Runs 500,000 deterministic decorrelated differential & property fuzz iterations
+;;;    using xorshift32 + 32-bit avalanche mixing (`rng-mix`) with a fresh PRNG draw
+;;;    per independent field and `rng-advance` past byte-fill loops across:
+;;;    - Suite 1: pdf-flags-valid?, pdf-has-header? (%PDF-1.0..1.7/%PDF-2.0 + preamble),
+;;;      %%EOF/trailing (-3/-11), 0..9-slot short meta clearing, MAX_FIXNUM caps, pdf-err-msg
+;;;    - Suite 2: startxref (-4), classic xref 20-byte entries (-5), trailer /Size & /Root (-6),
+;;;      /Root object-header anchor (-7)
+;;;    - Suite 3: /Prev incremental & cycle/forward/cap/forbid-incremental (-8),
+;;;      /Encrypt vs /EncryptFoo (-9), all 7 active-content tokens + /JSTest lookalike (-10)
+;;;    - Suite 4: pdf-encode-minimal-size/check/into (-1/-12, 0xAA canaries at non-zero wp,
+;;;      payload byte verification, round-trip across flags 0..15)
+;;;    with explicit branch coverage assertions across all exercised modes.
+;;; 2. Reads bench/verify/pdf_checked/pdf_roots.txt, positive-control checks unmutated
+;;;    PdfCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem`
+;;;    declarations in one single-pass O(lines) scan stopping at `#print axioms `, injects
+;;;    100 strictly non-equivalent exported-API faults into temp copies of lib/pdf_checked.aln,
+;;;    re-extracts PdfCheckedExtracted via build/alien + build/alien-lean, enforces exact
+;;;    result-count == mutant-count across every phase, and asserts Lean rejects the
+;;;    SPECIFIC pinned PUBLIC `theorem` declaration in PdfCheckedProof.lean (23/23 coverage).
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import pdf_checked :as pdf)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/pdf_checked/pdf_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
+(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len st))
+    (if seen acc -1)
+    (let ((c (byte st i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when line is a genuine Lean proof error in proof-file (not linter/unused/missing-module).
+(def- genuine-proof-error-line? ((ln str) (pfx str)) -> bool
+  (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+       (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+       (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0)))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (genuine-proof-error-line? ln pfx)
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; True when Lean diagnostic contains any genuine proof error in proof-file.
+(def- diag-has-proof-error? ((lines (list str)) (pfx str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((genuine-proof-error-line? (car lines) pfx) t)
+    (t (diag-has-proof-error? (cdr lines) pfx))))
+
+;; True when `#print axioms` marks `PdfCheckedProof.<target-thm>` with `sorryAx` (direct dependency failed).
+(def- diag-thm-sorry-loop ((lines (list str)) (hdr str) (in-blk bool)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (cond
+        ((s/starts-with ln hdr)
+         (if (fx>= (string-find ln "sorryAx" 0) 0) t (diag-thm-sorry-loop (cdr lines) hdr t)))
+        (in-blk
+         (cond
+           ((s/starts-with ln "'") nil)
+           ((fx>= (string-find ln "sorryAx" 0) 0) t)
+           (t (diag-thm-sorry-loop (cdr lines) hdr t))))
+        (t (diag-thm-sorry-loop (cdr lines) hdr nil))))))
+
+(def- diag-thm-tainted-sorry? ((lines (list str)) (pfx str) (target-thm str)) -> bool
+  (and (diag-has-proof-error? lines pfx)
+       (diag-thm-sorry-loop lines (cat "'PdfCheckedProof." target-thm "' depends on axioms:") nil)))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated 500,000-Iteration Differential & Property Fuzzer
+;; ============================================================================
+
+;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Full-avalanche 32-bit splitmix bijection (multiplier 0x45d9f3b = 73244475 < 2^27, 61-bit safe).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Advance PRNG state k independent steps (used to skip past byte-fill loops cleanly).
+(def- rng-advance ((st i64) (k i64)) -> i64
+  (if (fx<= k 0) st (rng-advance (rng-step st) (fx- k 1))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (st i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-step st)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (copy-u8 (u8-vec-set dst dp (u8-vec-ref src sp)) (fx+ dp 1) src (fx+ sp 1) (fx- k 1))))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- u8-range-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (u8-range-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- cov-hit ((cov i64) (bit i64)) -> i64
+  (fxor cov (fxshl 1 bit)))
+
+(def- popcount-loop ((x i64) (acc i64)) -> i64
+  (if (fx<= x 0) acc (popcount-loop (fxshr x 1) (fx+ acc (fxand x 1)))))
+
+(def- popcount ((x i64)) -> i64
+  (popcount-loop x 0))
+
+(def- write-2d ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fx+ 48 (fx/ v 10))) (fx+ o 1) (fx+ 48 (fxmod v 10))))
+
+(def- write-3d ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (let* ((d0 (fx/ v 100)) (rem (fxmod v 100)) (d1 (fx/ rem 10)) (d2 (fxmod rem 10)))
+    (u8-vec-set (u8-vec-set (u8-vec-set b o (fx+ 48 d0)) (fx+ o 1) (fx+ 48 d1)) (fx+ o 2) (fx+ 48 d2))))
+
+(def- str->u8-loop ((st str) (v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (str->u8-loop st (u8-vec-set v i (byte st i)) (fx+ i 1) n)))
+
+(def- str->u8 ((st str)) -> !u8-vec
+  (let* ((n (len st)) ((v !u8-vec) (u8-vec-make n 0)))
+    (str->u8-loop st v 0 n)))
+
+(def- write-str-at-loop ((b !u8-vec) (o i64) (st str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) b (write-str-at-loop (u8-vec-set b (fx+ o i) (byte st i)) o st (fx+ i 1) n)))
+
+(def- write-str-at ((b !u8-vec) (o i64) (st str)) -> !u8-vec
+  (write-str-at-loop b o st 0 (len st)))
+
+;; Build 2-section /Prev incremental update PDF template (220 bytes, x1=45, x2=128).
+;; Offset 194..197 holds "045" (3-digit /Prev value).
+(def- make-prev-template () -> !u8-vec
+  (let* ((p1 "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+         (xr1 "xref\n0 2\n0000000000 65535 f\r\n0000000009 00000 n\r\ntrailer\n<< /Size 2 /Root 1 0 R >>\n")
+         (xr2 "xref\n0 1\n0000000000 65535 f\r\ntrailer\n<< /Size 2 /Root 1 0 R /Prev 045 >>\nstartxref\n128\n%%EOF\n"))
+    (str->u8 (cat p1 xr1 xr2))))
+
+;; Build 1-object PDF template with 16-byte patchable token slot inside obj 1 at offset 35..51.
+(def- make-active-template () -> !u8-vec
+  (let* ((p1 "%PDF-1.4\n1 0 obj\n<< /Type /Catalog                 >>\nendobj\n")
+         (xr "xref\n0 2\n0000000000 65535 f\r\n0000000009 00000 n\r\ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n61\n%%EOF\n"))
+    (str->u8 (cat p1 xr))))
+
+;; Build 1-object PDF template with /Encrypt or /EncryptFoo in trailer.
+(def- make-encrypt-template ((lookalike bool)) -> !u8-vec
+  (let* ((p1 "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+         (ek (if lookalike "/EncryptFoo 1 0 R" "/Encrypt 1 0 R"))
+         (xr (cat "xref\n0 2\n0000000000 65535 f\r\n0000000009 00000 n\r\ntrailer\n<< /Size 2 /Root 1 0 R " ek " >>\nstartxref\n45\n%%EOF\n")))
+    (str->u8 (cat p1 xr))))
+
+(def- fuzz-hdr-valid-step ((s3 i64) (min-base &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> (values bool i64)
+  (let* ((s4 (rng-step s3))
+         (s5 (rng-step s4))
+         (s6 (rng-step s5))
+         (ver (fxmod (rng-mix s4) 9))
+         (pre (fxmod (rng-mix s5) 9))
+         (tws (fxmod (rng-mix s6) 4))
+         (maj (if (fx= ver 8) 50 49))
+         (min (if (fx= ver 8) 48 (fx+ 48 ver)))
+         ((b0 !u8-vec) (fill-u8 buf 0 pre 88))
+         ((b1 !u8-vec) (copy-u8 b0 pre min-base 0 329))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 (fx+ pre 5) maj) (fx+ pre 7) min))
+         ;; Adjust file-relative offsets for preamble length `pre` (0..8)
+         ((b2a !u8-vec) (write-2d b2 (fx+ pre 223) (fx+ 9 pre)))
+         ((b2b !u8-vec) (write-2d b2a (fx+ pre 243) (fx+ 58 pre)))
+         ((b2c !u8-vec) (write-3d b2b (fx+ pre 262) (fx+ 115 pre)))
+         ((b2d !u8-vec) (write-3d b2c (fx+ pre 319) (fx+ 186 pre)))
+         ((b3 !u8-vec) (fill-u8 b2d (fx+ pre 329) tws 32))
+         (tot (fx+ (fx+ pre 329) tws))
+         ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+         ((m1 !i64-vec) (pdf/pdf-validate-into b3 0 tot 1 100 4 4096 m0))
+         (ok (and (equal (pdf/pdf-has-header? b3 pre tot) t)
+                  (fx= (pdf/pdf-meta-rc m1) tot)
+                  (fx= (i64-vec-ref m1 1) (fx- maj 48))
+                  (fx= (i64-vec-ref m1 2) (fx- min 48))
+                  (fx= (i64-vec-ref m1 3) pre)
+                  (fx= (i64-vec-ref m1 4) (fx+ 186 pre)))))
+    (values ok s6)))
+
+;; Suite 1: flags, header versions/preamble, %%EOF/trailing (-3/-11), 0..9 short meta, MAX_FIXNUM caps, err-msg.
+(def- fuzz-hdr-eof-short-loop ((rem i64) (st i64) (min-base &u8-vec) (buf !u8-vec)
+                               (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (fl-raw (fx- (fxmod (rng-mix s1) 24) 4))
+           (mode (fxmod (rng-mix s2) 6))
+           (ec (fx- (fxmod (rng-mix s3) 16) 13)))
+      (cond
+        ((or (not (equal (pdf/pdf-flags-valid? fl-raw) (and (fx>= fl-raw 0) (fx<= fl-raw 15))))
+             (fx= (len (pdf/pdf-err-msg ec)) 0))
+         (values 1 s3 cov))
+        ((fx= mode 0)
+         ;; Valid %PDF-1.0..1.7 or %PDF-2.0 with optional preamble (0..8 B) and trailing ws under flags=1
+         (bind ((ok bool) (s6 i64)) (fuzz-hdr-valid-step s3 min-base (u8-vec-make 360 0) (pdf/pdf-meta-new))
+           (if ok
+             (fuzz-hdr-eof-short-loop (fx- rem 1) s6 min-base buf meta (cov-hit cov 0))
+             (values 2 s6 cov))))
+        ((fx= mode 1)
+         ;; Invalid header version (%PDF-1.8 / %PDF-2.1) or preamble without FLAG 1 -> -2
+         (let* ((s4 (rng-step s3))
+                (subm (fxmod (rng-mix s4) 3))
+                ((b0 !u8-vec) (copy-u8 buf 0 min-base 0 329))
+                ((b1 !u8-vec) (cond
+                                ((fx= subm 0) (u8-vec-set b0 7 56))
+                                ((fx= subm 1) (u8-vec-set (u8-vec-set b0 5 50) 7 49))
+                                (t (copy-u8 (u8-vec-set b0 0 88) 1 min-base 0 329))))
+                (tot (if (fx= subm 2) 330 329))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 888))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 tot 0 100 4 4096 m0)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-hdr-eof-short-loop (fx- rem 1) s4 min-base b1 m1 (cov-hit cov 1))
+             (values 3 s4 cov))))
+        ((fx= mode 2)
+         ;; Missing %%EOF -> -3
+         (let* ((s4 (rng-step s3))
+                (corrupt-off (fx+ 323 (fxmod (rng-mix s4) 5)))
+                ((b0 !u8-vec) (copy-u8 buf 0 min-base 0 329))
+                ((b1 !u8-vec) (u8-vec-set b0 corrupt-off 88))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 329 0 100 4 4096 m0)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-hdr-eof-short-loop (fx- rem 1) s4 min-base b1 m1 (cov-hit cov 2))
+             (values 4 s4 cov))))
+        ((fx= mode 3)
+         ;; Unexpected trailing bytes after %%EOF without FLAG 1 -> -11
+         (let* ((s4 (rng-step s3))
+                (extra (fx+ 1 (fxmod (rng-mix s4) 4)))
+                ((b0 !u8-vec) (copy-u8 buf 0 min-base 0 329))
+                ((b1 !u8-vec) (fill-u8 b0 329 extra 32))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 666))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 (fx+ 329 extra) 0 100 4 4096 m0)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))
+             (fuzz-hdr-eof-short-loop (fx- rem 1) s4 min-base b1 m1 (cov-hit cov 3))
+             (values 5 s4 cov))))
+        ((fx= mode 4)
+         ;; 0..9-slot short meta clearing hygiene
+         (let* ((s4 (rng-step s3))
+                (sk (fxmod (rng-mix s4) 10))
+                ((sm0 !i64-vec) (i64-vec-make sk 77))
+                ((sm1 !i64-vec) (pdf/pdf-validate-into min-base 0 329 0 100 4 4096 sm0)))
+           (if (and (fx= (i64-vec-len sm1) sk) (fx= (pdf/pdf-meta-rc sm1) -1) (all-i64-eq? sm1 0 sk -1))
+             (fuzz-hdr-eof-short-loop (fx- rem 1) s4 min-base buf meta (cov-hit cov 4))
+             (values 6 s4 cov))))
+        (t
+         ;; MAX_FIXNUM & out-of-range cap checks -> -1 or ok
+         (let* ((s4 (rng-step s3))
+                (csub (fxmod (rng-mix s4) 4))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (cond
+                                 ((fx= csub 0) (pdf/pdf-validate-into min-base 0 329 0 1000000 64 1152921504606846975 m0))
+                                 ((fx= csub 1) (pdf/pdf-validate-into min-base 0 329 0 1000001 4 4096 m0))
+                                 ((fx= csub 2) (pdf/pdf-validate-into min-base 0 329 0 100 65 4096 m0))
+                                 (t (pdf/pdf-validate-into min-base 0 329 0 100 4 -1 m0))))
+                (exp (if (fx= csub 0) 329 -1)))
+           (if (fx= (pdf/pdf-meta-rc m1) exp)
+             (fuzz-hdr-eof-short-loop (fx- rem 1) s4 min-base buf m1 (cov-hit cov 5))
+             (values 7 s4 cov))))))))
+
+;; Suite 2: startxref (-4), classic xref 20-byte entries (-5), trailer /Size & /Root (-6), /Root anchor (-7).
+(def- fuzz-xref-trailer-root-loop ((rem i64) (st i64) (min-base &u8-vec) (buf !u8-vec)
+                                   (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 4))
+           ((b0 !u8-vec) (copy-u8 buf 0 min-base 0 329))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 444)))
+      (cond
+        ((fx= mode 0)
+         ;; startxref corruption or OOB offset -> -4
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 3))
+                ((b1 !u8-vec) (cond
+                                ((fx= subm 0) (u8-vec-set b0 310 88))
+                                ((fx= subm 1) (u8-vec-set b0 319 57))
+                                (t (u8-vec-set (u8-vec-set (u8-vec-set b0 319 48) 320 48) 321 56))))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 329 0 100 4 4096 m0)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-xref-trailer-root-loop (fx- rem 1) s2 min-base b1 m1 (cov-hit cov 6))
+             (values 8 s2 cov))))
+        ((fx= mode 1)
+         ;; classic xref header or 20-byte entry corruption -> -5
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 5))
+                ((b1 !u8-vec) (cond
+                                ((fx= subm 0) (u8-vec-set b0 186 88))
+                                ((fx= subm 1) (u8-vec-set b0 205 95))
+                                ((fx= subm 2) (u8-vec-set b0 211 95))
+                                ((fx= subm 3) (u8-vec-set b0 232 120))
+                                (t (u8-vec-set b0 224 56))))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 329 0 100 4 4096 m0)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-xref-trailer-root-loop (fx- rem 1) s2 min-base b1 m1 (cov-hit cov 7))
+             (values 9 s2 cov))))
+        ((fx= mode 2)
+         ;; trailer dict /Size mismatch or bad /Root indirect ref -> -6
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 4))
+                ((b1 !u8-vec) (cond
+                                ((fx= subm 0) (u8-vec-set b0 283 32))
+                                ((fx= subm 1) (u8-vec-set b0 292 53))
+                                ((fx= subm 2) (u8-vec-set b0 300 48))
+                                (t (u8-vec-set b0 300 52))))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 329 0 100 4 4096 m0)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-xref-trailer-root-loop (fx- rem 1) s2 min-base b1 m1 (cov-hit cov 8))
+             (values 10 s2 cov))))
+        (t
+         ;; /Root free entry or object header mismatch -> -7
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 3))
+                ((b1 !u8-vec) (cond
+                                ((fx= subm 0) (u8-vec-set b0 232 102))
+                                ((fx= subm 1) (u8-vec-set b0 9 57))
+                                (t (u8-vec-set b0 13 88))))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 329 0 100 4 4096 m0)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-xref-trailer-root-loop (fx- rem 1) s2 min-base b1 m1 (cov-hit cov 9))
+             (values 11 s2 cov))))))))
+
+;; Patch one of the 9 active tokens (plus #XX /J#53) or safe /JSTest into active-base at offset 35..51.
+(def- patch-active-tok ((b !u8-vec) (idx i64)) -> !u8-vec
+  (let ((tok (case idx
+               (0 "/JavaScript    ")
+               (1 "/JS            ")
+               (2 "/Launch        ")
+               (3 "/OpenAction    ")
+               (4 "/AA            ")
+               (5 "/SubmitForm    ")
+               (6 "/ImportData    ")
+               (7 "/RichMedia     ")
+               (8 "/EmbeddedFile  ")
+               (9 "/J#53          ")
+               (else "/JSTest        "))))
+    (write-str-at b 35 tok)))
+
+;; Suite 3: /Prev incremental & cycle attacks (-8), /Encrypt vs /EncryptFoo (-9), active tokens (-10).
+(def- fuzz-prev-encrypt-active-loop ((rem i64) (st i64) (prev-base &u8-vec) (enc-base &u8-vec)
+                                     (encf-base &u8-vec) (act-base &u8-vec) (buf !u8-vec)
+                                     (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 333)))
+      (cond
+        ((fx= mode 0)
+         ;; /Prev incremental update valid vs FORBID-INCREMENTAL / cap / cycle / forward / < 9 (-8)
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 5))
+                (plen (u8-vec-len prev-base))
+                ((b0 !u8-vec) (copy-u8 buf 0 prev-base 0 plen))
+                ((b1 !u8-vec) (cond
+                                ((fx= subm 3) (write-str-at b0 194 "128"))
+                                ((fx= subm 4) (write-str-at b0 194 "008"))
+                                (t b0)))
+                (fl (if (fx= subm 1) 8 0))
+                (ms (if (fx= subm 2) 1 4))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b1 0 plen fl 100 ms 4096 m0))
+                (exp (if (fx= subm 0) plen -8)))
+           (if (and (fx= (pdf/pdf-meta-rc m1) exp)
+                    (if (fx< exp 0) (all-i64-eq? m1 1 10 -1) (fx= (i64-vec-ref m1 5) 2)))
+             (fuzz-prev-encrypt-active-loop (fx- rem 1) s2 prev-base enc-base encf-base act-base b1 m1 (cov-hit cov 10))
+             (values 12 s2 cov))))
+        ((fx= mode 1)
+         ;; /Encrypt forbidden with FLAG 2 (-9), allowed without FLAG 2, /EncryptFoo always allowed
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (lookalike (fx= (fxand (rng-mix s2) 1) 1))
+                (fl (if (fx= (fxand (rng-mix s3) 1) 1) 2 0))
+                (elen (if lookalike (u8-vec-len encf-base) (u8-vec-len enc-base)))
+                ((m1 !i64-vec) (if lookalike
+                                 (pdf/pdf-validate-into encf-base 0 elen fl 100 4 4096 m0)
+                                 (pdf/pdf-validate-into enc-base 0 elen fl 100 4 4096 m0)))
+                (exp (if (and (not lookalike) (fx= fl 2)) -9 elen)))
+           (if (fx= (pdf/pdf-meta-rc m1) exp)
+             (fuzz-prev-encrypt-active-loop (fx- rem 1) s3 prev-base enc-base encf-base act-base buf m1 (cov-hit cov 11))
+             (values 13 s3 cov))))
+        (t
+         ;; All 9 active-content tokens + #XX /J#53 (-10 with FLAG 4) + /JSTest lookalike (accepted)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (tidx (fxmod (rng-mix s2) 11))
+                (fl (if (fx= (fxand (rng-mix s3) 1) 1) 4 0))
+                (alen (u8-vec-len act-base))
+                ((b0 !u8-vec) (patch-active-tok (copy-u8 buf 0 act-base 0 alen) tidx))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b0 0 alen fl 100 4 4096 m0))
+                (exp (if (and (fx< tidx 10) (fx= fl 4)) -10 alen)))
+           (if (fx= (pdf/pdf-meta-rc m1) exp)
+             (fuzz-prev-encrypt-active-loop (fx- rem 1) s3 prev-base enc-base encf-base act-base b0 m1 (cov-hit cov 12))
+             (values 14 s3 cov))))))))
+
+;; Suite 4: encoder (-1, -12, 0xAA canary at non-zero wp, payload byte check, flags 0..15 round-trip).
+(def- fuzz-encoder-loop ((rem i64) (st i64) (min-base &u8-vec) (big !u8-vec) (small !u8-vec)
+                         (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (mode (fxmod (rng-mix s1) 3))
+           (wp (fxmod (rng-mix s2) 32))
+           (fl (fxmod (rng-mix s3) 16)))
+      (cond
+        ((not (fx= (pdf/pdf-encode-minimal-size) 329)) (values 15 s3 cov))
+        ((fx= mode 0)
+         ;; Valid encode at non-zero wp over 0xAA-filled buffer + payload byte check + round-trip
+         (let* ((s4 (rng-step s3))
+                (pref-n (fxmod (rng-mix s4) 8))
+                ((b0 !u8-vec) (fill-u8 big 0 384 170))
+                ((b1 !u8-vec) (fill-rand-u8 b0 0 pref-n s4))
+                (s5 (rng-advance s4 pref-n))
+                ((b2 !u8-vec) (fill-u8 b1 0 wp 170))
+                ((b3 !u8-vec) (pdf/pdf-encode-minimal-into b2 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 222))
+                ((m1 !i64-vec) (pdf/pdf-validate-into b3 wp (fx+ wp 329) fl 100 4 4096 m0))
+                (ok (and (fx= (pdf/pdf-encode-minimal-check 384 wp) 329)
+                         (all-u8-eq? b3 0 wp 170)
+                         (all-u8-eq? b3 (fx+ wp 329) 384 170)
+                         (u8-range-eq? b3 wp min-base 0 329)
+                         (fx= (pdf/pdf-meta-rc m1) 329)
+                         (fx= (i64-vec-ref m1 9) fl)
+                         (fx= (pdf/pdf-validate b3 wp (fx+ wp 329) fl 100 4 4096) 329)
+                         (pdf/pdf-valid? b3 wp (fx+ wp 329) fl 100 4 4096))))
+           (if ok
+             (fuzz-encoder-loop (fx- rem 1) s5 min-base b3 small m1 (cov-hit cov 13))
+             (values 16 s5 cov))))
+        ((fx= mode 1)
+         ;; Undersized buffer (-12) leaves 0xAA canary completely untouched
+         (let* ((s4 (rng-step s3))
+                (off (fxmod (rng-mix s4) 329))
+                ((s0 !u8-vec) (fill-u8 small 0 328 170))
+                ((s1b !u8-vec) (pdf/pdf-encode-minimal-into s0 off)))
+           (if (and (fx= (pdf/pdf-encode-minimal-check 328 off) -12) (all-u8-eq? s1b 0 328 170))
+             (fuzz-encoder-loop (fx- rem 1) s4 min-base big s1b meta (cov-hit cov 14))
+             (values 17 s4 cov))))
+        (t
+         ;; Bad offset (-1) leaves 0xAA canary completely untouched
+         (let* ((s4 (rng-step s3))
+                (bad-off (if (fx= (fxand (rng-mix s4) 1) 0) -1 385))
+                ((b0 !u8-vec) (fill-u8 big 0 384 170))
+                ((b1 !u8-vec) (pdf/pdf-encode-minimal-into b0 bad-off)))
+           (if (and (fx= (pdf/pdf-encode-minimal-check 384 bad-off) -1) (all-u8-eq? b1 0 384 170))
+             (fuzz-encoder-loop (fx- rem 1) s4 min-base b1 small meta (cov-hit cov 15))
+             (values 18 s4 cov))))))))
+
+;; Run all 4 decorrelated fuzz suites totaling `total-iters` iterations with branch coverage assertions.
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 4))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 3)))
+         ((min-base !u8-vec) (pdf/pdf-encode-minimal-into (u8-vec-make 329 0) 0))
+         ((prev-base !u8-vec) (make-prev-template))
+         ((enc-base !u8-vec) (make-encrypt-template nil))
+         ((encf-base !u8-vec) (make-encrypt-template t))
+         ((act-base !u8-vec) (make-active-template)))
+    (bind ((e1 i64) (s1 i64) (c1 i64))
+      (fuzz-hdr-eof-short-loop per 314159265 min-base (u8-vec-make 360 0) (pdf/pdf-meta-new) 0)
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] pdf fuzz suite 1 (hdr/eof/short/caps) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64) (c2 i64))
+          (fuzz-xref-trailer-root-loop per s1 min-base (u8-vec-make 360 0) (pdf/pdf-meta-new) c1)
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] pdf fuzz suite 2 (sxref/xref/trailer/root) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64) (c3 i64))
+              (fuzz-prev-encrypt-active-loop per s2 prev-base enc-base encf-base act-base
+                                             (u8-vec-make 360 0) (pdf/pdf-meta-new) c2)
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] pdf fuzz suite 3 (prev/encrypt/active) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64) (c4 i64))
+                  (fuzz-encoder-loop rem-last s3 min-base (u8-vec-make 384 170) (u8-vec-make 328 170)
+                                     (pdf/pdf-meta-new) c3)
+                  (cond
+                    ((not (fx= e4 0))
+                     (progn (print-err (cat "[FAIL] pdf fuzz suite 4 (encoder) violation code=" (str e4))) 1))
+                    ((and (fx>= total-iters 1000) (not (fx= c4 65535)))
+                     (progn (print-err (cat "[FAIL] pdf fuzzer: missing scenario bucket coverage mask=" (str c4))) 1))
+                    (t
+                     (let ((hits (popcount c4)))
+                       (progn
+                         (print (cat "[PASS] pdf decorrelated differential/property fuzzer: " (str total-iters)
+                                     " iterations, 0 violations, " (str hits)
+                                     "/16 scenario buckets covered (seed_out=" (str s4) ")"))
+                         0)))))))))))))
+
+;; ============================================================================
+;; 3. 100 Strictly Non-Equivalent Exported-API Mutants (All 23/23 Public Theorems)
+;; ============================================================================
+
+;; Catalog A: Flags, Bounds, Header, Meta & Bad-Args (29 mutants: M01..M29).
+(def- pdf-mutants-flags-hdr-meta-args () -> (list (list str))
+  (list
+    (list "M01_flags_allow_neg1" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(and (>= flags 0) (<= flags 15))"
+          "(and (>= flags -1) (<= flags 15))")
+    (list "M02_flags_allow_16" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(and (>= flags 0) (<= flags 15))"
+          "(and (>= flags 0) (<= flags 16))")
+    (list "M03_bounds_pos_neg1" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+          "(and (>= n 0) (>= pos -1) (<= pos end) (<= end n))")
+    (list "M04_bounds_pos_over_end" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+          "(and (>= n 0) (>= pos 0) (<= pos (+ end 1)) (<= end n))")
+    (list "M05_bounds_end_over_n" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end (+ n 1)))")
+    (list "M06_flag_bit1_broken" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(1 (= (mod flags 2) 1))"
+          "(1 (= (mod flags 2) 2))")
+    (list "M07_flag_bit2_broken" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(2 (= (mod (/ flags 2) 2) 1))"
+          "(2 (= (mod (/ flags 2) 2) 2))")
+    (list "M08_flag_bit4_broken" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(4 (= (mod (/ flags 4) 2) 1))"
+          "(4 (= (mod (/ flags 4) 2) 2))")
+    (list "M09_flag_bit8_broken" "pdf_checked.aln" "pdf_flags_valid_and_flag_bits_universal"
+          "(8 (= (mod (/ flags 8) 2) 1))"
+          "(8 (= (mod (/ flags 8) 2) 2))")
+    (list "M10_hdr_len_min_8" "pdf_checked.aln" "pdf_has_header_iff_universal"
+          "(if (< (- end p) 9)"
+          "(if (< (- end p) 8)")
+    (list "M11_hdr_magic_pct" "pdf_checked.aln" "pdf_has_header_iff_universal"
+          "(match-b5? buf p lim 37 80 68 70 45)"
+          "(match-b5? buf p lim 36 80 68 70 45)")
+    (list "M12_hdr_dot_dash" "pdf_checked.aln" "pdf_has_header_iff_universal"
+          "(= (get-u8 buf (+ p 6)) 46)"
+          "(= (get-u8 buf (+ p 6)) 45)")
+    (list "M13_hdr_minor_18" "pdf_checked.aln" "pdf_has_header_iff_universal"
+          "(and (= maj 49) (>= min 48) (<= min 55))"
+          "(and (= maj 49) (>= min 48) (<= min 56))")
+    (list "M14_hdr_major2_21" "pdf_checked.aln" "pdf_has_header_iff_universal"
+          "(and (= maj 50) (= min 48))"
+          "(and (= maj 50) (>= min 48) (<= min 49))")
+    (list "M15_hdr_eol_space" "pdf_checked.aln" "pdf_has_header_iff_universal"
+          "(or (= eol 10) (= eol 13))"
+          "(or (= eol 10) (= eol 13) (= eol 32))")
+    (list "M16_meta_new_len_9" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 9 -1)")
+    (list "M17_meta_new_init_0" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 10 0)")
+    (list "M18_meta_rc_short_0" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (list "M19_meta_rc_thresh_9" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
+    (list "M20_clear_short_skip0" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(if (<= rem 0) meta (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1)))"
+          "(if (<= rem 1) meta (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1)))")
+    (list "M21_meta_fail_slot1_0" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (list "M22_meta_fail_slot5_0" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err -1 -1 -1 -1 -1 0 -1 -1 -1)")
+    (list "M23_meta_fail_slot9_0" "pdf_checked.aln" "pdf_clear_short_meta_and_meta_fail_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")
+    (list "M24_val_short_meta_9" "pdf_checked.aln" "pdf_validate_bad_args_rc_neg1_universal"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((< (i64-vec-len meta) 9) (clear-short-meta meta))")
+    (list "M25_val_mo_allow_0" "pdf_checked.aln" "pdf_validate_bad_args_rc_neg1_universal"
+          "(< max-objects 1) (> max-objects 1000000)"
+          "(< max-objects 0) (> max-objects 1000000)")
+    (list "M26_val_mo_over_1m" "pdf_checked.aln" "pdf_validate_bad_args_rc_neg1_universal"
+          "(< max-objects 1) (> max-objects 1000000)"
+          "(< max-objects 1) (> max-objects 1000001)")
+    (list "M27_val_ms_allow_0" "pdf_checked.aln" "pdf_validate_bad_args_rc_neg1_universal"
+          "(< max-xref-sections 1) (> max-xref-sections 64)"
+          "(< max-xref-sections 0) (> max-xref-sections 64)")
+    (list "M28_val_ms_allow_65" "pdf_checked.aln" "pdf_validate_bad_args_rc_neg1_universal"
+          "(< max-xref-sections 1) (> max-xref-sections 64)"
+          "(< max-xref-sections 1) (> max-xref-sections 65)")
+    (list "M29_val_mb_allow_neg1" "pdf_checked.aln" "pdf_validate_bad_args_rc_neg1_universal"
+          "(< max-bytes 0))"
+          "(< max-bytes -1))")))
+
+;; Catalog B: Size/Header, EOF/Trailing, startxref, xref, Trailer & Root (24 mutants: M30..M53).
+(def- pdf-mutants-eof-xref-trailer-root () -> (list (list str))
+  (list
+    (list "M30_val_avail_min_63" "pdf_checked.aln" "pdf_validate_header_and_size_rc_neg2_universal"
+          "(if (or (< avail 64) (> avail max-bytes))"
+          "(if (or (< avail 63) (> avail max-bytes))")
+    (list "M31_val_max_bytes_off1" "pdf_checked.aln" "pdf_validate_header_and_size_rc_neg2_universal"
+          "(if (or (< avail 64) (> avail max-bytes))"
+          "(if (or (< avail 64) (> avail (+ max-bytes 1)))")
+    (list "M32_val_avail_err_neg1" "pdf_checked.aln" "pdf_validate_header_and_size_rc_neg2_universal"
+          "(if (or (< avail 64) (> avail max-bytes))\n           (meta-fail meta -2)"
+          "(if (or (< avail 64) (> avail max-bytes))\n           (meta-fail meta -1)")
+    (list "M33_val_hdr_err_neg3" "pdf_checked.aln" "pdf_validate_header_and_size_rc_neg2_universal"
+          "(if (< hdr-abs 0)\n               (meta-fail meta -2)"
+          "(if (< hdr-abs 0)\n               (meta-fail meta -3)")
+    (list "M34_val_eof_err_neg4" "pdf_checked.aln" "pdf_validate_eof_and_trailing_rc_neg3_neg11_universal"
+          "((< eof-abs 0) (meta-fail meta -3))"
+          "((< eof-abs 0) (meta-fail meta -4))")
+    (list "M35_val_trail_err_neg3" "pdf_checked.aln" "pdf_validate_eof_and_trailing_rc_neg3_neg11_universal"
+          "((not (trailing-ok? buf (+ eof-abs 5) end allow-pt)) (meta-fail meta -11))"
+          "((not (trailing-ok? buf (+ eof-abs 5) end allow-pt)) (meta-fail meta -3))")
+    (list "M36_trail_1b_space" "pdf_checked.aln" "pdf_validate_eof_and_trailing_rc_neg3_neg11_universal"
+          "((= tail 1) (let ((b0 (get-u8 buf after-eof))) (or (= b0 10) (= b0 13))))"
+          "((= tail 1) (let ((b0 (get-u8 buf after-eof))) (or (= b0 10) (= b0 13) (= b0 32))))")
+    (list "M37_trail_2b_lflf" "pdf_checked.aln" "pdf_validate_eof_and_trailing_rc_neg3_neg11_universal"
+          "((= tail 2) (and (= (get-u8 buf after-eof) 13) (= (get-u8 buf (+ after-eof 1)) 10)))"
+          "((= tail 2) (and (or (= (get-u8 buf after-eof) 13) (= (get-u8 buf after-eof) 10)) (= (get-u8 buf (+ after-eof 1)) 10)))")
+    (list "M38_trail_3b_allow" "pdf_checked.aln" "pdf_validate_eof_and_trailing_rc_neg3_neg11_universal"
+          "((= tail 2) (and (= (get-u8 buf after-eof) 13) (= (get-u8 buf (+ after-eof 1)) 10)))\n        (t nil))))"
+          "((= tail 2) (and (= (get-u8 buf after-eof) 13) (= (get-u8 buf (+ after-eof 1)) 10)))\n        ((= tail 3) t)\n        (t nil))))")
+    (list "M39_val_sxref_err_neg5" "pdf_checked.aln" "pdf_validate_startxref_rc_neg4_universal"
+          "(if (< sxref 0)\n                        (meta-fail meta -4)"
+          "(if (< sxref 0)\n                        (meta-fail meta -5)")
+    (list "M40_val_sxref_err_neg3" "pdf_checked.aln" "pdf_validate_startxref_rc_neg4_universal"
+          "(if (< sxref 0)\n                        (meta-fail meta -4)"
+          "(if (< sxref 0)\n                        (meta-fail meta -3)")
+    (list "M41_xref_sp10_ignore" "pdf_checked.aln" "pdf_xref_entry_and_table_rc_neg5_universal"
+          "(= (get-u8 buf (+ ep 10)) 32)"
+          "t")
+    (list "M42_xref_sp16_ignore" "pdf_checked.aln" "pdf_xref_entry_and_table_rc_neg5_universal"
+          "(= (get-u8 buf (+ ep 16)) 32)"
+          "t")
+    (list "M43_xref_typ_allow_x" "pdf_checked.aln" "pdf_xref_entry_and_table_rc_neg5_universal"
+          "(or (= typ 102) (= typ 110))"
+          "(or (= typ 102) (= typ 110) (= typ 120))")
+    (list "M44_xref_off_min_8" "pdf_checked.aln" "pdf_xref_entry_and_table_rc_neg5_universal"
+          "(and (>= off min-off) (< off cur-xref-rel))"
+          "(and (>= off (- min-off 1)) (< off cur-xref-rel))")
+    (list "M45_xref_off_le_cur" "pdf_checked.aln" "pdf_xref_entry_and_table_rc_neg5_universal"
+          "(and (>= off min-off) (< off cur-xref-rel))"
+          "(and (>= off min-off) (<= off cur-xref-rel))")
+    (list "M46_xref_hdr_err_neg6" "pdf_checked.aln" "pdf_xref_entry_and_table_rc_neg5_universal"
+          "((< subs-start 0) -5)"
+          "((< subs-start 0) -6)")
+    (list "M47_iref_allow_n0" "pdf_checked.aln" "pdf_trailer_dict_size_root_rc_neg6_universal"
+          "(if (and (>= n 1) (< n size) (> p1 (+ p0 d1)) (>= g 0) (<= g 65535)"
+          "(if (and (>= n 0) (< n size) (> p1 (+ p0 d1)) (>= g 0) (<= g 65535)")
+    (list "M48_iref_allow_n_eq_size" "pdf_checked.aln" "pdf_trailer_dict_size_root_rc_neg6_universal"
+          "(if (and (>= n 1) (< n size) (> p1 (+ p0 d1)) (>= g 0) (<= g 65535)"
+          "(if (and (>= n 1) (<= n size) (> p1 (+ p0 d1)) (>= g 0) (<= g 65535)")
+    (list "M49_trailer_dend_err_neg5" "pdf_checked.aln" "pdf_trailer_dict_size_root_rc_neg6_universal"
+          "(if (< dend 0)\n            (meta-fail meta -6)"
+          "(if (< dend 0)\n            (meta-fail meta -5)")
+    (list "M50_trailer_dend_err_neg7" "pdf_checked.aln" "pdf_trailer_dict_size_root_rc_neg6_universal"
+          "(if (< dend 0)\n            (meta-fail meta -6)"
+          "(if (< dend 0)\n            (meta-fail meta -7)")
+    (list "M51_root_roff_err_neg6" "pdf_checked.aln" "pdf_root_anchor_rc_neg7_universal"
+          "((< roff 0) (meta-fail meta -7))"
+          "((< roff 0) (meta-fail meta -6))")
+    (list "M52_root_hdr_err_neg6" "pdf_checked.aln" "pdf_root_anchor_rc_neg7_universal"
+          "((not (check-obj-header? buf (+ pos roff) eof-abs rn rg)) (meta-fail meta -7))"
+          "((not (check-obj-header? buf (+ pos roff) eof-abs rn rg)) (meta-fail meta -6))")
+    (list "M53_root_hdr_err_neg5" "pdf_checked.aln" "pdf_root_anchor_rc_neg7_universal"
+          "((not (check-obj-header? buf (+ pos roff) eof-abs rn rg)) (meta-fail meta -7))"
+          "((not (check-obj-header? buf (+ pos roff) eof-abs rn rg)) (meta-fail meta -5))")))
+
+;; Catalog C: /Prev, /Encrypt, Active-Content & Success Slots (23 mutants: M54..M76).
+(def- pdf-mutants-prev-encrypt-active-slots () -> (list (list str))
+  (list
+    (list "M54_prev_forbid_err_neg9" "pdf_checked.aln" "pdf_prev_incremental_chain_rc_neg8_universal"
+          "((flag-set? flags 8) (meta-fail meta -8))"
+          "((flag-set? flags 8) (meta-fail meta -9))")
+    (list "M55_prev_off_min_8" "pdf_checked.aln" "pdf_prev_incremental_chain_rc_neg8_universal"
+          "((or (< prev-off min-off) (>= prev-off cur-xref-rel)) (meta-fail meta -8))"
+          "((or (< prev-off (- min-off 1)) (>= prev-off cur-xref-rel)) (meta-fail meta -8))")
+    (list "M56_prev_max_secs_err_neg6" "pdf_checked.aln" "pdf_prev_incremental_chain_rc_neg8_universal"
+          "((>= (+ sec 1) max-secs) (meta-fail meta -8))"
+          "((>= (+ sec 1) max-secs) (meta-fail meta -6))")
+    (list "M57_prev_forbid_err_neg10" "pdf_checked.aln" "pdf_prev_incremental_chain_rc_neg8_universal"
+          "((flag-set? flags 8) (meta-fail meta -8))"
+          "((flag-set? flags 8) (meta-fail meta -10))")
+    (list "M58_prev_off_err_neg5" "pdf_checked.aln" "pdf_prev_incremental_chain_rc_neg8_universal"
+          "((or (< prev-off min-off) (>= prev-off cur-xref-rel)) (meta-fail meta -8))"
+          "((or (< prev-off min-off) (>= prev-off cur-xref-rel)) (meta-fail meta -5))")
+    (list "M59_dict_key_no_sep" "pdf_checked.aln" "pdf_encrypt_policy_rc_neg9_universal"
+          "(if (<= rem 0)\n      (sep-at-or-end? buf p lim)"
+          "(if (<= rem 0)\n      t")
+    (list "M60_encrypt_err_neg10" "pdf_checked.aln" "pdf_encrypt_policy_rc_neg9_universal"
+          "((and (flag-set? flags 2) (or (>= enc-pos 0) (= enc-pos -3))) (meta-fail meta -9))"
+          "((and (flag-set? flags 2) (or (>= enc-pos 0) (= enc-pos -3))) (meta-fail meta -10))")
+    (list "M61_encrypt_err_neg6" "pdf_checked.aln" "pdf_encrypt_policy_rc_neg9_universal"
+          "((and (flag-set? flags 2) (or (>= enc-pos 0) (= enc-pos -3))) (meta-fail meta -9))"
+          "((and (flag-set? flags 2) (or (>= enc-pos 0) (= enc-pos -3))) (meta-fail meta -6))")
+    (list "M62_active_err_neg9" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "((and (flag-set? flags 4) (scan-active buf hdr-abs (+ pos avail)))\n       (meta-fail meta -10))"
+          "((and (flag-set? flags 4) (scan-active buf hdr-abs (+ pos avail)))\n       (meta-fail meta -9))")
+    (list "M63_active_miss_javascript" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(10 (case idx (0 74) (1 97) (2 118) (3 97) (4 83) (5 99) (6 114) (7 105) (8 112) (9 116) (else -1)))"
+          "(10 (case idx (0 74) (1 97) (2 118) (3 97) (4 83) (5 99) (6 114) (7 105) (8 112) (9 117) (else -1)))")
+    (list "M64_active_miss_js" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(11 (case idx (0 74) (1 83) (else -1)))"
+          "(11 (case idx (0 74) (1 84) (else -1)))")
+    (list "M65_active_miss_launch" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(12 (case idx (0 76) (1 97) (2 117) (3 110) (4 99) (5 104) (else -1)))"
+          "(12 (case idx (0 76) (1 97) (2 117) (3 110) (4 99) (5 105) (else -1)))")
+    (list "M66_active_miss_openaction" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(13 (case idx (0 79) (1 112) (2 101) (3 110) (4 65) (5 99) (6 116) (7 105) (8 111) (9 110) (else -1)))"
+          "(13 (case idx (0 79) (1 112) (2 101) (3 110) (4 65) (5 99) (6 116) (7 105) (8 111) (9 111) (else -1)))")
+    (list "M67_active_miss_aa" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(14 (case idx (0 65) (1 65) (else -1)))"
+          "(14 (case idx (0 65) (1 66) (else -1)))")
+    (list "M68_active_miss_richmedia" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(17 (case idx (0 82) (1 105) (2 99) (3 104) (4 77) (5 101) (6 100) (7 105) (8 97) (else -1)))"
+          "(17 (case idx (0 82) (1 105) (2 99) (3 104) (4 77) (5 101) (6 100) (7 105) (8 98) (else -1)))")
+    (list "M69_active_miss_embedded" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(18 (case idx (0 69) (1 109) (2 98) (3 101) (4 100) (5 100) (6 101) (7 100) (8 70) (9 105) (10 108) (11 101) (else -1)))"
+          "(18 (case idx (0 69) (1 109) (2 98) (3 101) (4 100) (5 100) (6 101) (7 100) (8 70) (9 105) (10 108) (11 102) (else -1)))")
+    (list "M70_active_miss_submitform" "pdf_checked.aln" "pdf_active_content_policy_rc_neg10_universal"
+          "(15 (case idx (0 83) (1 117) (2 98) (3 109) (4 105) (5 116) (6 70) (7 111) (8 114) (9 109) (else -1)))"
+          "(15 (case idx (0 83) (1 117) (2 98) (3 109) (4 105) (5 116) (6 70) (7 111) (8 114) (9 110) (else -1)))")
+    (list "M71_ok_slot1_major_off1" "pdf_checked.aln" "pdf_validate_into_success_slots_universal"
+          "(- (get-u8 buf (+ hdr-abs 5)) 48)"
+          "(- (get-u8 buf (+ hdr-abs 5)) 47)")
+    (list "M72_ok_slot2_minor_off1" "pdf_checked.aln" "pdf_validate_into_success_slots_universal"
+          "(- (get-u8 buf (+ hdr-abs 7)) 48)"
+          "(- (get-u8 buf (+ hdr-abs 7)) 47)")
+    (list "M73_ok_slot3_hdroff_0" "pdf_checked.aln" "pdf_validate_into_success_slots_universal"
+          "(- (get-u8 buf (+ hdr-abs 7)) 48) (- hdr-abs pos)"
+          "(- (get-u8 buf (+ hdr-abs 7)) 48) 0")
+    (list "M74_ok_slot4_sxref_0" "pdf_checked.aln" "pdf_validate_into_success_slots_universal"
+          "primary-xref-rel nsecs psize rn tot flags)"
+          "0 nsecs psize rn tot flags)")
+    (list "M75_ok_slot5_nsecs_0" "pdf_checked.aln" "pdf_validate_into_success_slots_universal"
+          "primary-xref-rel nsecs psize rn tot flags)"
+          "primary-xref-rel 0 psize rn tot flags)")
+    (list "M76_ok_slot9_flags_0" "pdf_checked.aln" "pdf_validate_into_success_slots_universal"
+          "primary-xref-rel nsecs psize rn tot flags)"
+          "primary-xref-rel nsecs psize rn tot 0)")))
+
+;; Catalog D: Wrappers, Err-Msg, Encoder & 4 Witnesses (24 mutants: M77..M100).
+(def- pdf-mutants-wrappers-enc-witness () -> (list (list str))
+  (list
+    (list "M77_valid_p_allow_neg1" "pdf_checked.aln" "pdf_validate_and_valid_p_equivalence_universal"
+          "(> (pdf-validate buf pos end flags max-objects max-xref-sections max-bytes) 0)"
+          "(> (pdf-validate buf pos end flags max-objects max-xref-sections max-bytes) -2)")
+    (list "M78_valid_p_reject_400" "pdf_checked.aln" "pdf_validate_and_valid_p_equivalence_universal"
+          "(> (pdf-validate buf pos end flags max-objects max-xref-sections max-bytes) 0)"
+          "(> (pdf-validate buf pos end flags max-objects max-xref-sections max-bytes) 400)")
+    (list "M79_errmsg_neg1" "pdf_checked.aln" "pdf_err_msg_complete_universal"
+          "(-1 \"pdf: bad args/bounds/flags/caps or undersized meta\")"
+          "(-1 \"pdf: bad args\")")
+    (list "M80_errmsg_neg2" "pdf_checked.aln" "pdf_err_msg_complete_universal"
+          "(-2 \"pdf: truncated, oversized, or invalid %PDF-M.m header\")"
+          "(-2 \"pdf: bad header\")")
+    (list "M81_errmsg_neg5" "pdf_checked.aln" "pdf_err_msg_complete_universal"
+          "(-5 \"pdf: invalid classic xref table, 20-byte entry, or unsupported /XRefStm\")"
+          "(-5 \"pdf: bad xref\")")
+    (list "M82_errmsg_neg9" "pdf_checked.aln" "pdf_err_msg_complete_universal"
+          "(-9 \"pdf: /Encrypt dictionary forbidden by policy\")"
+          "(-9 \"pdf: encrypt\")")
+    (list "M83_errmsg_neg10" "pdf_checked.aln" "pdf_err_msg_complete_universal"
+          "(-10 \"pdf: active-content name token forbidden by policy\")"
+          "(-10 \"pdf: active\")")
+    (list "M84_errmsg_else" "pdf_checked.aln" "pdf_err_msg_complete_universal"
+          "(else \"pdf: malformed\")"
+          "(else \"pdf: unknown\")")
+    (list "M85_enc_size_328" "pdf_checked.aln" "pdf_encode_minimal_size_and_check_universal"
+          "(def pdf-encode-minimal-size () -> i64 329)"
+          "(def pdf-encode-minimal-size () -> i64 328)")
+    (list "M86_enc_check_off_neg1" "pdf_checked.aln" "pdf_encode_minimal_size_and_check_universal"
+          "((or (< dst-len 0) (< dst-off 0) (> dst-off dst-len)) -1)"
+          "((or (< dst-len 0) (< dst-off -1) (> dst-off dst-len)) -1)")
+    (list "M87_enc_check_min_328" "pdf_checked.aln" "pdf_encode_minimal_size_and_check_universal"
+          "((< (- dst-len dst-off) 329) -12)"
+          "((< (- dst-len dst-off) 328) -12)")
+    (list "M88_enc_check_ret_328" "pdf_checked.aln" "pdf_encode_minimal_size_and_check_universal"
+          "((< (- dst-len dst-off) 329) -12)\n      (t 329))"
+          "((< (- dst-len dst-off) 329) -12)\n      (t 328))")
+    (list "M89_enc_touch_on_err_0" "pdf_checked.aln" "pdf_encode_minimal_into_error_leaves_dst_untouched_universal"
+          "(if (< (pdf-encode-minimal-check (u8-vec-len dst) dst-off) 329)\n      dst"
+          "(if (< (pdf-encode-minimal-check (u8-vec-len dst) dst-off) 329)\n      (put-u8 dst 0 0)")
+    (list "M90_enc_touch_on_err_1" "pdf_checked.aln" "pdf_encode_minimal_into_error_leaves_dst_untouched_universal"
+          "(if (< (pdf-encode-minimal-check (u8-vec-len dst) dst-off) 329)\n      dst"
+          "(if (< (pdf-encode-minimal-check (u8-vec-len dst) dst-off) 329)\n      (put-u8 dst 0 1)")
+    (list "M91_enc_clobber_prefix" "pdf_checked.aln" "pdf_encode_minimal_into_preserves_len_and_prefix_suffix_universal"
+          "((d00 !u8-vec) (put-b8 dst (+ dst-off 0) 37 80 68 70 45 49 46 52))"
+          "((d00 !u8-vec) (put-b8 (put-u8 dst (- dst-off 1) 0) (+ dst-off 0) 37 80 68 70 45 49 46 52))")
+    (list "M92_enc_clobber_suffix" "pdf_checked.aln" "pdf_encode_minimal_into_preserves_len_and_prefix_suffix_universal"
+          "(put-u8 d40 (+ dst-off 328) 10)))))"
+          "(put-u8 (put-u8 d40 (+ dst-off 328) 10) (+ dst-off 329) 0)))))")
+    (list "M93_enc_version_15" "pdf_checked.aln" "witness_encode_minimal_roundtrip_flags14"
+          "((d00 !u8-vec) (put-b8 dst (+ dst-off 0) 37 80 68 70 45 49 46 52))"
+          "((d00 !u8-vec) (put-b8 dst (+ dst-off 0) 37 80 68 70 45 49 46 53))")
+    (list "M94_enc_sxref_185" "pdf_checked.aln" "witness_encode_minimal_roundtrip_flags14"
+          "((d40 !u8-vec) (put-b8 d39 (+ dst-off 320) 56 54 10 37 37 69 79 70)))"
+          "((d40 !u8-vec) (put-b8 d39 (+ dst-off 320) 56 53 10 37 37 69 79 70)))")
+    (list "M95_find_hdr_preamble_2" "pdf_checked.aln" "witness_pdf20_with_preamble_and_trailing_ws_accepted"
+          "(lim-rel (if (< max-rel 1024) max-rel 1024))"
+          "(lim-rel (if (< max-rel 2) max-rel 2))")
+    (list "M96_trail_ws_reject" "pdf_checked.aln" "witness_pdf20_with_preamble_and_trailing_ws_accepted"
+          "(allow-trail (all-ws-loop buf after-eof end tail))"
+          "(allow-trail nil)")
+    (list "M97_encrypt_ignore_flag2" "pdf_checked.aln" "witness_encrypt_and_encryptfoo_boundary"
+          "((and (flag-set? flags 2) (or (>= enc-pos 0) (= enc-pos -3))) (meta-fail meta -9))"
+          "((or (>= enc-pos 0) (= enc-pos -3)) (meta-fail meta -9))")
+    (list "M98_dict_key_enc_corrupt" "pdf_checked.aln" "witness_encrypt_and_encryptfoo_boundary"
+          "(3 (case idx (0 69) (1 110) (2 99) (3 114) (4 121) (5 112) (6 116) (else -1)))"
+          "(3 (case idx (0 69) (1 110) (2 99) (3 114) (4 121) (5 112) (6 115) (else -1)))")
+    (list "M99_active_ignore_flag4" "pdf_checked.aln" "witness_active_js_and_jstest_boundary"
+          "((and (flag-set? flags 4) (scan-active buf hdr-abs (+ pos avail)))\n       (meta-fail meta -10))"
+          "((scan-active buf hdr-abs (+ pos avail))\n       (meta-fail meta -10))")
+    (list "M100_active_j_case_75" "pdf_checked.aln" "witness_active_js_and_jstest_boundary"
+          "(74 (or (match-name-id? buf p0 end 10) (match-name-id? buf p0 end 11)))"
+          "(75 (or (match-name-id? buf p0 end 10) (match-name-id? buf p0 end 11)))")))
+
+;; Full mutant catalog: 100 strictly non-equivalent exported-API faults across lib/pdf_checked.aln.
+(def- pdf-mutants () -> (list (list str))
+  (append (pdf-mutants-flags-hdr-meta-args)
+          (append (pdf-mutants-eof-xref-trailer-root)
+                  (append (pdf-mutants-prev-encrypt-active-slots) (pdf-mutants-wrappers-enc-witness)))))
+
+(def- expected-mutant-count () -> i64 100)
+
+;; O(M) duplicate-ID check via (map str bool).
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; O(M) unique target theorem counter via (map str bool).
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; O(M) missing public theorem check against O(lines) theorem index.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (dup (find-dup-id ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] pdf mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] pdf mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] pdf mutants: target theorem not public in proof file: " miss)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "PDF_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 4) 4 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean + unmutated PdfCheckedExtracted.olean and verify PdfCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "PdfCheckedExtracted.olean")
+                                  "bench/verify/pdf_checked/PdfCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated PdfCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/pdf_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "pdf_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "pdf_checked.aln"))
+           (expanded (sh/path-join mdir "PdfCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "PdfCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "PdfCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "PdfCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) (at r 3)))
+           (dlines (s/split-lines diag))
+           (pfx (cat proof-file ":"))
+           (hit (or (diag-hits-target-error? dlines pfx (car span) (cdr span))
+                    (diag-thm-tainted-sorry? dlines pfx target-thm))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (pdf-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "pdf-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated PdfCheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/pdf_checked/pdf_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "PdfCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/pdf_checked/PdfCheckedProof.lean")
+              (ms (pdf-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] pdf mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] pdf mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] pdf mutants: missing PdfCheckedExtracted in pdf_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] pdf mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production pdf mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
