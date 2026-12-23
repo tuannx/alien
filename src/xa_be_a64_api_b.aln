@@ -2729,240 +2729,155 @@
     (t (xa-be-a64-ccsw-has-pvec-wr-p (cdr items)))))
 
 ;;; 7c. AArch64 f32 Vector sNaN-Priority Quieting Pass
-;;; Scalar Alien widens `f32` via `fcvt d, s` (quieting sNaNs). Adding `-0.0f` (hoisted to preheader) to non-quiet
-;;; `(vec f32 4)` 2nd binary ops, `v.fma` b/c, and `fq-a`-tagged `v.fma` a matches ARMv8 NaN priority bit-for-bit.
+;; True when `op` treats an `f32` `sNaN` and `quiet(sNaN)` bit-identically (so quieting its input once at load is sound).
+(def- xa-be-a64-fq-qinsens-op-p (op) -> bool
+  (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
+      (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")
+      (equal op "l.fcmp") (equal op "l.cvt.f64.f32")))
 
-;; True when `ty` is `(vec f32 4)`.
-(def- xa-be-a64-fq-vf32-p (ty)
-  (and (pairp ty) (eq (car ty) 'vec) (equal (str (nth 1 ty)) "f32") (equal (nth 2 ty) 4)))
+;; Mark every `'var` operand in `args` into `esc`.
+(def- xa-be-a64-fq-mark-vars (args esc)
+  (if (null args) esc
+    (let ((a (car args)))
+      (xa-be-a64-fq-mark-vars (cdr args)
+        (if (and (pairp a) (eq (xa-air-v-op-tag a) 'var)) (put esc (nth 1 a) t) esc)))))
 
-;; True when `op` is a scalar `f32` producer whose result cannot be an unquieted sNaN.
-(def- xa-be-a64-fq-sf32-quiet-p (op)
-  (or (equal op "l.cvt.f32.f64") (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul")
-      (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc") (equal op "l.fma")))
-
-;; True when `op` is a `(vec f32 4)` op whose result cannot hold an unquieted sNaN.
-(def- xa-be-a64-fq-vf32-quiet-p (op)
-  (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div") (equal op "v.sqrt") (equal op "v.fma")))
-
-;; True when `op` is a `(vec f32 4)` binary op whose 2nd operand must be quieted for ARMv8 sNaN-priority parity.
-(def- xa-be-a64-fq-bin-p (op)
-  (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div") (equal op "v.min") (equal op "v.max")))
-
-;; Scan `insts[i..n)` collecting quiet scalar `f32` names in `sqm` and quiet `(vec f32 4)` names in `vqm`.
-(def- xa-be-a64-fq-scan-insts (insts (i i64) (n i64) sqm vqm)
-  (if (fx>= i n)
-    (cons sqm vqm)
+;; Scan block `bid` instructions collecting non-quiet `f32` loads, same-block RHS uses, and escaping uses.
+(def- xa-be-a64-fq-defq-insts (insts (i i64) (n i64) (bid i64) sqm snnm loads rhit esc)
+  (if (fx>= i n) (list loads rhit esc)
     (let* ((ins (vec-ref insts i))
            (ds (xa-air-inst-dsts ins))
            (d0 (if (and (pairp ds) (null (cdr ds))) (car ds) nil))
-           (op (if (null d0) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
-           (dnm (if (null d0) "" (nth 0 d0)))
            (dty (if (null d0) nil (xa-air-v-param-type d0)))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (args (xa-air-inst-args ins))
-           (s1 (if (and (equal dty "f32") (xa-be-a64-fq-sf32-quiet-p op)) (put sqm dnm t) sqm))
-           (v1 (cond
-                 ((not (xa-be-a64-fq-vf32-p dty)) vqm)
-                 ((xa-be-a64-fq-vf32-quiet-p op) (put vqm dnm t))
-                 ((and (equal op "v.broadcast") (pairp args))
-                  (let ((src (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (nth 1 args) (car args))))
-                    (if (and (pairp src)
-                             (or (eq (xa-air-v-op-tag src) 'imm-f)
-                                 (and (eq (xa-air-v-op-tag src) 'var) (has s1 (nth 1 src)))))
-                      (put vqm dnm t)
-                      vqm)))
-                 (t vqm))))
-      (xa-be-a64-fq-scan-insts insts (fx+ i 1) n s1 v1))))
+           (ld1 (if (and (equal dty "f32") (or (equal op "l.load") (equal op "l.loadx")) (not (has sqm (nth 0 d0))))
+                  (put loads (nth 0 d0) bid) loads))
+           (rh1 (if (and (equal dty "f32") (xa-be-a64-fq-sf32-bin-p op) (fx= (xa-list-len args) 2)
+                         (not (xa-be-a64-fq-op-quiet-p (nth 1 args) sqm))
+                         (not (xa-be-a64-fq-op-quiet-p (nth 0 args) snnm))
+                         (pairp (nth 1 args)) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                         (let ((lb (get ld1 (nth 1 (nth 1 args))))) (and (not (null lb)) (fx= lb bid))))
+                  (put rhit (nth 1 (nth 1 args)) t) rhit))
+           (es1 (if (xa-be-a64-fq-qinsens-op-p op) esc (xa-be-a64-fq-mark-vars args esc))))
+      (xa-be-a64-fq-defq-insts insts (fx+ i 1) n bid sqm snnm ld1 rh1 es1))))
 
-;; Mark `(vec f32 4)` block params whose every incoming edge arg is quiet in `vqm` (or self) as quiet.
-(def- xa-be-a64-fq-param-edges (ops bmap vqm bad)
-  (if (null ops) bad
+;; Record terminator block-param edges `(param -> args)` and mark non-edge terminator uses as escaping.
+(def- xa-be-a64-fq-defq-pargs (ps as pused fdep esc)
+  (if (or (null ps) (null as)) (list pused fdep esc)
+    (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (a (car as))
+           (vn (if (and (pairp a) (eq (xa-air-v-op-tag a) 'var)) (xa-air-v-op-arg1 a) nil)))
+      (cond
+        ((not (stringp vn)) (xa-be-a64-fq-defq-pargs (cdr ps) (cdr as) pused fdep esc))
+        ((equal (xa-air-v-param-type p) "f32")
+         (xa-be-a64-fq-defq-pargs (cdr ps) (cdr as) (put pused vn t)
+           (put fdep pn (cons vn (get fdep pn))) esc))
+        (t (xa-be-a64-fq-defq-pargs (cdr ps) (cdr as) pused fdep (put esc vn t)))))))
+
+(def- xa-be-a64-fq-defq-term (ops bm pused fdep esc)
+  (if (null ops) (list pused fdep esc)
     (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
       (cond
         ((eq tg 'blk-ref)
-         (let ((ps (get bmap (str (xa-air-v-op-arg1 o)))))
-           (xa-be-a64-fq-param-edges (cdr ops) bmap vqm
-             (if (null ps) bad (xa-be-a64-fq-check-pargs ps (nth 2 o) vqm bad)))))
-        ((eq tg 'sw-arm) (xa-be-a64-fq-param-edges (cons (nth 2 o) (cdr ops)) bmap vqm bad))
-        (t (xa-be-a64-fq-param-edges (cdr ops) bmap vqm bad))))))
+         (let* ((ps (get bm (str (xa-air-v-op-arg1 o))))
+                (r (if (null ps) (list pused fdep (xa-be-a64-fq-mark-vars (nth 2 o) esc))
+                     (xa-be-a64-fq-defq-pargs ps (nth 2 o) pused fdep esc))))
+           (xa-be-a64-fq-defq-term (cdr ops) bm (nth 0 r) (nth 1 r) (nth 2 r))))
+        ((eq tg 'sw-arm) (xa-be-a64-fq-defq-term (cons (nth 2 o) (cdr ops)) bm pused fdep esc))
+        ((eq tg 'var) (xa-be-a64-fq-defq-term (cdr ops) bm pused fdep (put esc (nth 1 o) t)))
+        (t (xa-be-a64-fq-defq-term (cdr ops) bm pused fdep esc))))))
 
-;; Record any `(vec f32 4)` param receiving a non-quiet non-self edge argument into `bad`.
-(def- xa-be-a64-fq-check-pargs (ps as vqm bad)
-  (if (or (null ps) (null as)) bad
-    (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (a (car as))
-           (ok (or (not (xa-be-a64-fq-vf32-p (xa-air-v-param-type p)))
-                   (and (pairp a) (eq (xa-air-v-op-tag a) 'var)
-                        (let ((vn (xa-air-v-op-arg1 a))) (or (equal vn pn) (has vqm vn)))))))
-      (xa-be-a64-fq-check-pargs (cdr ps) (cdr as) vqm (if ok bad (put bad pn t))))))
+(def- xa-be-a64-fq-defq-scan ((blocks vec) (b i64) (nb i64) sqm snnm bm loads rhit pused fdep esc)
+  (if (fx>= b nb) (list loads rhit pused fdep esc)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (ri (xa-be-a64-fq-defq-insts insts 0 (vec-len insts) b sqm snnm loads rhit esc))
+           (tm (xa-air-blk-term blk))
+           (rt (if (null tm) (list pused fdep (nth 2 ri))
+                 (xa-be-a64-fq-defq-term (xa-air-term-args tm) bm pused fdep (nth 2 ri)))))
+      (xa-be-a64-fq-defq-scan blocks (fx+ b 1) nb sqm snnm bm
+        (nth 0 ri) (nth 1 ri) (nth 0 rt) (nth 1 rt) (nth 2 rt)))))
 
-;; Add all non-bad `(vec f32 4)` params across `blocks[b..nb)` into `vqm`.
-(def- xa-be-a64-fq-mark-qps ((blocks vec) (b i64) (nb i64) bad vqm)
-  (if (fx>= b nb) vqm
-    (xa-be-a64-fq-mark-qps blocks (fx+ b 1) nb bad
-      (xa-be-a64-fq-mark-ps1 (xa-air-blk-params (vec-ref blocks b)) bad vqm))))
+;; Find non-escaping loaded `f32` vars used both as a same-block binary RHS and a loop/block-param arg (e.g. biquad `x`).
+(def- xa-be-a64-fq-find-defq-loads ((blocks vec) (nb i64) sqm snnm bm)
+  (if (fx= (map-len bm) 0) (map)
+    (let* ((r (xa-be-a64-fq-defq-scan blocks 0 nb sqm snnm bm (map) (map) (map) (map) (map)))
+           (loads (nth 0 r)) (rhit (nth 1 r)) (pused (nth 2 r)) (fdep (nth 3 r)) (esc0 (nth 4 r)))
+      (if (fx= (map-len rhit) 0) (map)
+        (let ((esc (xa-be-a64-fq-prop-bad (map-keys esc0) fdep esc0)))
+          (map-fold (lambda (acc k bid)
+                      (if (and (has rhit k) (has pused k) (not (has esc k))) (put acc k bid) acc))
+            (map) loads))))))
 
-;; Add non-bad `(vec f32 4)` params from `ps` into `vqm`.
-(def- xa-be-a64-fq-mark-ps1 (ps bad vqm)
-  (if (null ps) vqm
-    (let* ((p (car ps)) (pn (xa-air-v-param-name p)))
-      (xa-be-a64-fq-mark-ps1 (cdr ps) bad
-        (if (and (xa-be-a64-fq-vf32-p (xa-air-v-param-type p)) (not (has bad pn))) (put vqm pn t) vqm)))))
-
-;; Collect `blk-name -> params` and scan terminator edges against `vqm` to mark quiet `(vec f32 4)` block params.
-(def- xa-be-a64-fq-quiet-params ((blocks vec) (nb i64) vqm)
-  (let* ((bm (xa-be-a64-fq-bmap blocks 1 nb (map))))
-    (if (fx= (map-len bm) 0) vqm
-      (let ((bad (xa-be-a64-fq-scan-edges blocks 0 nb bm vqm (map))))
-        (xa-be-a64-fq-mark-qps blocks 1 nb bad vqm)))))
-
-;; Build `blk-name -> params` only for non-entry blocks carrying at least one `(vec f32 4)` param.
-(def- xa-be-a64-fq-bmap ((blocks vec) (b i64) (nb i64) m)
-  (if (fx>= b nb) m
-    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)))
-      (xa-be-a64-fq-bmap blocks (fx+ b 1) nb
-        (if (xa-be-a64-fq-has-vf32-p ps) (put m (str (xa-air-blk-name blk)) ps) m)))))
-
-;; True when `ps` contains any `(vec f32 4)` parameter.
-(def- xa-be-a64-fq-has-vf32-p (ps) -> bool
-  (cond ((null ps) nil) ((xa-be-a64-fq-vf32-p (xa-air-v-param-type (car ps))) t) (t (xa-be-a64-fq-has-vf32-p (cdr ps)))))
-
-;; Scan all terminators of `blocks[b..nb)` recording non-quiet `(vec f32 4)` param args into `bad`.
-(def- xa-be-a64-fq-scan-edges ((blocks vec) (b i64) (nb i64) bm vqm bad)
-  (if (fx>= b nb) bad
-    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
-      (xa-be-a64-fq-scan-edges blocks (fx+ b 1) nb bm vqm
-        (if (null tm) bad (xa-be-a64-fq-param-edges (xa-air-term-args tm) bm vqm bad))))))
-
-;; Scan all blocks `blocks[b..nb)` in order to build `vqm` of guaranteed-quiet `(vec f32 4)` defs and params.
-(def- xa-be-a64-fq-scan-blks (blocks (b i64) (nb i64) sqm vqm)
-  (if (fx>= b nb)
-    (xa-be-a64-fq-quiet-params blocks nb vqm)
-    (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
-           (r (xa-be-a64-fq-scan-insts insts 0 (vec-len insts) sqm vqm)))
-      (xa-be-a64-fq-scan-blks blocks (fx+ b 1) nb (car r) (cdr r)))))
-
-;; True when operand `a` is already guaranteed quiet in `vqm`.
-(def- xa-be-a64-fq-op-quiet-p (a vqm) (and (pairp a) (eq (xa-air-v-op-tag a) 'var) (has vqm (nth 1 a))))
-
-;; True when any instruction in `insts[i..n)` needs an `f32` operand quieted under `vqm`.
-(def- xa-be-a64-fq-need-insts-p (insts (i i64) (n i64) vqm)
-  (if (fx>= i n) nil
-    (let* ((ins (vec-ref insts i))
-           (ds (xa-air-inst-dsts ins))
-           (dty (if (and (pairp ds) (null (cdr ds))) (xa-air-v-param-type (car ds)) nil))
-           (op (if (xa-be-a64-fq-vf32-p dty) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) ""))
-           (args (xa-air-inst-args ins))
-           (hit (or (and (xa-be-a64-fq-bin-p op) (fx= (xa-list-len args) 2) (not (xa-be-a64-fq-op-quiet-p (nth 1 args) vqm)))
-                    (and (equal op "v.fma") (fx= (xa-list-len args) 3)
-                         (or (and (xa-be-a64-attr-flag-p (xa-air-inst-attrs ins) "fq-a") (not (xa-be-a64-fq-op-quiet-p (nth 0 args) vqm)))
-                             (not (xa-be-a64-fq-op-quiet-p (nth 1 args) vqm)) (not (xa-be-a64-fq-op-quiet-p (nth 2 args) vqm)))))))
-      (if hit t (xa-be-a64-fq-need-insts-p insts (fx+ i 1) n vqm)))))
-
-;; Return `(next-k . name)` for `<pfx><k>` absent from `valtbl`/`taken`, advancing `k` monotonically in O(1) amortized.
-(def- xa-be-a64-fq-fresh (pfx (k i64) valtbl taken)
-  (let ((cand (cat pfx (number-to-string k))))
-    (if (or (has valtbl cand) (has taken cand)) (xa-be-a64-fq-fresh pfx (fx+ k 1) valtbl taken) (cons (fx+ k 1) cand))))
-
-;; Collect block ids in `blocks[b..nb)` that need `f32` operand quieting under `vqm`.
-(def- xa-be-a64-fq-need-blks (blocks (b i64) (nb i64) vqm acc)
-  (if (fx>= b nb)
-    (reverse acc)
-    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
-      (xa-be-a64-fq-need-blks blocks (fx+ b 1) nb vqm
-        (if (xa-be-a64-fq-need-insts-p insts 0 (vec-len insts) vqm) (cons b acc) acc)))))
-
-;; Dominating call-free preheader id for loop body `b`, or `b` itself when `b` has no unique outside non-header preheader.
-(def- xa-be-a64-fq-pre-id ((b i64) blocks preds-m)
-  (let ((ps (get preds-m b)))
-    (if (and (pairp ps) (null (cdr ps)) (not (fx= (car ps) b)) (not (fx= (car ps) 0)))
-      (let ((out (xa-be-x64-r3-drop-id (get preds-m (car ps)) b nil)))
-        (if (and (pairp out) (null (cdr out)) (not (fx= (car out) b)) (not (fx= (car out) (car ps)))
-                 (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (car out))) "loop-header")))
-          (car out) b))
-      b)))
-
-;; Build the 3 instructions materializing `(vec f32 4)` `-0.0f` broadcast: returns `(list var-op insts-list taken next-k)`.
-(def- xa-be-a64-fq-mk-nz (valtbl taken (k i64))
-  (let* ((f0 (xa-be-a64-fq-fresh "fq_nz_" k valtbl taken)) (n0 (cdr f0)) (t0 (put taken n0 t))
-         (f1 (xa-be-a64-fq-fresh "fq_nf_" (car f0) valtbl t0)) (n1 (cdr f1)) (t1 (put t0 n1 t))
-         (f2 (xa-be-a64-fq-fresh "fq_vnz_" (car f1) valtbl t1)) (n2 (cdr f2)) (t2 (put t1 n2 t))
-         (vty '(vec "f32" 4))
-         (i0 (xa-air-mki2 (list (list n0 "f64")) "l.bitcast" (xa-air-top "f64") (xa-air-iop -9223372036854775808) nil nil nil))
-         (i1 (xa-air-mki1 (list (list n1 "f32")) "l.cvt.f32.f64" (xa-air-vop n0) nil nil nil))
-         (i2 (xa-air-mki2 (list (list n2 vty)) "v.broadcast" (xa-air-top vty) (xa-air-vop n1) nil nil nil)))
-    (list (xa-air-vop n2) (list i0 i1 i2) t2 (car f2))))
-
-;; Quiet one `(vec f32 4)` operand `a` via `(v.add a vnz)` memoized in `bqm`: returns `(list opnd insts-rev bqm taken next-k)`.
-(def- xa-be-a64-fq-quiet-one (a vnz vqm valtbl acc bqm taken (k i64))
-  (cond
-    ((xa-be-a64-fq-op-quiet-p a vqm) (list a acc bqm taken k))
-    ((and (pairp a) (eq (xa-air-v-op-tag a) 'var) (has bqm (nth 1 a))) (list (get bqm (nth 1 a)) acc bqm taken k))
-    (t
-     (let* ((f (xa-be-a64-fq-fresh "fq_v_" k valtbl taken)) (nm (cdr f)) (vo (xa-air-vop nm))
-            (ins (xa-air-mki2 (list (list nm '(vec "f32" 4))) "v.add" a vnz nil nil nil))
-            (bqm1 (if (and (pairp a) (eq (xa-air-v-op-tag a) 'var)) (put bqm (nth 1 a) vo) bqm)))
-       (list vo (cons ins acc) bqm1 (put taken nm t) (car f))))))
-
-;; Rewrite instructions `insts[i..n)` of one block using `-0.0f` vector `vnz`: returns `(list new-insts-list taken next-k)`.
-(def- xa-be-a64-fq-rw-insts (insts (i i64) (n i64) vnz vqm valtbl acc bqm taken (k i64))
+;; Rewrite `(= (x f32) (l.load ...))` for `x` in `qloads` into `(= (fq_ld f32) (l.load ...)); (= (x f32) (l.fadd fq_ld snz))`.
+(def- xa-be-a64-fq-defq-rw-insts (insts (i i64) (n i64) qloads snz valtbl acc taken (k i64))
   (if (fx>= i n) (list (reverse acc) taken k)
     (let* ((ins (vec-ref insts i))
            (ds (xa-air-inst-dsts ins))
-           (dty (if (and (pairp ds) (null (cdr ds))) (xa-air-v-param-type (car ds)) nil))
-           (op (if (xa-be-a64-fq-vf32-p dty) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) ""))
-           (args (xa-air-inst-args ins))
-           (fq-a (and (equal op "v.fma") (xa-be-a64-attr-flag-p (xa-air-inst-attrs ins) "fq-a"))))
+           (d0 (if (and (pairp ds) (null (cdr ds))) (car ds) nil))
+           (dnm (if (null d0) "" (nth 0 d0))))
+      (if (and (not (null d0)) (has qloads dnm))
+        (let* ((f (xa-be-a64-fq-fresh "fq_ld_" k valtbl taken)) (tmp (cdr f))
+               (ld-i (xa-air-mk-inst (list (list tmp "f32")) (xa-air-inst-op ins) (xa-air-inst-args ins)
+                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+               (q-i (xa-air-mki2 ds "l.fadd" (xa-air-vop tmp) snz nil nil nil)))
+          (xa-be-a64-fq-defq-rw-insts insts (fx+ i 1) n qloads snz valtbl (cons q-i (cons ld-i acc)) (put taken tmp t) (car f)))
+        (xa-be-a64-fq-defq-rw-insts insts (fx+ i 1) n qloads snz valtbl (cons ins acc) taken k)))))
+
+(def- xa-be-a64-fq-defq-blks ((blocks vec) (b i64) (nb i64) qblks qloads snz is0 valtbl acc taken (k i64))
+  (if (fx>= b nb) (list (reverse acc) taken k)
+    (let ((blk (vec-ref blocks b)))
       (cond
-        ((and (xa-be-a64-fq-bin-p op) (fx= (xa-list-len args) 2) (not (xa-be-a64-fq-op-quiet-p (nth 1 args) vqm)))
-         (let* ((q1 (xa-be-a64-fq-quiet-one (nth 1 args) vnz vqm valtbl acc bqm taken k))
-                (ni (xa-air-mki2 ds op (nth 0 args) (nth 0 q1) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-           (xa-be-a64-fq-rw-insts insts (fx+ i 1) n vnz vqm valtbl (cons ni (nth 1 q1)) (nth 2 q1) (nth 3 q1) (nth 4 q1))))
-        ((and (equal op "v.fma") (fx= (xa-list-len args) 3)
-              (or (and fq-a (not (xa-be-a64-fq-op-quiet-p (nth 0 args) vqm)))
-                  (not (xa-be-a64-fq-op-quiet-p (nth 1 args) vqm)) (not (xa-be-a64-fq-op-quiet-p (nth 2 args) vqm))))
-         (let* ((q0 (if fq-a (xa-be-a64-fq-quiet-one (nth 0 args) vnz vqm valtbl acc bqm taken k) (list (nth 0 args) acc bqm taken k)))
-                (q1 (xa-be-a64-fq-quiet-one (nth 1 args) vnz vqm valtbl (nth 1 q0) (nth 2 q0) (nth 3 q0) (nth 4 q0)))
-                (q2 (xa-be-a64-fq-quiet-one (nth 2 args) vnz vqm valtbl (nth 1 q1) (nth 2 q1) (nth 3 q1) (nth 4 q1)))
-                (ni (xa-air-mki3 ds op (nth 0 q0) (nth 0 q1) (nth 0 q2) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-           (xa-be-a64-fq-rw-insts insts (fx+ i 1) n vnz vqm valtbl (cons ni (nth 1 q2)) (nth 2 q2) (nth 3 q2) (nth 4 q2))))
-        (t (xa-be-a64-fq-rw-insts insts (fx+ i 1) n vnz vqm valtbl (cons ins acc) bqm taken k))))))
+        ((has qblks b)
+         (let* ((insts (xa-air-blk-insts blk))
+                (rw (xa-be-a64-fq-defq-rw-insts insts 0 (vec-len insts) qloads snz valtbl nil taken k))
+                (out-l (if (fx= b 0) (append is0 (nth 0 rw)) (nth 0 rw)))
+                (nb1 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                       (xa-air-list-to-vec out-l) (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
+           (xa-be-a64-fq-defq-blks blocks (fx+ b 1) nb qblks qloads snz is0 valtbl (cons nb1 acc) (nth 1 rw) (nth 2 rw))))
+        ((fx= b 0)
+         (let* ((pis (xa-air-l-small-vec-push (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) nil))
+                (nb0 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                       (xa-air-list-to-vec (append is0 (reverse pis))) (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
+           (xa-be-a64-fq-defq-blks blocks (fx+ b 1) nb qblks qloads snz is0 valtbl (cons nb0 acc) taken k)))
+        (t (xa-be-a64-fq-defq-blks blocks (fx+ b 1) nb qblks qloads snz is0 valtbl (cons blk acc) taken k))))))
 
-;; Apply `f32` operand quieting across all needed block ids `bids`, hoisting `-0.0f` into preheaders when possible.
-(def- xa-be-a64-fq-apply (bids (blocks vec) preds-m vqm valtbl bmap pnz taken (k i64))
-  (if (null bids) bmap
-    (let* ((bid (car bids))
-           (pid (xa-be-a64-fq-pre-id bid blocks preds-m))
-           (have (has pnz pid))
-           (mk (if have nil (xa-be-a64-fq-mk-nz valtbl taken k)))
-           (vnz (if have (get pnz pid) (nth 0 mk)))
-           (t1 (if have taken (nth 2 mk))) (k1 (if have k (nth 3 mk)))
-           (pnz1 (if have pnz (put pnz pid vnz)))
-           (bm1 (if (or have (fx= pid bid)) bmap
-                  (let* ((pb (if (has bmap pid) (get bmap pid) (vec-ref blocks pid)))
-                         (pis (xa-air-l-small-vec-push (xa-air-blk-insts pb) 0 (vec-len (xa-air-blk-insts pb)) nil))
-                         (npi (xa-air-list-to-vec (append (reverse pis) (nth 1 mk)))))
-                    (put bmap pid (xa-air-mk-blk (xa-air-blk-id pb) (xa-air-blk-name pb) (xa-air-blk-params pb)
-                                    npi (xa-air-blk-term pb) (xa-air-blk-attrs pb))))))
-           (blk (if (has bm1 bid) (get bm1 bid) (vec-ref blocks bid)))
-           (insts (xa-air-blk-insts blk))
-           (rw (xa-be-a64-fq-rw-insts insts 0 (vec-len insts) vnz vqm valtbl nil (map) t1 k1))
-           (out-l (if (and (not have) (fx= pid bid)) (append (nth 1 mk) (nth 0 rw)) (nth 0 rw)))
-           (nb (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                 (xa-air-list-to-vec out-l) (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
-      (xa-be-a64-fq-apply (cdr bids) blocks preds-m vqm valtbl (put bm1 bid nb) pnz1 (nth 1 rw) (nth 2 rw)))))
+;; Apply def-site quieting for `qloads` across `blocks`, hoisting one shared `snz` to the start of block `0`.
+(def- xa-be-a64-fq-defq-apply ((blocks vec) (nb i64) qloads valtbl)
+  (let* ((mks (xa-be-a64-fq-mk-snz valtbl (map) 0))
+         (snz (nth 0 mks)) (is0 (nth 1 mks)) (t0 (nth 2 mks)) (k0 (nth 3 mks))
+         (qblks (map-fold (lambda (acc _k bid) (put acc bid t)) (map) qloads))
+         (st (xa-be-a64-fq-defq-blks blocks 0 nb qblks qloads snz is0 valtbl nil t0 k0)))
+    (list (xa-air-list-to-vec (nth 0 st)) snz (nth 1 st) (nth 2 st))))
 
-;; AArch64-only pre-RA pass quieting non-quiet `(vec f32 4)` binary 2nd ops, `v.fma` b/c, and `fq-a`-tagged `v.fma` a.
+;; AArch64-only pre-RA pass quieting non-quiet scalar `f32` and `(vec f32 4)` 2nd operands (plus `v.fma` b/c and
+;; `fq-a`-tagged `v.fma` a) for ARMv8 vs x86-64 NaN-payload parity (helpers in `src/xa_be_a64_abi.aln`).
 (def xa-be-a64-neon-f32-quiet-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks))
-         (vqm (xa-be-a64-fq-scan-blks blocks 0 nb (map) (map)))
-         (bids (xa-be-a64-fq-need-blks blocks 0 nb vqm nil)))
-    (if (null bids) fn
-      (let* ((blkidx (xa-air-fn-blkidx fn))
-             (pri (if (null blkidx) nil (xa-air-opt-blks-pri blocks blkidx)))
-             (preds-m (if (null pri) (map) (nth 0 pri)))
-             (bmap (xa-be-a64-fq-apply bids blocks preds-m vqm (xa-air-fn-valtbl fn) (map) (map) (map) 0)))
-        (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil)))))))
+  (let* ((blocks0 (xa-air-fn-blocks fn))
+         (nb (vec-len blocks0))
+         (valtbl (xa-air-fn-valtbl fn))
+         (qm0 (xa-be-a64-fq-scan-all blocks0 nb))
+         (qloads (xa-be-a64-fq-find-defq-loads blocks0 nb (nth 0 qm0) (nth 1 qm0) (nth 3 qm0)))
+         (has-dq (fx> (map-len qloads) 0))
+         (dqr (if has-dq (xa-be-a64-fq-defq-apply blocks0 nb qloads valtbl) nil))
+         (blocks (if has-dq (nth 0 dqr) blocks0))
+         (psnz0 (if has-dq (put (map) 0 (nth 1 dqr)) (map)))
+         (taken0 (if has-dq (nth 2 dqr) (map)))
+         (k0 (if has-dq (nth 3 dqr) 0))
+         (qm (if has-dq (xa-be-a64-fq-scan-all blocks nb) qm0))
+         (sqm (nth 0 qm)) (snnm (nth 1 qm)) (vqm (nth 2 qm))
+         (bids (xa-be-a64-fq-need-blks blocks 0 nb sqm snnm vqm nil)))
+    (cond
+      ((and (null bids) (not has-dq)) fn)
+      ((null bids) (xa-air-opt-rebuild-fn fn blocks))
+      (t
+       (let* ((blkidx (xa-air-fn-blkidx fn))
+              (pri (if (null blkidx) nil (xa-air-opt-blks-pri blocks blkidx)))
+              (preds-m (if (null pri) (map) (nth 0 pri)))
+              (psum (xa-be-a64-fq-pred-summary preds-m 0 nb (map)))
+              (eparams (xa-be-a64-fq-fn-eparams fn))
+              (bmap (xa-be-a64-fq-apply bids blocks psum sqm snnm vqm eparams valtbl (map) (map) psnz0 (map) (map) taken0 k0)))
+         (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil))))))))
 
 ;; Return non-nil when `xa-be-a64-post-diet` should run: `-O2`/`-Os` (including lifted lambdas via `cmod1`) or
 ;; per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones). `--compiler-host` adds no diet of its own

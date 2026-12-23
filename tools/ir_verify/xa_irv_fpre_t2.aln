@@ -301,3 +301,729 @@
         (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)
         (xav-fp-bfs-explicit-targets (list ent) (put (map) ent t) bm cbm self-lbl ulbl iset m)))
     (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)))
+
+;;; ============================================================================
+;;; Tier-2 Width-Typed FP Value Tokens, 32-bit VFP Decoder, & Exact DAG Interner
+;;; ============================================================================
+
+;; Decode ARM64 8-bit VFP `fmov d, #imm` immediate `imm8` into its exact 64-bit IEEE-754 decimal bit string.
+(def xav-t2-a64-fmov-imm8-str ((imm8 i64)) -> str
+  (let* ((sgn (fxand (fxshr imm8 7) 1))
+         (b6 (fxand (fxshr imm8 6) 1))
+         (nb6 (fx- 1 b6))
+         (e10 (fxand (fxshr imm8 4) 3))
+         (exp11 (fxor (fxshl nb6 10) (fxor (fxshl (if (fx= b6 1) 255 0) 2) e10)))
+         (mant (fxand imm8 15))
+         (p48 281474976710656)
+         (p52 4503599627370496)
+         (mag (+ (* exp11 p52) (* mant p48))))
+    (str (if (fx= sgn 0) mag (- mag 18446744073709551616)))))
+
+;; Decode ARM64 8-bit VFP `fmov s, #imm` immediate `imm8` into its exact unsigned 32-bit IEEE-754 decimal bit string.
+(def xav-t2-a64-fmov-imm8-f32-str ((imm8 i64)) -> str
+  (let* ((sgn (fxand (fxshr imm8 7) 1))
+         (b6 (fxand (fxshr imm8 6) 1))
+         (nb6 (fx- 1 b6))
+         (e2 (fxand (fxshr imm8 4) 3))
+         (exp8 (fxor (fxshl nb6 7) (fxor (fxshl (if (fx= b6 1) 31 0) 2) e2)))
+         (mant (fxand imm8 15))
+         (bits32 (fxor (fxshl sgn 31) (fxor (fxshl exp8 23) (fxshl mant 19)))))
+    (str bits32)))
+
+;; Canonical unsigned 32-bit decimal bit string for any integer `v` (wrapping modulo 2^32).
+(def xav-t2-u32-str (v) -> str
+  (let ((u (mod v 4294967296)))
+    (str (if (< u 0) (+ u 4294967296) u))))
+
+;; Construct a fresh Tier-2 DAG interner `(vec key->id id->node id->has-call next-id overflow-p drop-budget)`.
+(def xav-t2-pool-new () -> vec
+  (vec (map) (map) (map) 0 nil 262144))
+
+;; True when Tier-2 DAG interner `pool` exceeded its hard node budget (`65536` nodes).
+(def xav-t2-pool-ovf-p ((pool vec)) -> bool
+  (not (null (at pool 4))))
+
+;; Build width-tagged Tier-2 parameter token (`"param32:<name>"` for 32-bit `f32`/`i32`, else `"param:<name>"`).
+(def xav-t2-param-tok ((pnm str) (pty str)) -> str
+  (cat (if (or (equal pty "f32") (equal pty "i32")) "param32:" "param:") pnm))
+
+;; True when token `tok` transitively references any `call:`/`call32:` leaf (O(1) for interned IDs and call tokens).
+(def- xav-t2-tok-has-call-p (tok (pool vec)) -> bool
+  (cond
+    ((not (stringp tok)) nil)
+    ((xav-str-starts-with-p tok "#") (has (at pool 2) tok))
+    ((or (xav-str-starts-with-p tok "call:") (xav-str-starts-with-p tok "call32:")) t)
+    (t (or (fx>= (string-find tok "call:" 0) 0) (fx>= (string-find tok "call32:" 0) 0)))))
+
+;; Intern node `(key node-list has-call)` under prefix `pfx` (`"#E"` or `"#L"`), capped at `65536` nodes in O(1).
+(def- xav-t2-intern-raw ((pool vec) (pfx str) (key str) node (has-c bool)) -> (values str vec)
+  (let ((k2i (at pool 0)))
+    (if (has k2i key)
+      (values (get k2i key) pool)
+      (let ((n (at pool 3)))
+        (if (or (at pool 4) (fx>= n 65536))
+          (values "#OVF" (vec k2i (at pool 1) (at pool 2) n t (at pool 5)))
+          (let* ((id (cat pfx (str n)))
+                 (k2i1 (put k2i key id))
+                 (i2e1 (put (at pool 1) id node))
+                 (hc1 (if has-c (put (at pool 2) id t) (at pool 2))))
+            (values id (vec k2i1 i2e1 hc1 (fx+ n 1) nil (at pool 5)))))))))
+
+;; Intern unary expression `(op ta)` in O(1) without expanding child strings or call sets.
+(def xav-t2-intern-un ((pool vec) (op str) (ta str)) -> (values str vec)
+  (let ((key (cat "(" op " " ta ")")))
+    (if (has (at pool 0) key)
+      (values (get (at pool 0) key) pool)
+      (xav-t2-intern-raw pool "#E" key (list op ta) (xav-t2-tok-has-call-p ta pool)))))
+
+;; Intern binary expression `(op ta tb)` in O(1), preserving exact operand order (no commutative sort, O(1) call flag).
+(def xav-t2-intern-bin ((pool vec) (op str) (ta str) (tb str)) -> (values str vec)
+  (let ((key (cat "(" op " " ta " " tb ")")))
+    (if (has (at pool 0) key)
+      (values (get (at pool 0) key) pool)
+      (xav-t2-intern-raw pool "#E" key (list op ta tb)
+        (or (xav-t2-tok-has-call-p ta pool) (xav-t2-tok-has-call-p tb pool))))))
+
+;; Build `(load base off)` token: keep flat base loads un-interned for phi-load subsumption; intern nested loads (`#L`).
+(def xav-t2-intern-load ((pool vec) (base str) (off-s str)) -> (values str vec)
+  (if (or (xav-str-starts-with-p base "(load ") (xav-str-starts-with-p base "#"))
+    (let ((key (cat "(load " base " " off-s ")")))
+      (if (has (at pool 0) key)
+        (values (get (at pool 0) key) pool)
+        (xav-t2-intern-raw pool "#L" key (list "load" base off-s) (xav-t2-tok-has-call-p base pool))))
+    (values (cat "(load " base " " off-s ")") pool)))
+
+;; True when token `tok` is already provably 32-bit zero-extended (idempotent under `zext32`).
+(def- xav-t2-tok-u32-p (tok (pool vec)) -> bool
+  (cond
+    ((not (stringp tok)) nil)
+    ((or (xav-str-starts-with-p tok "param32:") (xav-str-starts-with-p tok "call32:")) t)
+    ((and (fx> (len tok) 4) (string-eq-at tok 0 "imm:"))
+     (let ((v (string-to-number (sub tok 4 (len tok)))))
+       (and (numberp v) (>= v 0) (<= v 4294967295))))
+    ((has (at pool 1) tok)
+     (let ((op (car (get (at pool 1) tok))))
+       (or (equal op "zext32") (equal op "fadd32") (equal op "fsub32") (equal op "fmul32") (equal op "fdiv32")
+           (equal op "fmin32") (equal op "fmax32") (equal op "fneg32") (equal op "fabs32") (equal op "fsqrt32")
+           (equal op "f64tof32"))))
+    (t nil)))
+
+;; Apply exact 32-bit zero-extension (`zext32`) to token `tok`, folding already-32-bit tokens and numeric immediates.
+(def xav-t2-intern-zext32 ((pool vec) tok) -> (values str vec)
+  (cond
+    ((not (stringp tok)) (values tok pool))
+    ((xav-t2-tok-u32-p tok pool) (values tok pool))
+    ((and (fx> (len tok) 4) (string-eq-at tok 0 "imm:"))
+     (let ((v (string-to-number (sub tok 4 (len tok)))))
+       (if (numberp v)
+         (values (cat "imm:" (xav-t2-u32-str v)) pool)
+         (xav-t2-intern-un pool "zext32" tok))))
+    (t (xav-t2-intern-un pool "zext32" tok))))
+
+;; Iterative tail-recursive memoized DAG walk deciding whether interned tokens on `stk` reach `sub` within `rem` steps.
+(def- xav-t2-dag-sub-walk (stk i2e hc (sub str) memo (rem i64)) -> (values map i64)
+  (cond
+    ((null stk) (values memo rem))
+    ((fx<= rem 0) (values memo 0))
+    (t
+     (let* ((top (car stk)) (rest (cdr stk)) (id (cdr top)))
+       (cond
+         ((has memo id) (xav-t2-dag-sub-walk rest i2e hc sub memo rem))
+         ((fx= (car top) 1)
+          (let* ((nd (get i2e id))
+                 (h1 (get-or memo (nth 1 nd) nil))
+                 (h2 (if (pairp (cddr nd)) (get-or memo (nth 2 nd) nil) nil)))
+            (xav-t2-dag-sub-walk rest i2e hc sub (put memo id (or h1 h2)) rem)))
+         ((not (xav-str-starts-with-p id "#"))
+          (xav-t2-dag-sub-walk rest i2e hc sub (put memo id (fx>= (string-find id sub 0) 0)) rem))
+         ((not (has hc id))
+          (xav-t2-dag-sub-walk rest i2e hc sub (put memo id nil) rem))
+         ((not (has i2e id))
+          (xav-t2-dag-sub-walk rest i2e hc sub (put memo id t) rem))
+         (t
+          (let* ((nd (get i2e id))
+                 (c1 (nth 1 nd))
+                 (has-c2 (pairp (cddr nd)))
+                 (c2 (if has-c2 (nth 2 nd) nil))
+                 (s0 (cons (cons 1 id) rest))
+                 (s1 (if (and has-c2 (not (equal c2 c1)) (not (has memo c2))) (cons (cons 0 c2) s0) s0))
+                 (s2 (if (not (has memo c1)) (cons (cons 0 c1) s1) s1)))
+            (xav-t2-dag-sub-walk s2 i2e hc sub memo (fx- rem 1)))))))))
+
+;; Drop any value slot in `tmap` whose token mentions `sub` directly or transitively via memoized linear DAG walk.
+;; Fails closed by dropping any call-bearing slot if the per-function drop work budget reaches 0.
+(def xav-t2-drop-tok-sub-pool ((sub str) tmap (pool vec)) -> (values map vec)
+  (if (fx= (map-len tmap) 0)
+    (values tmap pool)
+    (let* ((i2e (at pool 1))
+           (hc (at pool 2))
+           (st (map-fold
+                 (lambda ((s vec) k v)
+                   (let ((acc (at s 0)) (memo (at s 1)) (rem (at s 2)))
+                     (cond
+                       ((not (and (xav-t2-val-key-p k) (stringp v))) s)
+                       ((not (xav-str-starts-with-p v "#"))
+                        (if (fx>= (string-find v sub 0) 0) (vec (del acc k) memo rem) s))
+                       ((not (has hc v)) s)
+                       ((has memo v) (if (get memo v) (vec (del acc k) memo rem) s))
+                       ((fx<= rem 0) (vec (del acc k) memo 0))
+                       (t
+                        (bind (m1 r1) (xav-t2-dag-sub-walk (list (cons 0 v)) i2e hc sub memo rem)
+                          (if (or (fx<= r1 0) (get-or m1 v t))
+                            (vec (del acc k) m1 r1)
+                            (vec acc m1 r1)))))))
+                 (vec tmap (map) (at pool 5)) tmap)))
+      (values (at st 0) (vec (at pool 0) i2e hc (at pool 3) (at pool 4) (at st 2))))))
+
+;; True when `nd` is an exact AArch64 scalar `f32` sNaN-quieting wrapper `(fadd32 X imm:2147483648)` (`X + (-0.0f)`).
+(def- xav-t2-a64-quiet-node-p (nd) -> bool
+  (and (pairp nd) (equal (nth 0 nd) "fadd32") (pairp (cddr nd)) (equal (nth 2 nd) "imm:2147483648")))
+
+;; Iterative memoized DAG equivalence checking `obs` against `exp` on AArch64, permitting ONLY exact RHS `-0.0f`
+;; quieting `(fadd32 Y imm:2147483648)` on scalar `f32` binary ops `fadd32`/`fsub32`/`fmul32`/`fdiv32`.
+(def- xav-t2-a64-eq-wl (stk i2e seen (rem i64)) -> bool
+  (cond
+    ((null stk) t)
+    ((fx<= rem 0) nil)
+    (t
+     (let* ((p (car stk)) (rest (cdr stk)) (o (car p)) (e (cdr p)))
+       (cond
+         ((equal o e) (xav-t2-a64-eq-wl rest i2e seen rem))
+         (t
+          (let ((pk (cat o "=" e)))
+            (cond
+              ((has seen pk) (xav-t2-a64-eq-wl rest i2e seen rem))
+              ((not (and (has i2e o) (has i2e e))) nil)
+              (t
+               (let* ((no (get i2e o)) (ne (get i2e e))
+                      (op1 (nth 0 no)) (op2 (nth 0 ne))
+                      (bin1 (pairp (cddr no))) (bin2 (pairp (cddr ne))))
+                 (cond
+                   ((or (not (equal op1 op2)) (not (eq bin1 bin2))) nil)
+                   ((not bin1)
+                    (xav-t2-a64-eq-wl (cons (cons (nth 1 no) (nth 1 ne)) rest) i2e (put seen pk t) (fx- rem 1)))
+                   (t
+                    (let* ((a1 (nth 1 no)) (b1 (nth 2 no)) (a2 (nth 1 ne)) (b2 (nth 2 ne))
+                           (q-op (or (equal op1 "fadd32") (equal op1 "fsub32") (equal op1 "fmul32") (equal op1 "fdiv32")))
+                           (nb1 (if (and q-op (not (equal b1 b2)) (has i2e b1)) (get i2e b1) nil))
+                           (nb2 (if (and (not (null nb1)) (has i2e b2)) (get i2e b2) nil))
+                           (b1u (if (and (xav-t2-a64-quiet-node-p nb1) (not (xav-t2-a64-quiet-node-p nb2)))
+                                  (nth 1 nb1) b1)))
+                      (xav-t2-a64-eq-wl (cons (cons a1 a2) (cons (cons b1u b2) rest))
+                        i2e (put seen pk t) (fx- rem 1)))))))))))))))
+
+;; True when observed MIR token `tok` matches expected AIR-L token `exp-tok` on `arch` (exact equality on x86-64;
+;; on AArch64 also validates permitted scalar `f32` RHS `-0.0f` sNaN quieting inside `fadd32`/`fsub32`/`fmul32`/`fdiv32`).
+(def xav-t2-tok-match-arch-p ((arch str) tok (exp-tok str) (pool vec)) -> bool
+  (cond
+    ((not (stringp tok)) nil)
+    ((equal tok exp-tok) t)
+    ((not (equal arch "a64")) nil)
+    (t (xav-t2-a64-eq-wl (list (cons tok exp-tok)) (at pool 1) (map) 65536))))
+
+;; Bounded diagnostic expansion of interned token `tok` (`depth <= 12`, `rem <= 256` bytes), returning `(values str rem)`.
+(def- xav-t2-render-step (tok (i2e map) (depth i64) (rem i64)) -> (values str i64)
+  (cond
+    ((not (stringp tok)) (values "<undef>" (fx- rem 7)))
+    ((fx<= rem 0) (values "..." 0))
+    ((not (has i2e tok))
+     (if (fx<= (len tok) rem)
+       (values tok (fx- rem (len tok)))
+       (values (cat (sub tok 0 (if (fx> rem 3) (fx- rem 3) 0)) "...") 0)))
+    ((fx<= depth 0) (values "..." (fx- rem 3)))
+    (t
+     (let* ((nd (get i2e tok))
+            (op (nth 0 nd))
+            (d1 (fx- depth 1))
+            (p0 (cat "(" op " "))
+            (r0 (fx- rem (fx+ (len p0) 1))))
+       (if (fx<= r0 0)
+         (values "..." 0)
+         (bind (s1 r1) (xav-t2-render-step (nth 1 nd) i2e d1 r0)
+           (cond
+             ((null (cddr nd)) (values (cat p0 s1 ")") r1))
+             ((fx<= r1 1) (values (cat p0 s1 " ...)") 0))
+             (t
+              (bind (s2 r2) (xav-t2-render-step (nth 2 nd) i2e d1 (fx- r1 1))
+                (values (cat p0 s1 " " s2 ")") r2))))))))))
+
+;; Render token `tok` into a human-readable bounded string (`<= 256` bytes) for Tier-2 mismatch diagnostics.
+(def xav-t2-render-tok (tok (pool vec)) -> str
+  (bind (s _r) (xav-t2-render-step tok (at pool 1) 12 256) s))
+
+;; Decode AIR `(f X)` float literal into its exact unsigned 32-bit `f32` decimal bit string, or nil.
+(def- xav-t2-air-f32-lit-str (op)
+  (if (not (and (pairp op) (fx= (xav-list-len op) 2) (equal (xav-air-id (car op)) "f")))
+    nil
+    (let ((v (nth 1 op)))
+      (cond
+        ((f64p v) (str (f64->f32-bits v)))
+        ((numberp v) (str (f64->f32-bits (f64 v))))
+        ((or (stringp v) (symbolp v))
+         (let ((s (if (stringp v) v (symbol-to-string v))))
+           (cond
+             ((or (equal s "inf") (equal s "+inf") (equal s "+Inf") (equal s "Inf")) "2139095040")
+             ((or (equal s "-inf") (equal s "-Inf")) "4286578688")
+             ((or (equal s "nan") (equal s "NaN")) "2143289344")
+             ((or (equal s "-0.0") (equal s "-0")) "2147483648")
+             ((and (fx> (len s) 0)
+                   (let ((c (byte s 0))) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 43) (fx= c 46))))
+              (str (f64->f32-bits (f64 s))))
+             (t nil))))
+        (t nil)))))
+
+;; Build width-typed interned expected AIR-L token for `(= (vid dty) rhs)`: returns `(values tok-or-nil pool1)`.
+(def xav-t2-air-rhs-tok ((op str) (dty str) rhs (n i64) acc (hclean bool) f64v1 pc (pool vec))
+  (let ((is-f32 (equal dty "f32")) (is-f64 (equal dty "f64")))
+    (cond
+      ((and (equal op "l.bitcast") (fx>= n 3))
+       (let ((a2 (nth 2 rhs)))
+         (cond
+           ((and (or is-f32 (equal dty "i32")) (pairp a2) (fx= (xav-list-len a2) 2)
+                 (equal (xav-air-id (car a2)) "i") (numberp (nth 1 a2)))
+            (values (cat "imm:" (xav-t2-u32-str (nth 1 a2))) pool))
+           ((or is-f32 (equal dty "i32"))
+            (let ((ta (xav-t2-air-op-tok a2 acc)))
+              (if (stringp ta) (xav-t2-intern-zext32 pool ta) (values nil pool))))
+           (t (values (xav-t2-air-op-tok a2 acc) pool)))))
+      ((and (equal op "l.trunc") (equal dty "i32") (fx>= n 3))
+       (let ((a2 (nth 2 rhs)))
+         (if (and (pairp a2) (fx= (xav-list-len a2) 2) (equal (xav-air-id (car a2)) "i") (numberp (nth 1 a2)))
+           (values (cat "imm:" (xav-t2-u32-str (nth 1 a2))) pool)
+           (let ((ta (xav-t2-air-op-tok a2 acc)))
+             (if (stringp ta) (xav-t2-intern-zext32 pool ta) (values nil pool))))))
+      ((and (or (equal op "l.const.i64") (equal op "l.const") (equal op "l.const.f64"))
+            (fx>= n 2) (pairp (nth 1 rhs)) (equal (xav-air-id (car (nth 1 rhs))) "i") (numberp (nth 1 (nth 1 rhs))))
+       (values (cat "imm:" (str (nth 1 (nth 1 rhs)))) pool))
+      ((and (equal op "h.const") (fx>= n 2) (pairp (nth 1 rhs))
+            (equal (xav-air-id (car (nth 1 rhs))) "i") (fixnump (nth 1 (nth 1 rhs))))
+       (values (cat "imm:" (str (fxshl (nth 1 (nth 1 rhs)) 3))) pool))
+      ((and (or (equal op "l.copy") (equal op "h.refine") (equal op "l.bits.f64") (equal op "l.f64.bits")) (fx>= n 2))
+       (values (xav-t2-air-op-tok (nth 1 rhs) acc) pool))
+      ((and (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
+                (equal op "l.fmin") (equal op "l.fmax"))
+            (fx>= n 3) (or is-f32 is-f64))
+       (let ((ta (xav-t2-air-op-tok (nth 1 rhs) acc)) (tb (xav-t2-air-op-tok (nth 2 rhs) acc)))
+         (if (and (stringp ta) (stringp tb))
+           (xav-t2-intern-bin pool (cat (sub op 2 (len op)) (if is-f32 "32" "")) ta tb)
+           (values nil pool))))
+      ((and (or (equal op "l.fneg") (equal op "l.fabs") (equal op "l.fsqrt")) (fx>= n 2) (or is-f32 is-f64))
+       (let ((ta (xav-t2-air-op-tok (nth 1 rhs) acc)))
+         (if (stringp ta)
+           (xav-t2-intern-un pool (cat (sub op 2 (len op)) (if is-f32 "32" "")) ta)
+           (values nil pool))))
+      ((and (or (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")) (fx>= n 2) is-f64)
+       (let ((ta (xav-t2-air-op-tok (nth 1 rhs) acc)))
+         (if (stringp ta) (xav-t2-intern-un pool (sub op 2 (len op)) ta) (values nil pool))))
+      ((and (or (equal op "l.cvt.f64.i64") (equal op "l.i64.to.f64")) (fx>= n 2))
+       (let ((ta (xav-t2-air-op-tok (nth 1 rhs) acc)))
+         (if (stringp ta) (xav-t2-intern-un pool "i2f" ta) (values nil pool))))
+      ((equal op "l.clo.self") (values "clo:self" pool))
+      ((and (equal op "h.f64.unbox") (fx>= n 2))
+       (let ((ta (xav-t2-air-op-tok (nth 1 rhs) acc)))
+         (if (stringp ta) (xav-t2-intern-load pool ta "3") (values nil pool))))
+      ((and (equal op "call.rt") (fx>= n 3) (equal (xav-t2-air-call-name (nth 1 rhs)) "rt_f64_unbox"))
+       (let ((ta (xav-t2-air-op-tok (nth 2 rhs) acc)))
+         (if (stringp ta) (xav-t2-intern-load pool ta "3") (values nil pool))))
+      ((and (equal op "l.load") (fx>= n 4) (pairp (nth 3 rhs))
+            (equal (xav-air-id (car (nth 3 rhs))) "i") (fixnump (nth 1 (nth 3 rhs))))
+       (let ((ta (xav-t2-air-op-tok (nth 2 rhs) acc)))
+         (if (and (stringp ta) (or hclean (xav-t2-air-f64-unbox-load-p rhs f64v1) (has pc ta)))
+           (xav-t2-intern-load pool ta (str (nth 1 (nth 3 rhs))))
+           (values nil pool))))
+      ((and (or (equal op "l.cvt.f64.f32") (equal op "l.f32.to.f64")) (fx>= n 2))
+       (let ((ta (xav-t2-air-op-tok (nth 1 rhs) acc)))
+         (if (stringp ta) (xav-t2-intern-un pool "f32tof64" ta) (values nil pool))))
+      ((and (or (equal op "l.cvt.f32.f64") (equal op "l.f64.to.f32")) (fx>= n 2) is-f32)
+       (let ((fl (xav-t2-air-f32-lit-str (nth 1 rhs))))
+         (if (stringp fl)
+           (values (cat "imm:" fl) pool)
+           (let ((ta (xav-t2-air-op-tok (nth 1 rhs) acc)))
+             (if (stringp ta) (xav-t2-intern-un pool "f64tof32" ta) (values nil pool))))))
+      (t (values nil pool)))))
+
+;; Width-typed interned step for x86-64 scalar FP binary/unary/convert ops: returns `(values hit-p tmap1 pool1)`.
+(def xav-t2-step-x64-fp (op ins (idx i64) tmap (pool vec))
+  (cond
+    ((and (fixnump op)
+          (or (and (fx>= op 86) (fx<= op 89)) (fx= op 118) (fx= op 119) (fx= op 184) (fx= op 185)
+              (fx= op 413) (fx= op 414) (fx= op 417) (fx= op 418))
+          (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (let* ((dk (cat "f:" (str (nth 1 ins)))) (sk (cat "f:" (str (nth 2 ins))))
+            (ta (if (has tmap dk) (get tmap dk) nil)) (tb (if (has tmap sk) (get tmap sk) nil))
+            (bop (case op
+                   (86 "fadd") (87 "fsub") (88 "fmul") (89 "fdiv") (184 "fmin") (185 "fmax")
+                   (118 "fadd32") (413 "fsub32") (119 "fmul32") (414 "fdiv32") (417 "fmin32") (else "fmax32"))))
+       (if (and (stringp ta) (stringp tb))
+         (bind (nt p1) (xav-t2-intern-bin pool bop ta tb) (values t (put tmap dk nt) p1))
+         (values t (put tmap dk (cat "inst:" (str idx))) pool))))
+    ((and (or (equal op 90) (equal op 415)
+              (and (equal op 262) (fx>= (xav-list-len ins) 4) (fixnump (nth 3 ins))
+                   (fx>= (nth 3 ins) 9) (fx<= (nth 3 ins) 11)))
+          (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (let* ((dk (cat "f:" (str (nth 1 ins)))) (sk (cat "f:" (str (nth 2 ins))))
+            (ta (if (has tmap sk) (get tmap sk) nil))
+            (uop (cond ((equal op 90) "fsqrt") ((equal op 415) "fsqrt32")
+                       ((fx= (nth 3 ins) 9) "ffloor") ((fx= (nth 3 ins) 10) "fceil") (t "ftrunc"))))
+       (if (stringp ta)
+         (bind (nt p1) (xav-t2-intern-un pool uop ta) (values t (put tmap dk nt) p1))
+         (values t (put tmap dk (cat "inst:" (str idx))) pool))))
+    ((and (or (equal op 92) (equal op 116) (equal op 117))
+          (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (let* ((dk (cat "f:" (str (nth 1 ins))))
+            (sk (cat (if (equal op 92) "g:" "f:") (str (nth 2 ins))))
+            (ta (if (has tmap sk) (get tmap sk) nil))
+            (uop (cond ((equal op 92) "i2f") ((equal op 116) "f32tof64") (t "f64tof32"))))
+       (if (stringp ta)
+         (bind (nt p1) (xav-t2-intern-un pool uop ta) (values t (put tmap dk nt) p1))
+         (values t (put tmap dk (cat "inst:" (str idx))) pool))))
+    ;; x86-64 GPR sign-mask lowerings for `l.fabs`/`l.fneg` (`f32`/`f64`) and 32-bit zero-extending `mov r32, r32` (56).
+    ((and (fixnump op) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
+          (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)) (fixnump (nth 2 ins))
+          (or (and (fx= op 31) (fx= (nth 2 ins) 2147483647))
+              (and (fx= op 33) (or (fx= (nth 2 ins) -2147483648) (fx= (nth 2 ins) 1)))
+              (and (or (fx= op 34) (fx= op 35)) (fx= (nth 2 ins) 1))
+              (and (fx= op 183) (or (fx= (nth 2 ins) 63) (fx= (nth 2 ins) 1)))
+              (fx= op 56)))
+     (let* ((dk (cat "g:" (str (nth 1 ins))))
+            (sk (cat "g:" (str (if (fx= op 56) (nth 2 ins) (nth 1 ins)))))
+            (ta (if (has tmap sk) (get tmap sk) nil))
+            (nd (if (and (stringp ta) (has (at pool 1) ta)) (get (at pool 1) ta) nil))
+            (nop (if (pairp nd) (car nd) "")))
+       (cond
+         ((not (stringp ta)) (values t (put tmap dk (cat "inst:" (str idx))) pool))
+         ((fx= op 31)
+          (bind (nt p1) (xav-t2-intern-un pool "fabs32" ta) (values t (put tmap dk nt) p1)))
+         ((and (fx= op 33) (fx= (nth 2 ins) -2147483648))
+          (bind (nt p1) (xav-t2-intern-un pool "xor_s32" ta) (values t (put tmap dk nt) p1)))
+         ((and (fx= op 56) (equal nop "xor_s32"))
+          (bind (nt p1) (xav-t2-intern-un pool "fneg32" (nth 1 nd)) (values t (put tmap dk nt) p1)))
+         ((fx= op 56)
+          (bind (nt p1) (xav-t2-intern-zext32 pool ta) (values t (put tmap dk nt) p1)))
+         ((fx= op 34)
+          (bind (nt p1) (xav-t2-intern-un pool "shl1" ta) (values t (put tmap dk nt) p1)))
+         ((and (fx= op 35) (equal nop "shl1"))
+          (bind (nt p1) (xav-t2-intern-un pool "fabs" (nth 1 nd)) (values t (put tmap dk nt) p1)))
+         ((and (fx= op 183) (fx= (nth 2 ins) 63))
+          (bind (nt p1) (xav-t2-intern-un pool "ror63" ta) (values t (put tmap dk nt) p1)))
+         ((and (fx= op 33) (equal nop "ror63"))
+          (bind (nt p1) (xav-t2-intern-un pool "ror63_x1" (nth 1 nd)) (values t (put tmap dk nt) p1)))
+         ((and (fx= op 183) (fx= (nth 2 ins) 1) (equal nop "ror63_x1"))
+          (bind (nt p1) (xav-t2-intern-un pool "fneg" (nth 1 nd)) (values t (put tmap dk nt) p1)))
+         (t (values t (put tmap dk (cat "inst:" (str idx))) pool)))))
+    (t (values nil tmap pool))))
+
+;; Width-typed interned step for AArch64 scalar FP imm/move/binary/unary/convert ops: returns `(values hit-p tmap1 pool1)`.
+(def xav-t2-step-a64-fp (op ins (idx i64) tmap (pool vec))
+  (cond
+    ((and (eq op 'fmov-di) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (values t (put tmap (cat "f:" (str (nth 1 ins))) (cat "imm:" (xav-t2-a64-fmov-imm8-str (nth 2 ins)))) pool))
+    ((and (eq op 'fmov-si) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (values t (put tmap (cat "f:" (str (nth 1 ins))) (cat "imm:" (xav-t2-a64-fmov-imm8-f32-str (nth 2 ins)))) pool))
+    ((and (eq op 'fmov-ss) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (let* ((dk (cat "f:" (str (nth 1 ins)))) (sk (cat "f:" (str (nth 2 ins))))
+            (st (if (has tmap sk) (get tmap sk) nil)))
+       (if (stringp st)
+         (bind (nt p1) (xav-t2-intern-zext32 pool st) (values t (put tmap dk nt) p1))
+         (values t (put tmap dk (cat "inst:" (str idx))) pool))))
+    ((and (eq op 'fmov-sx) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (let* ((dk (cat "f:" (str (nth 1 ins)))) (rs (nth 2 ins)) (sk (cat "g:" (str rs)))
+            (gt (if (has tmap sk) (get tmap sk) nil)))
+       (cond
+         ((fx= rs 31) (values t (put tmap dk "imm:0") pool))
+         ((stringp gt) (bind (nt p1) (xav-t2-intern-zext32 pool gt) (values t (put tmap dk nt) p1)))
+         (t (values t (put tmap dk (cat "inst:" (str idx))) pool)))))
+    ((and (eq op 'fmov-xs) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (let* ((sk (cat "f:" (str (nth 2 ins)))) (dk (cat "g:" (str (nth 1 ins))))
+            (st (if (has tmap sk) (get tmap sk) nil)))
+       (if (stringp st)
+         (bind (nt p1) (xav-t2-intern-zext32 pool st) (values t (put tmap dk nt) p1))
+         (values t (put tmap dk (cat "inst:" (str idx))) pool))))
+    ((and (or (eq op 'fadd-d) (eq op 'fsub-d) (eq op 'fmul-d) (eq op 'fdiv-d) (eq op 'fmin-d) (eq op 'fmax-d)
+              (eq op 'fadd-s) (eq op 'fsub-s) (eq op 'fmul-s) (eq op 'fdiv-s))
+          (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)) (fixnump (nth 3 ins)))
+     (let* ((dk (cat "f:" (str (nth 1 ins))))
+            (ta (if (has tmap (cat "f:" (str (nth 2 ins)))) (get tmap (cat "f:" (str (nth 2 ins)))) nil))
+            (tb (if (has tmap (cat "f:" (str (nth 3 ins)))) (get tmap (cat "f:" (str (nth 3 ins)))) nil))
+            (bop (case op
+                   (fadd-d "fadd") (fsub-d "fsub") (fmul-d "fmul") (fdiv-d "fdiv") (fmin-d "fmin") (fmax-d "fmax")
+                   (fadd-s "fadd32") (fsub-s "fsub32") (fmul-s "fmul32") (else "fdiv32"))))
+       (if (and (stringp ta) (stringp tb))
+         (bind (nt p1) (xav-t2-intern-bin pool bop ta tb) (values t (put tmap dk nt) p1))
+         (values t (put tmap dk (cat "inst:" (str idx))) pool))))
+    ((and (or (eq op 'fneg-d) (eq op 'fabs-d) (eq op 'fsqrt-d) (eq op 'fneg-s) (eq op 'fabs-s) (eq op 'fsqrt-s)
+              (eq op 'frintm-d) (eq op 'frintp-d) (eq op 'frintz-d) (eq op 'fcvt-ds) (eq op 'fcvt-sd) (eq op 'scvtf-dx))
+          (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
+     (let* ((dk (cat "f:" (str (nth 1 ins))))
+            (sk (cat (if (eq op 'scvtf-dx) "g:" "f:") (str (nth 2 ins))))
+            (ta (cond ((and (eq op 'scvtf-dx) (fx= (nth 2 ins) 31)) "imm:0") ((has tmap sk) (get tmap sk)) (t nil)))
+            (uop (case op
+                   (fneg-d "fneg") (fabs-d "fabs") (fsqrt-d "fsqrt")
+                   (fneg-s "fneg32") (fabs-s "fabs32") (fsqrt-s "fsqrt32")
+                   (frintm-d "ffloor") (frintp-d "fceil") (frintz-d "ftrunc")
+                   (scvtf-dx "i2f") (fcvt-ds "f32tof64") (else "f64tof32"))))
+       (if (stringp ta)
+         (bind (nt p1) (xav-t2-intern-un pool uop ta) (values t (put tmap dk nt) p1))
+         (values t (put tmap dk (cat "inst:" (str idx))) pool))))
+    (t (values nil tmap pool))))
+
+;;; ============================================================================
+;;; R2 Unit Tests: CT Transfers (x64 416 + A64 fcsel-s/d) & Tier-2 Typing/DAG
+;;; ============================================================================
+
+;; Construct a minimal CT check context map for direct transfer unit tests.
+(def- xav-r2-ct-ctx ((nm str)) -> xai-cfg-map
+  (put (put (put (put (put (put (map) "check" t) "vseen" (map)) "viol" nil) "fnname" nm) "fn" nm) "iv" (vec)))
+
+;; Direct CT transfer tests for x86-64 opcode 416 (`ucomiss`) and AArch64 `fcsel-s`/`fcsel-d`.
+(def- xav-r2-ct-transfer-tests () -> str
+  (let* ((c0 (xav-r2-ct-ctx "ct_ucomiss"))
+         (st0 (xcb-set-flags (xcb-set (xcb-set (xcb-entry-state nil nil) 16 (xct-const 111)) 17 (xct-const 222))
+                nil (list 'cmp (xct-const 5) (xct-const 5)))))
+    (bind (c1 st1 _k1 _e1) (xcb-step-simd c0 st0 '(416 0 1) 1)
+      (let ((fl1 (xcb-flags st1)))
+        (cond
+          ((not (null (get c1 "viol"))) "ct-416-pub: unexpected violation on public ucomiss")
+          ((not (null (at fl1 0))) "ct-416-pub: flags must be public")
+          ((not (null (at fl1 1))) "ct-416-pub: stale known-flag predicate must be cleared")
+          ((not (equal (xcb-reg st1 16) (xct-const 111))) "ct-416-pub: xmm0 must not be modified")
+          ((not (equal (xcb-reg st1 17) (xct-const 222))) "ct-416-pub: xmm1 must not be modified")
+          (t
+           (let ((sts (xcb-set st0 17 (xct-top))))
+             (bind (c2 st2 _k2 _e2) (xcb-step-simd c0 sts '(416 0 1) 2)
+               (cond
+                 ((null (get c2 "viol")) "ct-416-sec: secret ucomiss must fail closed")
+                 ((not (at (xcb-flags st2) 0)) "ct-416-sec: flags must be secret")
+                 ((not (equal (xcb-reg st2 16) (xct-const 111))) "ct-416-sec: xmm0 must remain intact")
+                 (t (let ((e-s (xav-r2-ct-fcsel-one 'fcsel-s)))
+                      (if (equal e-s "") (xav-r2-ct-fcsel-one 'fcsel-d) e-s))))))))))))
+
+;; Verify AArch64 `fcsel-s` or `fcsel-d` selector taint (public arms + secret NZCV) and known-flag selection.
+(def- xav-r2-ct-fcsel-one (op) -> str
+  (let* ((nm (str op))
+         (c0 (xav-r2-ct-ctx nm))
+         (st0 (xcb-set (xcb-set (xca-entry-state nil nil) 33 (xct-const 11)) 34 (xct-const 22)))
+         (st-sec (xcb-set-flags st0 t nil)))
+    (bind (cs sts _ks _es) (xca-step-simd c0 st-sec (list op 0 1 2 "mi") 1)
+      (cond
+        ((not (xct-s (xcb-reg sts 32))) (cat nm "-sec-nzcv: dst must be tainted secret when NZCV is secret"))
+        ((null (get cs "viol")) (cat nm "-sec-nzcv: secret selector must trigger FP-sink violation"))
+        (t
+         (let ((st-cmp0 (xcb-set st0 0 (xct-const 5))))
+           (bind (cc0 st-eq _kc _ec) (xca-step-cmp c0 st-cmp0 '(cmp-i 0 5) 2)
+             (bind (ct stt _kt _et) (xca-step-simd cc0 st-eq (list op 0 1 2 "eq") 3)
+               (bind (cf stf _kf _ef) (xca-step-simd cc0 st-eq (list op 0 1 2 "ne") 4)
+                 (cond
+                   ((not (null (get ct "viol"))) (cat nm "-known-t: unexpected violation"))
+                   ((not (equal (xcb-reg stt 32) (xct-const 11))) (cat nm "-known-t: expected true arm const 11"))
+                   ((not (null (get cf "viol"))) (cat nm "-known-f: unexpected violation"))
+                   ((not (equal (xcb-reg stf 32) (xct-const 22))) (cat nm "-known-f: expected false arm const 22"))
+                   (t "")))))))))))
+
+;; Build synthetic 9-FP-arg Tier-2 `(fents . lmod)` fixture for `arch` (`"a64"` or `"x64"`), element type `ty` (`f64`/`f32`),
+;; AIR rhs `air-rhs`, and MIR sequence `mir-body` computing out-slot 0 into FP reg 0 (`d0`/`xmm0`).
+(def- xav-r2-mk-t2-case ((arch str) ty air-rhs mir-body)
+  (let* ((a64-p (equal arch "a64"))
+         (ty-s (symbol-to-string ty))
+         (ps (list (list 'p0 ty) (list 'p1 ty) (list 'p2 ty) (list 'p3 ty) (list 'p4 ty)
+                   (list 'p5 ty) (list 'p6 ty) (list 'p7 ty) (list 'p8 ty)))
+         (preps (list ty ty ty ty ty ty ty ty ty))
+         (lay (xav-t2-recompute-layout arch '(fs-stack) preps))
+         (rows (car lay))
+         (t2-callee (list 'tier2-v1 (list 'sig (cons 'params preps) (list 'rets ty) '(fs-stack))
+                          (cons 'layout rows) 1 0 '(entry-copy 0 0) '(calls)))
+         (air-callee (list 'func 'callee ps '-> (list ty) '(attrs fs-stack)
+                           (list 'block 'b0 ps '(ret p0))))
+         (c-abi (list 'attr 'abi (list '(fs-stack) (cons 'params preps) (list 'rets ty))))
+         (c-call (list '= (list 'rv ty) (list 'call '(sym callee) 'v0 'v0 'v0 'v0 'v0 'v0 'v0 'v0 'v0) c-abi))
+         (cps (list (list 'p0 ty) (list 'p1 ty)))
+         (air-caller (list 'func 'caller cps '-> (list ty) '(attrs)
+                           (list 'block 'b0 cps (list '= (list 'v0 ty) air-rhs) c-call '(ret rv))))
+         (lmod (list 'air-module 'm air-callee air-caller))
+         (pro (if a64-p '((lbl "xfn_caller") (sub-i 31 31 16)) '((0 "xfn_caller") (12 4 16))))
+         (n-pre (fx+ (xav-list-len pro) (xav-list-len mir-body)))
+         (st-ins (if a64-p '(str-d 0 31 0) '(96 4 0 0)))
+         (cl-ins (if a64-p '(bl "xfn_callee") '(9 "xfn_callee")))
+         (epi (if a64-p '((add-i 31 31 16) (ret)) '((11 4 16) (21))))
+         (full-mir (append pro (append mir-body (cons st-ins (cons cl-ins epi)))))
+         (clay (car (xav-t2-recompute-layout arch 'legacy (list ty ty))))
+         (t2-caller (list 'tier2-v1 (list 'sig (list 'params ty ty) (list 'rets ty) 'legacy)
+                          (cons 'layout clay) 0 16 '(entry-copy 0 0)
+                          (list 'calls (list (fx+ n-pre 1) "xfn_callee" 1 (list 0 'v0 n-pre)))))
+         (ev-ce (if a64-p (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls)) '(air-fn "callee") t2-callee)
+                  (list 'ev 1 '(air-fn "callee") t2-callee)))
+         (ev-cr (if a64-p (list 'ev 1 '(csp-v1 16 -1 (imap) (def) (use) (calls)) '(air-fn "caller") t2-caller)
+                  (list 'ev 1 '(air-fn "caller") t2-caller)))
+         (ce-mir (if a64-p '((lbl "xfn_callee") (ret)) '((0 "xfn_callee") (21))))
+         (fents (list (list "xfn_callee" 0 0 t ce-mir nil ev-ce)
+                      (list "xfn_caller" 0 16 t full-mir nil ev-cr))))
+    (cons fents lmod)))
+
+;; Build an `N`-step shared-subexpression `fadd32` doubling chain `(air-insts . mir-insts)` without tree expansion.
+(def- xav-r2-mk-dag-chain ((k i64) (n i64) (forge-last bool) air-acc mir-acc)
+  (if (fx> k n)
+    (cons (reverse air-acc) (reverse mir-acc))
+    (let* ((prev (if (fx= k 1) 'p0 (string-to-symbol (cat "d" (str (fx- k 1))))))
+           (cur (if (fx= k n) 'v0 (string-to-symbol (cat "d" (str k)))))
+           (ai (list '= (list cur 'f32) (list 'l.fadd prev prev)))
+           (mi (if (and forge-last (fx= k n)) '(fsub-s 0 0 0) '(fadd-s 0 0 0))))
+      (xav-r2-mk-dag-chain (fx+ k 1) n forge-last (cons ai air-acc) (cons mi mir-acc)))))
+
+;; Run one synthetic Tier-2 case asserting pass (`want-ok=t`) or fail containing `need` (`want-ok=nil`).
+(def- xav-r2-check-t2 ((tag str) (arch str) ty air-rhs mir-body (want-ok bool) (need str)) -> str
+  (let ((c (xav-r2-mk-t2-case arch ty air-rhs mir-body)))
+    (bind (ok msg) (xav-tier2-verify-mod arch (car c) (cdr c) t)
+      (cond
+        ((and want-ok (not ok)) (cat tag ": expected PASS, got FAIL: " msg))
+        ((and (not want-ok) ok) (cat tag ": expected FAIL (" need "), got PASS"))
+        ((and (not want-ok) (fx> (len need) 0) (fx< (string-find msg need 0) 0))
+         (cat tag ": expected '" need "' in '" msg "'"))
+        (t "")))))
+
+;; Run all R2 Tier-2 width-typing, `fmov-si`, operand-order, and DAG-scaling unit tests.
+(def- xav-r2-t2-typing-and-dag-tests () -> str
+  (let* ((e0 (cond
+               ((not (equal (xav-t2-a64-fmov-imm8-f32-str 112) "1065353216")) "fmov-si-112 != 1065353216")
+               ((not (equal (xav-t2-a64-fmov-imm8-f32-str 240) "3212836864")) "fmov-si-240 != 3212836864")
+               ((not (equal (xav-t2-a64-fmov-imm8-str 112) "4607182418800017408")) "fmov-di-112 != f64 1.0")
+               (t "")))
+         (e1 (if (equal e0 "") (xav-r2-check-t2 "a64-fmov-di-ok" "a64" 'f64 '(l.bitcast (type f64) (i 4607182418800017408)) '((fmov-di 0 112)) t "") e0))
+         (e2 (if (equal e1 "") (xav-r2-check-t2 "a64-fmov-si-forge" "a64" 'f64 '(l.bitcast (type f64) (i 4607182418800017408)) '((fmov-si 0 112)) nil "imm:1065353216") e1))
+         (e3 (if (equal e2 "") (xav-r2-check-t2 "a64-fmov-si-f32-ok" "a64" 'f32 '(l.bitcast (type f32) (i 1065353216)) '((fmov-si 0 112)) t "") e2))
+         (e4 (if (equal e3 "") (xav-r2-check-t2 "a64-fmov-si-cvt-ok" "a64" 'f32 '(l.cvt.f32.f64 (f 1.0)) '((fmov-si 0 112)) t "") e3))
+         (e5 (if (equal e4 "") (xav-r2-check-t2 "a64-fmov-di-on-f32-forge" "a64" 'f32 '(l.bitcast (type f32) (i 1065353216)) '((fmov-di 0 112)) nil "4607182418800017408") e4))
+         (e6 (if (equal e5 "") (xav-r2-check-t2 "a64-fsub-d-ok" "a64" 'f64 '(l.fsub p0 p1) '((fsub-d 0 0 1)) t "") e5))
+         (e7 (if (equal e6 "") (xav-r2-check-t2 "a64-fsub-s-forge" "a64" 'f64 '(l.fsub p0 p1) '((fsub-s 0 0 1)) nil "fsub32") e6))
+         (e8 (if (equal e7 "") (xav-r2-check-t2 "a64-fsub-s-ok" "a64" 'f32 '(l.fsub p0 p1) '((fsub-s 0 0 1)) t "") e7))
+         (e9 (if (equal e8 "") (xav-r2-check-t2 "a64-fabs-s-ok" "a64" 'f32 '(l.fabs p0) '((fabs-s 0 0)) t "") e8))
+         (e10 (if (equal e9 "") (xav-r2-check-t2 "a64-fabs-d-forge" "a64" 'f32 '(l.fabs p0) '((fabs-d 0 0)) nil "(fabs ") e9))
+         (e11 (if (equal e10 "") (xav-r2-check-t2 "x64-subsd-ok" "x64" 'f64 '(l.fsub p0 p1) '((87 0 1)) t "") e10))
+         (e12 (if (equal e11 "") (xav-r2-check-t2 "x64-subss-forge" "x64" 'f64 '(l.fsub p0 p1) '((413 0 1)) nil "fsub32") e11))
+         (e13 (if (equal e12 "") (xav-r2-check-t2 "x64-subss-ok" "x64" 'f32 '(l.fsub p0 p1) '((413 0 1)) t "") e12))
+         (e14 (if (equal e13 "") (xav-r2-check-t2 "a64-fadd-order-forge" "a64" 'f32 '(l.fadd p0 p1) '((fadd-s 0 1 0)) nil "(fadd32 param32:p1 param32:p0)") e13)))
+    (if (not (equal e14 ""))
+      e14
+      (let ((e15 (xav-r3-t2-width-and-lowering-tests)))
+        (if (not (equal e15 ""))
+          e15
+          (let ((e16 (xav-r3-t2-call-dep-scaling-test)))
+            (if (not (equal e16 ""))
+              e16
+              (let* ((dag-ok (xav-r2-mk-dag-chain 1 64 nil nil nil))
+                     (dag-bad (xav-r2-mk-dag-chain 1 64 t nil nil))
+                     (ps '((p0 f32) (p1 f32) (p2 f32) (p3 f32) (p4 f32) (p5 f32) (p6 f32) (p7 f32) (p8 f32)))
+                     (preps '(f32 f32 f32 f32 f32 f32 f32 f32 f32))
+                     (rows (car (xav-t2-recompute-layout "a64" '(fs-stack) preps)))
+                     (clay (car (xav-t2-recompute-layout "a64" 'legacy '(f32 f32))))
+                     (t2-ce (list 'tier2-v1 (list 'sig (cons 'params preps) '(rets f32) '(fs-stack)) (cons 'layout rows) 1 0 '(entry-copy 0 0) '(calls)))
+                     (t2-cr (list 'tier2-v1 '(sig (params f32 f32) (rets f32) legacy) (cons 'layout clay) 0 16 '(entry-copy 0 0)
+                                  '(calls (67 "xfn_callee" 1 (0 v0 66)))))
+                     (ev-ce (list 'ev 1 '(csp-v1 0 -1 (imap) (def) (use) (calls)) '(air-fn "callee") t2-ce))
+                     (ev-cr (list 'ev 1 '(csp-v1 16 -1 (imap) (def) (use) (calls)) '(air-fn "caller") t2-cr))
+                     (mk-m (lambda (dc)
+                             (let* ((c-abi (list 'attr 'abi (list '(fs-stack) (cons 'params preps) '(rets f32))))
+                                    (ab (append (car dc) (list (list '= '(rv f32) '(call (sym callee) v0 v0 v0 v0 v0 v0 v0 v0 v0) c-abi) '(ret rv))))
+                                    (lm (list 'air-module 'm
+                                              (list 'func 'callee ps '-> '(f32) '(attrs fs-stack) (list 'block 'b0 ps '(ret p0)))
+                                              (list 'func 'caller '((p0 f32) (p1 f32)) '-> '(f32) '(attrs) (cons 'block (cons 'b0 (cons '((p0 f32) (p1 f32)) ab))))))
+                                    (mb (append '((lbl "xfn_caller") (sub-i 31 31 16)) (append (cdr dc) '((str-d 0 31 0) (bl "xfn_callee") (add-i 31 31 16) (ret)))))
+                                    (fe (list (list "xfn_callee" 0 0 t '((lbl "xfn_callee") (ret)) nil ev-ce)
+                                              (list "xfn_caller" 0 16 t mb nil ev-cr))))
+                               (cons fe lm))))
+                     (mok (mk-m dag-ok)) (mbad (mk-m dag-bad)))
+                (bind (ok1 m1) (xav-tier2-verify-mod "a64" (car mok) (cdr mok) t)
+                  (if (not ok1)
+                    (cat "dag-64-pos: expected PASS, got: " m1)
+                    (bind (ok2 m2) (xav-tier2-verify-mod "a64" (car mbad) (cdr mbad) t)
+                      (cond
+                        (ok2 "dag-64-neg: forged final fsub-s must FAIL CLOSED")
+                        ((fx> (len m2) 768) (cat "dag-64-neg: diagnostic not bounded, len=" (str (len m2))))
+                        (t
+                         (let* ((q-dag (cons (car dag-ok)
+                                             (append '((movz 16 32768 1) (fmov-sx 2 16) (fadd-s 1 0 2) (fadd-s 0 0 1)) (cdr (cdr dag-ok)))))
+                                (t2-crq (list 'tier2-v1 '(sig (params f32 f32) (rets f32) legacy) (cons 'layout clay) 0 16 '(entry-copy 0 0)
+                                              '(calls (70 "xfn_callee" 1 (0 v0 69)))))
+                                (ev-crq (list 'ev 1 '(csp-v1 16 -1 (imap) (def) (use) (calls)) '(air-fn "caller") t2-crq))
+                                (mbq (append '((lbl "xfn_caller") (sub-i 31 31 16)) (append (cdr q-dag) '((str-d 0 31 0) (bl "xfn_callee") (add-i 31 31 16) (ret)))))
+                                (feq (list (list "xfn_callee" 0 0 t '((lbl "xfn_callee") (ret)) nil ev-ce)
+                                           (list "xfn_caller" 0 16 t mbq nil ev-crq))))
+                           (bind (ok3 m3) (xav-tier2-verify-mod "a64" feq (cdr mok) t)
+                             (if ok3 "" (cat "dag-64-quiet-pos: expected PASS, got: " m3)))))))))))))))))
+
+;; Build a chain of `n` distinct `"call:c#k"` leaves accumulated on the left (`acc-left=t`) or right (`acc-left=nil`).
+(def- xav-r3-call-chain-loop ((k i64) (n i64) (acc-left bool) (cur str) (pool vec)) -> (values str vec)
+  (if (fx>= k n)
+    (values cur pool)
+    (let ((leaf (cat "call:c#" (str k))))
+      (bind (nt p1) (if acc-left (xav-t2-intern-bin pool "fadd" cur leaf) (xav-t2-intern-bin pool "fadd" leaf cur))
+        (xav-r3-call-chain-loop (fx+ k 1) n acc-left nt p1)))))
+
+;; Build a `n`-step shared diamond DAG over root token `cur`.
+(def- xav-r3-diamond-loop ((k i64) (n i64) (cur str) (pool vec)) -> (values str vec)
+  (if (fx>= k n)
+    (values cur pool)
+    (bind (nt p1) (xav-t2-intern-bin pool "fadd32" cur cur)
+      (xav-r3-diamond-loop (fx+ k 1) n nt p1))))
+
+;; Sol R2 H1 permanent unit tests: wide/narrow copy width checks, x86-64 GPR sign-mask `l.fabs`/`l.fneg`, and
+;; AArch64 RHS `-0.0f` sNaN-quieting positive + negative cases.
+(def- xav-r3-t2-width-and-lowering-tests () -> str
+  (let* ((q-rhs '((movz 16 32768 1) (fmov-sx 2 16) (fadd-s 1 1 2) (fadd-s 0 0 1)))
+         (q-sub '((movz 16 32768 1) (fmov-sx 2 16) (fadd-s 1 1 2) (fsub-s 0 0 1)))
+         (q-p0  '((fmov-sx 2 31) (fadd-s 1 1 2) (fadd-s 0 0 1)))
+         (q-lhs '((movz 16 32768 1) (fmov-sx 2 16) (fadd-s 0 0 2) (fadd-s 0 0 1)))
+         (q-cp  '((movz 16 32768 1) (fmov-sx 2 16) (fadd-s 0 0 2)))
+         (q-d64 '((movz 16 32768 3) (fmov-dx 2 16) (fadd-d 1 1 2) (fadd-d 0 0 1)))
+         (cases
+           (list
+             ;; Wide vs truncating copies on AArch64 (`fmov-dd` vs `fmov-ss` vs `fmov-xs`).
+             (list "a64-f64-fmov-dd-pos" "a64" 'f64 '(l.copy p0) '((fmov-dd 0 0)) t "")
+             (list "a64-f64-fmov-ss-neg" "a64" 'f64 '(l.copy p0) '((fmov-ss 0 0)) nil "(zext32 param:p0)")
+             (list "a64-f32-fmov-ss-pos" "a64" 'f32 '(l.copy p0) '((fmov-ss 0 0)) t "")
+             (list "a64-f64-fmov-xs-neg" "a64" 'f64 '(l.copy p0) '((fmov-xs 1 0) (fmov-dx 0 1)) nil "(zext32 param:p0)")
+             (list "a64-f32-fmov-xs-sx-pos" "a64" 'f32 '(l.copy p0) '((fmov-xs 1 0) (fmov-sx 0 1)) t "")
+             ;; x86-64 actual GPR sign-mask lowerings for `l.fabs`/`l.fneg` (`f32` and `f64`) + width mismatch negatives.
+             (list "x64-f32-fabs-pos" "x64" 'f32 '(l.fabs p0) '((80 11 0) (31 11 2147483647) (79 0 11)) t "")
+             (list "x64-f64-fabs32-neg" "x64" 'f64 '(l.fabs p0) '((80 11 0) (31 11 2147483647) (79 0 11)) nil "(fabs32 ")
+             (list "x64-f32-fneg-pos" "x64" 'f32 '(l.fneg p0) '((80 11 0) (33 11 -2147483648) (56 11 11) (79 0 11)) t "")
+             (list "x64-f64-fneg32-neg" "x64" 'f64 '(l.fneg p0) '((80 11 0) (33 11 -2147483648) (56 11 11) (79 0 11)) nil "(fneg32 ")
+             (list "x64-f64-fabs-pos" "x64" 'f64 '(l.fabs p0) '((80 11 0) (34 11 1) (35 11 1) (79 0 11)) t "")
+             (list "x64-f32-fabs64-neg" "x64" 'f32 '(l.fabs p0) '((80 11 0) (34 11 1) (35 11 1) (79 0 11)) nil "(fabs ")
+             (list "x64-f64-fneg-pos" "x64" 'f64 '(l.fneg p0) '((80 11 0) (183 11 63) (33 11 1) (183 11 1) (79 0 11)) t "")
+             ;; AArch64 actual RHS `-0.0f` sNaN quieting lowerings + fail-closed negatives.
+             (list "a64-f32-fadd-quiet-pos" "a64" 'f32 '(l.fadd p0 p1) q-rhs t "")
+             (list "a64-f32-fsub-quiet-pos" "a64" 'f32 '(l.fsub p0 p1) q-sub t "")
+             (list "a64-f32-quiet-plus0-neg" "a64" 'f32 '(l.fadd p0 p1) q-p0 nil "imm:0")
+             (list "a64-f32-quiet-lhs-neg" "a64" 'f32 '(l.fadd p0 p1) q-lhs nil "imm:2147483648")
+             (list "a64-f32-quiet-copy-neg" "a64" 'f32 '(l.copy p0) q-cp nil "imm:2147483648")
+             (list "a64-f64-quiet-neg" "a64" 'f64 '(l.fadd p0 p1) q-d64 nil "fadd"))))
+    (xav-r3-run-t2-cases cases)))
+
+;; Execute list of `(tag arch ty air-rhs mir-body want-ok need)` Tier-2 cases, stopping on first error.
+(def- xav-r3-run-t2-cases (cs) -> str
+  (if (null cs)
+    ""
+    (let* ((c (car cs))
+           (err (xav-r2-check-t2 (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c))))
+      (if (equal err "") (xav-r3-run-t2-cases (cdr cs)) err))))
+
+;; Sol R2 M1 linear-time call-dependency scaling & memoized DAG invalidation test (both operand orders + 64-deep diamond).
+(def- xav-r3-t2-call-dep-scaling-test () -> str
+  (bind (tl p1) (xav-r3-call-chain-loop 1 2048 t "call:c#0" (xav-t2-pool-new))
+    (bind (tr p2) (xav-r3-call-chain-loop 1 2048 nil "call:c#0" p1)
+      (bind (td p3) (xav-r3-diamond-loop 0 64 "call:c#0" p2)
+        (bind (to p4) (xav-r3-diamond-loop 0 64 "call:other#0" p3)
+          (let ((tm (put (put (put (put (map) "f:0" tl) "f:1" tr) "f:2" td) "f:3" to)))
+            (bind (tm1 p5) (xav-t2-drop-tok-sub-pool "call:c#0" tm p4)
+              (cond
+                ((xav-t2-pool-ovf-p p5) "r3-m1: unexpected pool overflow on 2048x2+128 nodes")
+                ((has tm1 "f:0") "r3-m1: left-chain dependent on call:c#0 was not dropped")
+                ((has tm1 "f:1") "r3-m1: right-chain dependent on call:c#0 was not dropped")
+                ((has tm1 "f:2") "r3-m1: 64-deep diamond dependent on call:c#0 was not dropped")
+                ((not (has tm1 "f:3")) "r3-m1: unrelated call:other#0 diamond was falsely dropped")
+                (t "")))))))))
+
+;; Entry point for R2 CT-transfer and Tier-2 width-typing/DAG unit tests (returns "" on PASS).
+(def xav-t2-ct-r2-unit-tests () -> str
+  (let ((e1 (xav-r2-ct-transfer-tests)))
+    (if (equal e1 "") (xav-r2-t2-typing-and-dag-tests) e1)))
