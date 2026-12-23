@@ -3,7 +3,7 @@
 ;;;
 ;;; Covers every Wave 4 test bullet in docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 9.2 and
 ;;; every adversarial review regression (H2, H3, M1..M5, M7, L1..L5, ANET4-L1, ANET4-L2).
-;;; Usage: tests/run_os_net_tls_native_test.aln [--smaps-child]
+;;; Usage: tests/run_os_net_tls_native_test.aln [--smaps-child [--reads PATH one|many]]
 
 (import result :as res)
 (import sh :as sh)
@@ -409,6 +409,73 @@
                   "smaps parser resets in-anon on non-readable ---p file guard VMA (ANET4-L2)" ok)))
     ok))
 
+;; Capability pin: the smaps file reader stays callable from a caller holding only !fs-ro.
+(def- smaps-at-ro ((path str)) -> i64 !fs-ro
+  (t1tls/t1-tls-read-smaps-anon-gc-bytes-at path))
+
+;; Capability pin: the live /proc/self/smaps sampler stays callable with only !fs-ro.
+(def- smaps-live-ro () -> i64 !fs-ro
+  (t1tls/t1-tls-read-smaps-anon-gc-bytes))
+
+;; True iff, within `tries` back-to-back attempts, the live sampler equals the file reader on
+;; /proc/self/smaps (a first-ever read can map arena pages that only the next read sees).
+(def- smaps-live-matches-p ((tries i64)) -> bool !fs-ro
+  (cond
+    ((fx<= tries 0) nil)
+    ((fx= (smaps-live-ro) (smaps-at-ro "/proc/self/smaps")) t)
+    (t (smaps-live-matches-p (fx- tries 1)))))
+
+;; Read smaps file p, mapping a raised I/O error to -2 (a value the reader never returns).
+(def- smaps-try-at ((p str)) -> i64 (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> i64 (smaps-at-ro p))))
+    ((res/Ok v) v)
+    ((res/Err _) -2)))
+
+;; True iff a plain read-file of p raises (false as root, which can read a mode-000 file).
+(def- read-raises-p ((p str)) -> bool (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> str (read-file p))))
+    ((res/Ok _) nil)
+    ((res/Err _) t)))
+
+;; Check each (path . (expected . name)) smaps reader case in order (-2 = raised).
+(def- smaps-cases-loop ((cs (list (pair str (pair i64 str)))) (acc bool)) -> bool
+  (!io !fs-ro !try)
+  (if (null cs)
+    acc
+    (let* ((c (car cs))
+           (got (smaps-try-at (car c)))
+           (want (car (cdr c))))
+      (smaps-cases-loop
+        (cdr cs)
+        (chk (fx= got want)
+             (cat "smaps reader: " (cdr (cdr c)) " (want " (str want) ", got " (str got) ")")
+             acc)))))
+
+;; Parse the unsigned decimal at s[pos..] (-1 when no digit is present).
+(def- parse-dec-at ((s str) (pos i64) (acc i64) (seen bool)) -> i64
+  (let ((c (if (fx< pos (len s)) (byte s pos) -1)))
+    (cond
+      ((and (fx>= c 48) (fx<= c 57))
+       (parse-dec-at s (fx+ pos 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+      (seen acc)
+      (t -1))))
+
+;; Child --reads mode: read fixture `path` n times; 0 iff every read sums exactly 65,536 B.
+(def- run-smaps-reads ((path str) (i i64) (n i64)) -> i64 !fs-ro
+  (cond
+    ((fx>= i n) 0)
+    ((fx= (smaps-at-ro path) 65536) (run-smaps-reads path (fx+ i 1) n))
+    (t 1)))
+
+;; Run the GC64K child's --reads mode (1 or 2,049 reads) with ALIEN_GC_STATS=1 (a custom-CLI
+;; ELF ignores --gc-stats): its ALLOC_BYTES, or -1.
+(def- smaps-reads-alloc ((elf str) (path str) (mode str)) -> i64 (!fs-ro !exec)
+  (let* ((argv (list elf "--call" "xa-cli-main" "--" "--smaps-child" "--reads" path mode))
+         (r (sh/exec-timeout 60 (list (cons "ALIEN_GC_STATS" "1")) argv ""))
+         (txt (cat (at r 1) (at r 2)))
+         (i (string-find txt "ALLOC_BYTES=" 0)))
+    (if (or (not (fx= (at r 0) 0)) (fx< i 0)) -1 (parse-dec-at txt (fx+ i 12) 0 nil))))
+
 ;; Run sustained maximal-request churn inside --gc-size 64K child process and return (ok . (peak-early . peak-final)).
 ;; Each request executes inside with-arena so transient request/response buffers never bloat old-gen.
 (def- run-smaps-churn-loop ((st t1tls/T1TlsLoopState) (caller cs/NetCaller) (slot-id i64)
@@ -440,6 +507,8 @@
 ;; Child entrypoint (--smaps-child) compiled with --gc-size 65536 for honest H3 smaps qualification.
 (def- run-smaps-child () -> i64 (!io !fs-ro !try)
   (let* ((smaps-start (t1tls/t1-tls-read-smaps-anon-gc-bytes))
+         ;; An absent path must read -1 without touching the heap (no xa-try symbol interning).
+         (miss (smaps-at-ro "/proc/self/absent-smaps"))
          (pol (build-t1-tls-pol 8192))
          (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
          (e2 (ent/hal-entropy-v2-test-new 11 22 1 (rep-byte 42 1024)))
@@ -466,28 +535,86 @@
          (smaps-steady (t1tls/t1-tls-read-smaps-anon-gc-bytes))
          (peak-early (car (cdr churn)))
          (smaps-peak (if (fx> smaps-steady (cdr (cdr churn))) smaps-steady (cdr (cdr churn))))
-         (delta (fx- smaps-steady smaps-start)))
+         (delta (fx- smaps-steady smaps-start))
+         (same (smaps-live-matches-p 8))
+         ;; Controlled residency change: a live 512 KiB object must raise the live sample.
+         (big (rep-byte 122 524288))
+         (grew (fx- (smaps-live-ro) smaps-steady)))
     (if (and (car churn)
+             (fx= miss -1)
+             same
              (fx> smaps-steady 0)
              (fx<= smaps-peak (t1tls/T1-TLS-GC-OVERLAP-LIMIT-BYTES))
              (fx<= delta (t1tls/T1-TLS-STEADY-HEAP-LIMIT-BYTES))
-             (fx= peak-early smaps-peak))
+             (fx= peak-early smaps-peak)
+             (fx>= grew 262144)
+             (fx= (len big) 524288))
       (progn
         (print (cat "[PASS] smaps-child: start=" (str smaps-start) " B touched=" (str smaps-touched)
                     " B peak=" (str smaps-peak) " B (<= 512 KiB) delta=" (str delta)
-                    " B (<= 256 KiB) plateau=0B-growth"))
+                    " B (<= 256 KiB) plateau=0B-growth grew=" (str grew) " B (>= 256 KiB)"))
         0)
       (progn
         (print-err (cat "[FAIL] smaps-child: ok=" (str (car churn))
                         " start=" (str smaps-start) " touched=" (str smaps-touched)
                         " peak-early=" (str peak-early) " peak=" (str smaps-peak)
-                        " steady=" (str smaps-steady) " delta=" (str delta)))
+                        " steady=" (str smaps-steady) " delta=" (str delta)
+                        " miss=" (str miss) " grew=" (str grew) " same=" (if same "1" "0")))
         1))))
+
+;; Test 5a: smaps file reader contract. Distinct sums; 0 (never -1) for empty or zero-total
+;; input; -1 only when sys-stat finds no entry (missing, non-directory or overlong component,
+;; dangling link); a raise for directories and unreadable files, after which it still works.
+(def- test-smaps-reader-contract () -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((w (sh/mktemp-dir "alien-t1-tls-smaps"))
+         (one (cat w "/one.txt"))
+         (mixed (cat w "/mixed.txt"))
+         (zero (cat w "/zero.txt"))
+         (empty (cat w "/empty.txt"))
+         (dead (cat w "/dangling"))
+         (link (cat w "/link"))
+         (locked (cat w "/locked.txt"))
+         (anon64 "7f000000-7f010000 rw-p 00000000 00:00 0\nRss: 64 kB\n")
+         (heap "55d0-55e0 rw-p 00000000 00:00 0 [heap]\nRss: 100 kB\n")
+         (_w1 (write-file one anon64))
+         (_w2 (write-file mixed
+                (cat "7f000000-7f003000 rw-p 00000000 00:00 0\nRss: 12 kB\n" heap
+                     "7f100000-7f200000 rw-p 00001000 08:01 77 /lib/x.so\nRss: 200 kB\n"
+                     "7f300000-7f310000 ---p 00000000 00:00 0\nRss: 300 kB\n"
+                     "7f400000-7f401000 rw-p 00000000 00:00 0\nRss: 4 kB")))
+         (_w3 (write-file zero heap))
+         (_w4 (write-file empty ""))
+         (_w5 (write-file locked anon64))
+         (_l1 (sh/exec-cmd (list "ln" "-s" (cat w "/absent") dead) ""))
+         (_l2 (sh/exec-cmd (list "ln" "-s" one link) ""))
+         (_c (sh/chmod "000" locked))
+         (ok (smaps-cases-loop
+               (list (cons one (cons 65536 "64 kB anon fixture"))
+                     (cons mixed (cons 16384 "only anon rw-p VMAs of a mixed fixture"))
+                     (cons zero (cons 0 "zero-total file reads 0"))
+                     (cons empty (cons 0 "empty file reads 0"))
+                     (cons (cat w "/absent") (cons -1 "missing path"))
+                     (cons (cat one "/x") (cons -1 "non-directory path component"))
+                     ;; sys-stat coalesces ENAMETOOLONG with ENOENT: also -1.
+                     (cons (cat w "/" (rep-byte 110 256)) (cons -1 "overlong path component"))
+                     (cons dead (cons -1 "dangling symlink (stat follows links)"))
+                     (cons link (cons 65536 "symlink reads its target"))
+                     (cons w (cons -2 "directory raises")))
+               t))
+         (ok (if (read-raises-p locked)
+               (chk (fx= (smaps-try-at locked) -2) "smaps reader: mode-000 file raises" ok)
+               (progn (print "[SKIP] smaps reader mode-000 raise: this user reads it") ok)))
+         (ok (chk (fx= (smaps-try-at one) 65536) "smaps reader: sums again after raises" ok))
+         (ok (chk (fx> (smaps-live-ro) 0) "smaps reader: live sample is positive" ok)))
+    (sh/rm-rf w)
+    ok))
 
 ;; Test 5: Honest --gc-size 64K child qualification (touched buffers + maximal churn + size report, H3).
 (def- test-gc64k-qualification () -> bool (!io !fs-ro !fs !exec !try)
   (let* ((ok t)
          (work (sh/mktemp-dir "alien-t1-tls-gc64"))
+         (fx-path (cat work "/smaps_fixture.txt"))
+         (_fx (write-file fx-path "7f000000-7f010000 rw-p 00000000 00:00 0\nRss: 64 kB\n"))
          (child-elf (cat work "/t1_tls_smaps_child.elf"))
          (ex-elf (cat work "/embedded_net_t1_tls.elf"))
          (b1 (sh/exec-timeout 120 nil
@@ -499,6 +626,12 @@
                (vec 1 "" "")))
          (ok (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "[PASS] smaps-child:"))
                   "smaps churn child passes steady <= 256 KiB & peak <= 512 KiB under --gc-size 64K (H3)" ok))
+         ;; The whole read (sys-stat metadata, file text, parse) stays off the managed heap.
+         (a-one (smaps-reads-alloc child-elf fx-path "one"))
+         (a-many (smaps-reads-alloc child-elf fx-path "many"))
+         (ok (chk (and (fx>= a-one 0) (fx>= a-many a-one) (fx< (fx- a-many a-one) 8192))
+                  (cat "2,048 more smaps reads add < 8 KiB of ALLOC_BYTES: " (str a-one) " -> "
+                       (str a-many)) ok))
          (b2 (sh/exec-timeout 120 nil
                (list "build/alien" "--gc-size" "65536" "--lib-dir" "lib"
                      "--file" "examples/alien_os/embedded/embedded_net_t1_tls.aln" "--out-elf" ex-elf) ""))
@@ -510,6 +643,8 @@
          (size-bin (sh/which "size")))
     (print (cat "[INFO] " (s/trim (at r1 1))))
     (print (cat "[INFO] " (s/trim (at r2 1))))
+    (print (cat "[INFO] smaps reader ALLOC_BYTES: 1 read=" (str a-one)
+                " B, 2049 reads=" (str a-many) " B"))
     (if (null size-bin)
       (print "[SKIP] size report on embedded_net_t1_tls.elf: size not found")
       (let ((sz (sh/exec-timeout 15 nil (list size-bin ex-elf) "")))
@@ -521,12 +656,16 @@
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let ((args (cdr (sys-argv))))
     (if (not (null (member "--smaps-child" args)))
-      (run-smaps-child)
+      (let ((rd (member "--reads" args)))
+        (if (null rd)
+          (run-smaps-child)
+          (run-smaps-reads (nth 1 rd) 0 (if (equal (nth 2 rd) "many") 2049 1))))
       (let* ((ok t)
              (ok (and (test-prod-open-and-keyupdate) ok))
              (ok (and (test-split-hs-entropy-and-m2) ok))
              (ok (and (test-records-eof-close-and-fin) ok))
              (ok (and (test-t1-tls-s1-to-s9-and-m4) ok))
+             (ok (and (test-smaps-reader-contract) ok))
              (ok (and (test-gc64k-qualification) ok)))
         (if ok
           (progn (print "[PASS] run_os_net_tls_native_test: all native TLS 1.3 & T1-TLS checks passed") 0)
