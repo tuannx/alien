@@ -28,6 +28,7 @@
 (import sh :as sh)
 (import pe_checked :as pc)
 (import verify_mutants :as vm)
+(import verify_mutants_guard :as vmg)
 
 ;; ============================================================================
 ;; 1. 500,000-Iteration Decorrelated Multi-Suite Property Fuzzer
@@ -820,307 +821,29 @@
                   (append (pe-mutants-c) (pe-mutants-d)))))
 
 ;; ============================================================================
-;; 3. CLI & Shared verify_mutants Runner
+;; 3. Fail-Closed O(N) Public-Theorem Catalog Coverage Guard, CLI & Runner
 ;; ============================================================================
 
-;; Parse non-empty ASCII decimal digits with saturation at 1000000 (returns -1 on empty or non-digit).
-(def- parse-sat-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (cond
-    ((fx>= i n) (if (fx> n 0) acc -1))
-    ((let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57)))
-     (let* ((d (fx- (byte s i) 48))
-            (next (if (fx>= acc 1000000) 1000000 (fx+ (fx* acc 10) d))))
-       (parse-sat-uint s (fx+ i 1) n (if (fx> next 1000000) 1000000 next))))
-    (t -1)))
-
-;; Read optional non-negative integer worker count from env var key (strict full-string saturating digits, clamped by parse-cli-opts), else fallback.
-(def- env-default-jobs ((key str) (fallback i64)) -> i64 !exec
-  (let* ((ev (sh/getenv-or key ""))
-         (n (parse-sat-uint ev 0 (len ev) 0)))
-    (if (fx>= n 0) n fallback)))
-
-;; Peel suite-specific fuzz flags (`--fuzz-only`, `--mutants-only`, `--fuzz-iters <N>`) from CLI args.
-(def- split-fuzz-args ((args (list str)) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64)
-                       (vm-rev (list str))) -> (values bool bool bool i64 (list str) str)
-  (if (null args)
-    (cond
-      ((and fuzz-only mutants-only)
-       (values nil nil nil fuzz-iters nil "cannot combine --fuzz-only and --mutants-only"))
-      ((and (not mutants-only) (fx< fuzz-iters 5))
-       (values nil nil nil fuzz-iters nil "--fuzz-iters must be >= 5 unless --mutants-only is set"))
-      (t (values t fuzz-only mutants-only fuzz-iters (reverse vm-rev) "")))
-    (let ((a (car args)))
-      (cond
-        ((equal a "--fuzz-only") (split-fuzz-args (cdr args) t mutants-only fuzz-iters vm-rev))
-        ((equal a "--mutants-only") (split-fuzz-args (cdr args) fuzz-only t fuzz-iters vm-rev))
-        ((equal a "--fuzz-iters")
-         (if (or (null (cdr args)) (fx= (len (cadr args)) 0))
-           (values nil nil nil fuzz-iters nil "missing value after --fuzz-iters")
-           (let* ((raw (cadr args))
-                  (n (vm/parse-uint-token raw 0)))
-             (if (or (fx< n 0) (not (equal (str n) raw)))
-               (values nil nil nil fuzz-iters nil (cat "invalid --fuzz-iters value: " raw))
-               (split-fuzz-args (cddr args) fuzz-only mutants-only n vm-rev)))))
-        ((or (equal a "--lean") (equal a "--jobs") (equal a "--only"))
-         (if (null (cdr args))
-           (values nil nil nil fuzz-iters nil (cat "missing value after " a))
-           (let ((v (cadr args)))
-             (if (or (fx= (len v) 0) (and (fx>= (len v) 2) (equal (sub v 0 2) "--")))
-               (values nil nil nil fuzz-iters nil (cat "missing value after " a))
-               (split-fuzz-args (cddr args) fuzz-only mutants-only fuzz-iters (cons v (cons a vm-rev)))))))
-        (t (split-fuzz-args (cdr args) fuzz-only mutants-only fuzz-iters (cons a vm-rev)))))))
-
-;; True iff byte c is a UTF-8 continuation byte (`0x80..0xBF`).
-(def- utf8-cont? ((c i64)) -> bool (and (fx>= c 128) (fx<= c 191)))
-;; Decode one UTF-8 codepoint at src[i..n), returning (codepoint, byte-len).
-(def- decode-utf8 ((src str) (i i64) (n i64)) -> (values i64 i64)
-  (let ((c (byte src i)))
-    (cond
-      ((fx< c 128) (values c 1))
-      ((and (fx>= c 194) (fx<= c 223) (fx< (fx+ i 1) n) (utf8-cont? (byte src (fx+ i 1))))
-       (values (fx+ (fx* (fx- c 192) 64) (fx- (byte src (fx+ i 1)) 128)) 2))
-      ((and (fx>= c 224) (fx<= c 239) (fx< (fx+ i 2) n)
-            (utf8-cont? (byte src (fx+ i 1))) (utf8-cont? (byte src (fx+ i 2))))
-       (values (fx+ (fx+ (fx* (fx- c 224) 4096) (fx* (fx- (byte src (fx+ i 1)) 128) 64))
-                    (fx- (byte src (fx+ i 2)) 128)) 3))
-      ((and (fx>= c 240) (fx<= c 244) (fx< (fx+ i 3) n)
-            (utf8-cont? (byte src (fx+ i 1))) (utf8-cont? (byte src (fx+ i 2))) (utf8-cont? (byte src (fx+ i 3))))
-       (values (fx+ (fx+ (fx* (fx- c 240) 262144) (fx* (fx- (byte src (fx+ i 1)) 128) 4096))
-                    (fx+ (fx* (fx- (byte src (fx+ i 2)) 128) 64) (fx- (byte src (fx+ i 3)) 128))) 4))
-      (t (values c 1)))))
-;; True iff Unicode codepoint cp is Lean 4.36.0 `isLetterLike` (`Init/Meta/Defs.lean`).
-(def- lean-letter-like? ((cp i64)) -> bool
-  (or (and (fx>= cp 192) (fx<= cp 255) (not (fx= cp 215)) (not (fx= cp 247)))
-      (and (fx>= cp 256) (fx<= cp 383))
-      (and (fx>= cp 913) (fx<= cp 937) (not (fx= cp 928)) (not (fx= cp 931)))
-      (and (fx>= cp 945) (fx<= cp 969) (not (fx= cp 955)))
-      (and (fx>= cp 970) (fx<= cp 1019)) (and (fx>= cp 7936) (fx<= cp 8190))
-      (and (fx>= cp 8448) (fx<= cp 8527)) (and (fx>= cp 119964) (fx<= cp 120223))))
-;; True iff Unicode codepoint cp is Lean 4.36.0 `isIdFirst` (`Init/Meta/Defs.lean`).
-(def- lean-id-first? ((cp i64)) -> bool
-  (or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122)) (fx= cp 95) (lean-letter-like? cp)))
-;; True iff Unicode codepoint cp is Lean 4.36.0 `isIdRest` (`Init/Meta/Defs.lean`).
-(def- lean-id-rest? ((cp i64)) -> bool
-  (or (lean-id-first? cp) (and (fx>= cp 48) (fx<= cp 57))
-      (fx= cp 39) (fx= cp 33) (fx= cp 63)
-      (and (fx>= cp 8320) (fx<= cp 8329)) (and (fx>= cp 8336) (fx<= cp 8348))
-      (and (fx>= cp 7522) (fx<= cp 7530)) (fx= cp 11388)))
-;; True iff byte c starts an ASCII keyword/identifier.
-(def- ident-start-byte? ((c i64)) -> bool
-  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
-;; True iff byte c is ASCII whitespace (space, tab, LF, CR).
-(def- ws-byte? ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
-;; True iff byte c is an ASCII decimal digit (`0..9`).
-(def- digit-byte? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
-;; Push k ASCII space bytes (32) onto sb.
-(def- push-spaces ((sb !strbuf) (k i64)) -> !strbuf
-  (if (fx<= k 0) sb (push-spaces (strbuf-push-byte! sb 32) (fx- k 1))))
-
-;; Phase 1: Single O(N) byte pass stripping nested `/- ... -/` and `-- ...` comments into !strbuf; requires whitespace or SOF before any comment opener and fails closed on any `"`, `0xC2 0xAB`, or `0xC2 0xBB` outside comments.
-(def- strip-comments-loop ((src str) (i i64) (n i64) (st sym) (cdepth i64) (sb !strbuf)) -> (values bool str str)
-  (if (fx>= i n)
-    (if (eq st 'blk) (values nil "" "unterminated /- block comment in proof file") (values t (strbuf-to-str sb) ""))
-    (let ((c (byte src i)) (c2 (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) -1)))
-      (cond
-        ((eq st 'blk)
-         (cond
-           ((and (fx= c 47) (fx= c2 45)) (strip-comments-loop src (fx+ i 2) n 'blk (fx+ cdepth 1) (push-spaces sb 2)))
-           ((and (fx= c 45) (fx= c2 47))
-            (let ((d2 (fx- cdepth 1)))
-              (strip-comments-loop src (fx+ i 2) n (if (fx> d2 0) 'blk 'code) d2 (push-spaces sb 2))))
-           (t (strip-comments-loop src (fx+ i 1) n 'blk cdepth (strbuf-push-byte! sb (if (fx= c 10) 10 32))))))
-        ((eq st 'line)
-         (if (fx= c 10)
-           (strip-comments-loop src (fx+ i 1) n 'code 0 (strbuf-push-byte! sb 10))
-           (strip-comments-loop src (fx+ i 1) n 'line 0 (strbuf-push-byte! sb 32))))
-        ((and (fx= c 45) (fx= c2 45))
-         (if (or (fx= i 0) (ws-byte? (byte src (fx- i 1))))
-           (strip-comments-loop src (fx+ i 2) n 'line 0 (push-spaces sb 2))
-           (values nil "" "comment opener must follow whitespace or start of file")))
-        ((and (fx= c 47) (fx= c2 45))
-         (if (or (fx= i 0) (ws-byte? (byte src (fx- i 1))))
-           (strip-comments-loop src (fx+ i 2) n 'blk 1 (push-spaces sb 2))
-           (values nil "" "comment opener must follow whitespace or start of file")))
-        ((fx= c 34) (values nil "" "double-quote outside comments not supported by catalog guard"))
-        ((and (fx= c 194) (or (fx= c2 171) (fx= c2 187)))
-         (values nil "" "guillemet outside comments not supported by catalog guard"))
-        (t (strip-comments-loop src (fx+ i 1) n 'code 0 (strbuf-push-byte! sb c)))))))
-
-;; Advance past ASCII whitespace.
-(def- skip-ws ((code str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (ws-byte? (byte code i))) (skip-ws code (fx+ i 1) n) i))
-;; Advance past a Lean identifier word using exact Lean 4.36.0 `isIdRest` codepoints.
-(def- scan-word-end ((code str) (i i64) (n i64)) -> i64
-  (if (fx>= i n) i
-    (bind ((cp i64) (blen i64)) (decode-utf8 code i n)
-      (if (lean-id-rest? cp) (scan-word-end code (fx+ i blen) n) i))))
-;; Advance past radix digits (`base` = 2, 8, 10, or 16) plus `_` separators.
-(def- scan-radix-digits ((code str) (i i64) (n i64) (base i64)) -> i64
-  (if (fx>= i n) i
-    (let ((c (byte code i)))
-      (if (or (fx= c 95)
-              (and (fx= base 2) (or (fx= c 48) (fx= c 49)))
-              (and (fx= base 8) (fx>= c 48) (fx<= c 55))
-              (and (fx= base 10) (fx>= c 48) (fx<= c 57))
-              (and (fx= base 16)
-                   (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102)))))
-        (scan-radix-digits code (fx+ i 1) n base)
-        i))))
-;; Scan a Lean numeric literal (`0x`/`0b`/`0o`/decimal); returns -1 if immediately followed by a `lean-id-first?` codepoint.
-(def- scan-num-checked ((code str) (i i64) (n i64)) -> i64
-  (let* ((c (byte code i))
-         (c2 (if (fx< (fx+ i 1) n) (byte code (fx+ i 1)) -1))
-         (ne (cond
-               ((and (fx= c 48) (or (fx= c2 120) (fx= c2 88))) (scan-radix-digits code (fx+ i 2) n 16))
-               ((and (fx= c 48) (or (fx= c2 98) (fx= c2 66))) (scan-radix-digits code (fx+ i 2) n 2))
-               ((and (fx= c 48) (or (fx= c2 111) (fx= c2 79))) (scan-radix-digits code (fx+ i 2) n 8))
-               (t (scan-radix-digits code i n 10)))))
-    (if (fx>= ne n) ne
-      (bind ((ncp i64) (_nb i64)) (decode-utf8 code ne n)
-        (if (lean-id-first? ncp) -1 ne)))))
-;; Scan full Lean theorem name (preserving dotted qualified names, stopping before `.{` or delimiters).
-(def- scan-decl-name-end ((code str) (i i64) (n i64)) -> i64
-  (if (fx>= i n) i
-    (let ((c (byte code i)))
-      (if (or (ws-byte? c) (fx= c 58) (fx= c 40) (fx= c 41) (fx= c 123) (fx= c 125)
-              (fx= c 91) (fx= c 93) (fx= c 44) (fx= c 61) (fx= c 59)
-              (and (fx= c 46) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 123)))
-        i
-        (scan-decl-name-end code (fx+ i 1) n)))))
-;; True iff tok is a non-visibility Lean declaration modifier allowed between `private` and `theorem`.
-(def- decl-mod-kw? ((tok str)) -> bool
-  (or (equal tok "protected") (equal tok "noncomputable") (equal tok "partial")
-      (equal tok "unsafe") (equal tok "nonrec") (equal tok "local") (equal tok "scoped")))
-
-;; Phase 2: Single O(N) linear token pass using exact Lean 4.36.0 `isIdFirst`/`isIdRest`, tracking `@[...]` via `astk`, and failing closed on standalone `'` or digit-adjacent identifiers.
-(def- scan-public-thms-loop ((code str) (i i64) (n i64) (saw-priv bool) (astk (list i64))
-                             (pub (map str bool)) (cnt i64)) -> (values bool (map str bool) i64 str)
-  (cond
-    ((fx>= i n)
-     (if (not (null astk)) (values nil (make-map) 0 "unterminated @[ attribute in proof file") (values t pub cnt "")))
-    ((not (null astk))
-     (let ((c (byte code i)))
-       (cond
-         ((fx= c 40) (scan-public-thms-loop code (fx+ i 1) n saw-priv (cons 41 astk) pub cnt))
-         ((fx= c 91) (scan-public-thms-loop code (fx+ i 1) n saw-priv (cons 93 astk) pub cnt))
-         ((fx= c 123) (scan-public-thms-loop code (fx+ i 1) n saw-priv (cons 125 astk) pub cnt))
-         ((or (fx= c 41) (fx= c 93) (fx= c 125))
-          (if (not (fx= c (car astk)))
-            (values nil (make-map) 0 "mismatched delimiter inside @[ attribute in proof file")
-            (scan-public-thms-loop code (fx+ i 1) n saw-priv (cdr astk) pub cnt)))
-         ((fx= c 39) (values nil (make-map) 0 "char literal outside comments not supported by catalog guard"))
-         ((digit-byte? c)
-          (let ((ne (scan-num-checked code i n)))
-            (if (fx< ne 0) (values nil (make-map) 0 "adjacent identifier after numeric literal not supported by catalog guard")
-              (scan-public-thms-loop code ne n saw-priv astk pub cnt))))
-         ((ident-start-byte? c)
-          (let ((e (scan-word-end code i n)))
-            (if (equal (sub code i e) "theorem")
-              (values nil (make-map) 0 "unexpected 'theorem' inside @[ attribute in proof file")
-              (scan-public-thms-loop code e n saw-priv astk pub cnt))))
-         (t (bind ((cp i64) (blen i64)) (decode-utf8 code i n)
-              (let ((ni (if (lean-id-first? cp) (scan-word-end code i n) (fx+ i blen))))
-                (scan-public-thms-loop code ni n saw-priv astk pub cnt)))))))
-    (t
-     (let ((c (byte code i)))
-       (cond
-         ((ws-byte? c) (scan-public-thms-loop code (fx+ i 1) n saw-priv nil pub cnt))
-         ((and (fx= c 64) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 91))
-          (scan-public-thms-loop code (fx+ i 2) n saw-priv (list 93) pub cnt))
-         ((fx= c 39) (values nil (make-map) 0 "char literal outside comments not supported by catalog guard"))
-         ((digit-byte? c)
-          (let ((ne (scan-num-checked code i n)))
-            (if (fx< ne 0) (values nil (make-map) 0 "adjacent identifier after numeric literal not supported by catalog guard")
-              (scan-public-thms-loop code ne n nil nil pub cnt))))
-         ((ident-start-byte? c)
-          (let* ((e (scan-word-end code i n)) (tok (sub code i e)))
-            (cond
-              ((equal tok "private") (scan-public-thms-loop code e n t nil pub cnt))
-              ((decl-mod-kw? tok) (scan-public-thms-loop code e n saw-priv nil pub cnt))
-              ((equal tok "theorem")
-               (let* ((np (skip-ws code e n))
-                      (ne (if (fx> np e) (scan-decl-name-end code np n) np)))
-                 (cond
-                   ((or (fx= np e) (fx= ne np)) (values nil (make-map) 0 "malformed theorem declaration in proof file"))
-                   (saw-priv (scan-public-thms-loop code ne n nil nil pub cnt))
-                   (t (let ((nm (sub code np ne)))
-                        (if (has pub nm)
-                          (values nil (make-map) 0 (cat "duplicate public theorem declaration: " nm))
-                          (scan-public-thms-loop code ne n nil nil (put pub nm t) (fx+ cnt 1))))))))
-              (t (scan-public-thms-loop code e n nil nil pub cnt)))))
-         (t (bind ((cp i64) (blen i64)) (decode-utf8 code i n)
-              (let ((ni (if (lean-id-first? cp) (scan-word-end code i n) (fx+ i blen))))
-                (scan-public-thms-loop code ni n nil nil pub cnt)))))))))
-
-;; Extract exact set and count of public `theorem` declarations from proof-txt in two strictly O(N) passes.
-(def- extract-pub-thms ((proof-txt str)) -> (values bool (map str bool) i64 str)
-  (let ((n (len proof-txt)))
-    (bind ((sok bool) (code str) (serr str)) (strip-comments-loop proof-txt 0 n 'code 0 (strbuf-new n))
-      (if (not sok) (values nil (make-map) 0 serr) (scan-public-thms-loop code 0 (len code) nil nil (make-map) 0)))))
-;; Index all mutant targets into (map str bool), failing fast on any target missing from pub-thms.
-(def- index-mutant-targets ((ms (list vm/MutantSpec)) (pub-thms (map str bool)) (seen (map str bool)))
-    -> (values str (map str bool))
-  (if (null ms) (values "" seen)
-    (let ((thm (vm/MutantSpec-target-thm (car ms))))
-      (if (not (has pub-thms thm))
-        (values (cat "mutant " (vm/MutantSpec-id (car ms)) " targets non-public or unknown theorem: " thm) seen)
-        (index-mutant-targets (cdr ms) pub-thms (put seen thm t))))))
-;; Return the first key in ks absent from m, or "" if all keys are present.
-(def- first-missing-key ((ks (list str)) (m (map str bool))) -> str
-  (cond ((null ks) "") ((not (has m (car ks))) (car ks)) (t (first-missing-key (cdr ks) m))))
-;; Pure exact-set validator: 100 mutants whose target set equals the exact 28 public theorems in PeCheckedProof.lean.
-(def- validate-catalog-coverage ((ms (list vm/MutantSpec)) (pub-thms (map str bool)) (n-pub i64)) -> str
-  (cond
-    ((not (fx= (len ms) 100)) (cat "expected 100 mutants, found " (str (len ms))))
-    ((not (fx= n-pub 28)) (cat "expected 28 public theorems in PeCheckedProof.lean, found " (str n-pub)))
-    (t (bind ((bad-err str) (covered (map str bool))) (index-mutant-targets ms pub-thms (make-map))
-         (if (fx> (len bad-err) 0) bad-err
-           (let ((miss (first-missing-key (map-keys pub-thms) covered)))
-             (if (fx> (len miss) 0) (cat "public theorem missing from 100-mutant catalog: " miss) "")))))))
-;; Find first target theorem in ms distinct from avoid-thm, or "".
-(def- find-other-target ((ms (list vm/MutantSpec)) (avoid-thm str)) -> str
-  (cond ((null ms) "")
-        ((not (equal (vm/MutantSpec-target-thm (car ms)) avoid-thm)) (vm/MutantSpec-target-thm (car ms)))
-        (t (find-other-target (cdr ms) avoid-thm))))
-
-;; Replace every mutant targeting drop-thm with fallback-thm (preserving count & IDs for pure self-check).
-(def- replace-target-all-loop ((ms (list vm/MutantSpec)) (drop-thm str) (fallback-thm str)
-                               (acc (list vm/MutantSpec))) -> (list vm/MutantSpec)
+;; Project mutant specs to (id . target-thm) pairs for verify_mutants_guard.
+(def- mutant-pairs ((ms (list vm/MutantSpec)) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null ms)
     (reverse acc)
-    (let* ((m (car ms))
-           (m2 (if (equal (vm/MutantSpec-target-thm m) drop-thm)
-                 (vm/make-MutantSpec (vm/MutantSpec-id m) fallback-thm (vm/MutantSpec-edits m)
-                                     (vm/MutantSpec-roots m) (vm/MutantSpec-oracle m) (vm/MutantSpec-refute m))
-                 m)))
-      (replace-target-all-loop (cdr ms) drop-thm fallback-thm (cons m2 acc)))))
+    (let ((m (car ms)))
+      (mutant-pairs (cdr ms) (cons (cons (vm/MutantSpec-id m) (vm/MutantSpec-target-thm m)) acc)))))
 
-;; Pure in-script scanner negative self-checks: verify code-`"`, char-literal, digit-adjacent-ident, mid-token comment, `..theorem`, and crossed `@[...]` handling.
-(def- scanner-self-check () -> str
-  (bind ((qok bool) (_qm (map str bool)) (_qc i64) (_qe str)) (extract-pub-thms "def s := \"x\"")
-    (if qok "scanner self-check failed to reject double-quote outside comments"
-      (bind ((cok bool) (_cm (map str bool)) (_cc i64) (_ce str)) (extract-pub-thms "def c := 'a'")
-        (if cok "scanner self-check failed to reject char literal outside comments"
-          (bind ((nok bool) (_nm (map str bool)) (_nc i64) (_ne str)) (extract-pub-thms "def n := 1theorem x : True := trivial")
-            (if nok "scanner self-check failed to reject digit-adjacent identifier"
-              (bind ((mok bool) (_mm (map str bool)) (_mc i64) (_me str)) (extract-pub-thms "def T := {x : Int //-x = 0}")
-                (if mok "scanner self-check failed to reject mid-token comment opener"
-                  (bind ((dok bool) (dm (map str bool)) (dc i64) (_de str))
-                    (extract-pub-thms "example : 1 = 1 := Eq.refl ..theorem hid : True := trivial")
-                    (if (not (and dok (fx= dc 1) (has dm "hid")))
-                      "scanner self-check failed to detect ..theorem declaration"
-                      (bind ((aok bool) (_am (map str bool)) (_ac i64) (_ae str))
-                        (extract-pub-thms "@[simp ([)] ] private theorem a : True := trivial")
-                        (if aok "scanner self-check failed to reject crossed @[...] delimiters" "")))))))))))))
+;; Load proof-file and enforce full 100-mutant / 28-public-theorem coverage + guard self-checks.
+(def- check-catalog-coverage ((ms (list vm/MutantSpec)) (proof-file str)) -> i64 (!io !fs-ro !try)
+  (let ((res (vmg/check-proof-catalog (sh/read-file-or proof-file "") (mutant-pairs ms nil) 100 28 "u8Len_nonneg")))
+    (if (car res) 0 (progn (print-err (cat "[FAIL] pe mutants: " (cdr res))) 1))))
 
 ;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--only <ids>] [--json] [--quiet] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (bind ((fok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vm-args (list str)) (ferr str))
-    (split-fuzz-args (cdr (sys-argv)) nil nil 500000 nil)
+    (vmg/split-fuzz-args (cdr (sys-argv)) 500000)
     (if (not fok)
       (progn (print-err (cat "[FAIL] pe mutants: " ferr)) 2)
       (bind ((ok bool) (opts vm/RunOpts) (err str))
-        (vm/parse-cli-opts vm-args (env-default-jobs "PE_MUTANT_JOBS" 8))
+        (vm/parse-cli-opts vm-args (vmg/parse-strict-jobs (sh/getenv-or "PE_MUTANT_JOBS" "") 8))
         (cond
           ((not ok) (progn (print-err (cat "[FAIL] pe mutants: " err)) 2))
           ((and fuzz-only (not (null (vm/RunOpts-only-ids opts))))
@@ -1128,49 +851,30 @@
           (t
            (let* ((ms (pe-mutants))
                   (proof-file "bench/verify/pe_checked/PeCheckedProof.lean")
-                  (proof-txt (sh/read-file-or proof-file "")))
-             (bind ((pok bool) (pub-thms (map str bool)) (n-pub i64) (perr str))
-               (if (fx= (len proof-txt) 0)
-                 (values nil (make-map) 0 (cat "missing or unreadable proof file: " proof-file))
-                 (extract-pub-thms proof-txt))
-               (let* ((cov-err (if (not pok) perr (validate-catalog-coverage ms pub-thms n-pub)))
-                      (drop-thm (if (null ms) "" (vm/MutantSpec-target-thm (car ms))))
-                      (other-thm (find-other-target ms drop-thm))
-                      (probe-err (if (and (fx= (len cov-err) 0) (fx> (len other-thm) 0))
-                                   (validate-catalog-coverage
-                                     (replace-target-all-loop ms drop-thm other-thm nil)
-                                     pub-thms n-pub)
-                                   ""))
-                      (scan-err (if (fx= (len cov-err) 0) (scanner-self-check) "")))
-                 (cond
-                   ((fx> (len cov-err) 0)
-                    (progn (print-err (cat "[FAIL] pe mutants: " cov-err)) 1))
-                   ((fx= (len probe-err) 0)
-                    (progn (print-err "[FAIL] pe mutants: catalog coverage self-check failed to reject dropped theorem") 1))
-                   ((fx> (len scan-err) 0)
-                    (progn (print-err (cat "[FAIL] pe mutants: " scan-err)) 1))
-                   (t
-                    (let ((suite (vm/make-MutantSuite
-                                   "pe_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/pe_checked.aln"
-                                   nil "bench/verify/pe_checked/pe_roots.txt" "PeCheckedExtracted" ""
-                                   "PeCheckedExtracted" proof-file ""
-                                   (list "--no-macro-cache") (list "--import-prelude")
-                                   (list "-DwarningAsError=true") ms)))
-                      (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
-                        (if fuzz-only (values t nil "") (vm/filter-mutants ms (vm/RunOpts-only-ids opts)))
-                        (if (not sel-ok)
-                          (vm/print-report (vm/run-mutant-suite suite opts) opts)
-                          (let ((fuzz-rc (if mutants-only
-                                           0
-                                           (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
-                            (cond
-                              (fuzz-only
-                               (if (vm/RunOpts-json-out opts)
-                                 (progn
-                                   (print (cat "{\"suite\":\"pe_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
-                                               (str fuzz-iters) ",\"status\":\""
-                                               (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
-                                   fuzz-rc)
-                                 fuzz-rc))
-                              ((not (fx= fuzz-rc 0)) fuzz-rc)
-                              (t (vm/print-report (vm/run-mutant-suite suite opts) opts))))))))))))))))))
+                  (cat-rc (check-catalog-coverage ms proof-file)))
+             (cond
+               ((not (fx= cat-rc 0)) cat-rc)
+               (fuzz-only
+                (let ((fuzz-rc (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts))))
+                  (if (vm/RunOpts-json-out opts)
+                    (progn
+                      (print (cat "{\"suite\":\"pe_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                                  (str fuzz-iters) ",\"status\":\""
+                                  (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                      fuzz-rc)
+                    fuzz-rc)))
+               (t
+                (let ((suite (vm/make-MutantSuite
+                               "pe_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/pe_checked.aln"
+                               nil "bench/verify/pe_checked/pe_roots.txt" "PeCheckedExtracted" ""
+                               "PeCheckedExtracted" proof-file ""
+                               (list "--no-macro-cache") (list "--import-prelude")
+                               (list "-DwarningAsError=true") ms)))
+                  (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
+                    (vm/filter-mutants ms (vm/RunOpts-only-ids opts))
+                    (if (not sel-ok)
+                      (vm/print-report (vm/run-mutant-suite suite opts) opts)
+                      (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
+                        (if (not (fx= fuzz-rc 0))
+                          fuzz-rc
+                          (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))))))))

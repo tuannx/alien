@@ -125,8 +125,9 @@ private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : 
   · repeat rw [put_i64_len]
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
-    aI64VecLenTyped (snappy_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-  meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    aI64VecLenTyped (snappy_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
+  unfold snappy_checked_meta_fail_typed
+  exact meta_write_len mt _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 ≤ i) (hi1 : i < 10) :
@@ -151,16 +152,9 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
   exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    snappy_checked_snappy_meta_rc_typed (snappy_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
-
-private theorem meta_fail_ref_tail (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt)
-    (j : Int) (hj1 : 1 ≤ j) (hj10 : j < 10) :
-    aI64VecRefTyped (snappy_checked_meta_fail_typed mt e) j = -1 := by
+    snappy_checked_snappy_meta_rc_typed (snappy_checked_meta_fail_typed mt e) = e := by
   unfold snappy_checked_meta_fail_typed
-  rw [meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
-  have hcases : j = 9 ∨ j = 8 ∨ j = 7 ∨ j = 6 ∨ j = 5 ∨ j = 4 ∨ j = 3 ∨ j = 2 ∨ j = 1 := by omega
-  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _
 
 private theorem u8Len_nonneg (xs : List Int) : 0 ≤ aU8VecLenTyped xs := by
   unfold aU8VecLenTyped
@@ -450,7 +444,11 @@ theorem snappy_meta_new_clear_short_and_fail_universal (mt : List Int) (e : Int)
     have hc : j = 9 ∨ j = 8 ∨ j = 7 ∨ j = 6 ∨ j = 5 ∨ j = 4 ∨ j = 3 ∨ j = 2 ∨ j = 1 ∨ j = 0 := by omega
     rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
   · intro hm
-    exact ⟨meta_fail_rc_typed mt e hm, meta_fail_ref_tail mt e hm⟩
+    refine And.intro (meta_fail_rc_typed mt e hm) ?_
+    intro j hj1 hj10
+    unfold snappy_checked_meta_fail_typed
+    rw [meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
+    repeat (split <;> try omega) <;> rfl
   · intro hlt j hj0 hj1
     unfold snappy_checked_meta_fail_typed snappy_checked_meta_write_typed
     simp only [hlt, ↓reduceDIte]

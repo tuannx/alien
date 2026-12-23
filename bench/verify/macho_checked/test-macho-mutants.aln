@@ -9,124 +9,23 @@
 ;;;    `rng-advance` past byte-fill loops, `0xAA`-filled encoder canary fuzzing at
 ;;;    non-zero `wp`, short `< 10`-slot `meta` clearing fuzzing, `MAX_FIXNUM` cap
 ;;;    fuzzing, and a distinct coverage bit per outcome bucket (16/16 buckets).
-;;; 2. Reads bench/verify/macho_checked/macho_roots.txt, positive-control checks
-;;;    unmutated MachoCheckedProof.lean on Lean 4.36.0, indexes all top-level public
-;;;    `theorem` declarations in one single-pass O(lines) scan stopping at
-;;;    `#print axioms `, validates the 100-mutant catalog in O(M) via `(map str bool)`
-;;;    (duplicate-ID, duplicate-edit, missing-target, 27/27 theorem coverage), injects
-;;;    100 strictly non-equivalent & pairwise-distinct exported-API faults into temp
-;;;    copies of lib/macho_checked.aln, re-extracts MachoCheckedExtracted via
-;;;    build/alien + build/alien-lean, enforces fail-closed `result-count == mutant-count`,
-;;;    and asserts Lean rejects the SPECIFIC pinned PUBLIC `theorem` declaration
-;;;    across all 27/27 public theorems.
+;;; 2. Delegates positive control, fail-closed unique mutation, macro expansion,
+;;;    alien-lean extraction, signature parity, mutated .olean compilation,
+;;;    target-pinned diagnostic verification, and parallel worker dispatch to
+;;;    lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`,
+;;;    `--quiet`, `--fuzz-iters <N>`, `--fuzz-only`, `--mutants-only`) with the
+;;;    shared O(N) fail-closed Lean catalog coverage guard in lib/verify_mutants_guard.aln
+;;;    across all 100 strictly non-equivalent exported-API faults (27/27 public theorems).
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
 (import macho_checked :as mc)
+(import verify_mutants :as vm)
+(import verify_mutants_guard :as vmg)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/macho_checked/macho_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
-      (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((st str) (i i64)) -> i64
-  (if (fx>= i (len st))
-    i
-    (let ((c (byte st i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end st (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
-(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len st))
-    (if seen acc -1)
-    (let ((c (byte st i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. Decorrelated PRNG (xorshift32 + SplitMix Avalanche) & Buffer Helpers
+;; 1. Decorrelated PRNG (xorshift32 + SplitMix Avalanche) & Buffer Helpers
 ;; ============================================================================
 
 ;; Overflow-free 32-bit xorshift PRNG step inside 61-bit Alien fixnums.
@@ -602,7 +501,7 @@
                     (values 20 s6 cov)))))))))))
 
 ;; Run all 5 fuzz suites totaling `total-iters` iterations and enforce 16/16 branch coverage on full runs.
-(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
   (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
          (rem-last (fx- total-iters (fx* per 4))))
     (bind ((e1 i64) (s1 i64) (c1 i64)) (fuzz-prim-meta-loop per 2463534242 0 (u8-vec-make 64 0) (mc/macho-meta-new))
@@ -629,625 +528,413 @@
                                               "/16 (mask=" (str c5) ")"))
                               1)
                             (progn
-                              (print (cat "[PASS] macho property fuzzer: " (str total-iters)
-                                          " iterations, 0 violations, coverage=" (str hits)
-                                          "/16 outcome buckets (seed_out=" (str s5) ")"))
+                              (if (not json-p)
+                                (print (cat "[PASS] macho property fuzzer: " (str total-iters)
+                                            " iterations, 0 violations, coverage=" (str hits)
+                                            "/16 outcome buckets (seed_out=" (str s5) ")"))
+                                nil)
                               0)))))))))))))))
 
 ;; ============================================================================
-;; 4. 100 Exported-API Non-Equivalent & Pairwise-Distinct Mutants (26/26 Theorems)
+;; 3. 100 Exported-API Non-Equivalent & Pairwise-Distinct Mutants (27/27 Theorems)
 ;; ============================================================================
 
 ;; Catalog A: Flags, Magic, Meta Hygiene & Bad Args (24 mutants: M01..M24).
-(def- macho-mutants-flags-meta-args () -> (list (list str))
+(def- macho-mutants-flags-meta-args () -> (list vm/MutantSpec)
   (list
-    (list "M01_flags_allow_neg1" "macho_checked.aln" "macho_flags_valid_iff_and_bits"
+    (vm/make-mutant "M01_flags_allow_neg1" "macho_flags_valid_iff_and_bits"
           "(and (>= flags 0) (<= flags 15))"
           "(and (>= flags -1) (<= flags 15))")
-    (list "M02_flags_allow_16" "macho_checked.aln" "macho_flags_valid_iff_and_bits"
+    (vm/make-mutant "M02_flags_allow_16" "macho_flags_valid_iff_and_bits"
           "(and (>= flags 0) (<= flags 15))"
           "(and (>= flags 0) (<= flags 16))")
-    (list "M03_flag_bit1_invert" "macho_checked.aln" "macho_flags_valid_iff_and_bits"
+    (vm/make-mutant "M03_flag_bit1_invert" "macho_flags_valid_iff_and_bits"
           "(1 (= (mod flags 2) 1))"
           "(1 (= (mod flags 2) 0))")
-    (list "M04_flag_bit2_invert" "macho_checked.aln" "macho_flags_valid_iff_and_bits"
+    (vm/make-mutant "M04_flag_bit2_invert" "macho_flags_valid_iff_and_bits"
           "(2 (= (mod (/ flags 2) 2) 1))"
           "(2 (= (mod (/ flags 2) 2) 0))")
-    (list "M05_flag_bit4_invert" "macho_checked.aln" "macho_flags_valid_iff_and_bits"
+    (vm/make-mutant "M05_flag_bit4_invert" "macho_flags_valid_iff_and_bits"
           "(4 (= (mod (/ flags 4) 2) 1))"
           "(4 (= (mod (/ flags 4) 2) 0))")
-    (list "M06_flag_bit8_invert" "macho_checked.aln" "macho_flags_valid_iff_and_bits"
+    (vm/make-mutant "M06_flag_bit8_invert" "macho_flags_valid_iff_and_bits"
           "(8 (= (mod (/ flags 8) 2) 1))"
           "(8 (= (mod (/ flags 8) 2) 0))")
-    (list "M07_cputype_drop_arm64" "macho_checked.aln" "macho_flags_valid_iff_and_bits"
+    (vm/make-mutant "M07_cputype_drop_arm64" "macho_flags_valid_iff_and_bits"
           "(or (not (flag-set? flags 8)) (= cpu 16777223) (= cpu 16777228))"
           "(or (not (flag-set? flags 8)) (= cpu 16777223) (= cpu 16777229))")
-    (list "M08_has_magic_min_5" "macho_checked.aln" "macho_has_magic_iff"
+    (vm/make-mutant "M08_has_magic_min_5" "macho_has_magic_iff"
           "(>= (- end pos) 4)"
           "(>= (- end pos) 5)")
-    (list "M09_has_magic_min_3" "macho_checked.aln" "macho_has_magic_iff"
+    (vm/make-mutant "M09_has_magic_min_3" "macho_has_magic_iff"
           "(>= (- end pos) 4)"
           "(>= (- end pos) 3)")
-    (list "M10_has_magic_drop_be" "macho_checked.aln" "macho_has_magic_iff"
+    (vm/make-mutant "M10_has_magic_drop_be" "macho_has_magic_iff"
           "(or (is-macho64-le? buf pos)\n             (is-macho64-be? buf pos)\n             (is-fat-magic? buf pos))"
           "(or (is-macho64-le? buf pos)\n             nil\n             (is-fat-magic? buf pos))")
-    (list "M11_has_magic_drop_fat" "macho_checked.aln" "macho_has_magic_iff"
+    (vm/make-mutant "M11_has_magic_drop_fat" "macho_has_magic_iff"
           "(or (is-macho64-le? buf pos)\n             (is-macho64-be? buf pos)\n             (is-fat-magic? buf pos))"
           "(or (is-macho64-le? buf pos)\n             (is-macho64-be? buf pos)\n             nil)")
-    (list "M12_meta_rc_short_0" "macho_checked.aln" "clear_short_meta_clears_all_slots"
+    (vm/make-mutant "M12_meta_rc_short_0" "clear_short_meta_clears_all_slots"
           "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
           "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
-    (list "M13_short_meta_skip_slot0" "macho_checked.aln" "clear_short_meta_clears_all_slots"
+    (vm/make-mutant "M13_short_meta_skip_slot0" "clear_short_meta_clears_all_slots"
           "(if (<= n 0) meta (clear-short-meta-loop meta 0 n))"
           "(if (<= n 0) meta (clear-short-meta-loop meta 1 (- n 1)))")
-    (list "M14_short_meta_thresh_9" "macho_checked.aln" "clear_short_meta_clears_all_slots"
+    (vm/make-mutant "M14_short_meta_thresh_9" "clear_short_meta_clears_all_slots"
           "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
           "((< (i64-vec-len meta) 9) (clear-short-meta meta))")
-    (list "M15_meta_new_len_9" "macho_checked.aln" "meta_fail_clears_slots_1_to_9"
+    (vm/make-mutant "M15_meta_new_len_9" "meta_fail_clears_slots_1_to_9"
           "(i64-vec-make 10 -1)"
           "(i64-vec-make 9 -1)")
-    (list "M16_meta_new_init_0" "macho_checked.aln" "meta_fail_clears_slots_1_to_9"
+    (vm/make-mutant "M16_meta_new_init_0" "meta_fail_clears_slots_1_to_9"
           "(i64-vec-make 10 -1)"
           "(i64-vec-make 10 0)")
-    (list "M17_meta_new_len_11" "macho_checked.aln" "meta_fail_clears_slots_1_to_9"
+    (vm/make-mutant "M17_meta_new_len_11" "meta_fail_clears_slots_1_to_9"
           "(i64-vec-make 10 -1)"
           "(i64-vec-make 11 -1)")
-    (list "M18_meta_rc_reads_slot1" "macho_checked.aln" "meta_fail_clears_slots_1_to_9"
+    (vm/make-mutant "M18_meta_rc_reads_slot1" "meta_fail_clears_slots_1_to_9"
           "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
           "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 1))")
-    (list "M19_bad_args_ncmds_0" "macho_checked.aln" "macho_validate_bad_args_rc_neg1"
+    (vm/make-mutant "M19_bad_args_ncmds_0" "macho_validate_bad_args_rc_neg1"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))"
           "(< max-ncmds 0) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))")
-    (list "M20_bad_args_ncmds_4097" "macho_checked.aln" "macho_validate_bad_args_rc_neg1"
+    (vm/make-mutant "M20_bad_args_ncmds_4097" "macho_validate_bad_args_rc_neg1"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))"
           "(< max-ncmds 1) (> max-ncmds 4097)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))")
-    (list "M21_bad_args_nsects_0" "macho_checked.aln" "macho_validate_bad_args_rc_neg1"
+    (vm/make-mutant "M21_bad_args_nsects_0" "macho_validate_bad_args_rc_neg1"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 0) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))")
-    (list "M22_bad_args_nsects_4097" "macho_checked.aln" "macho_validate_bad_args_rc_neg1"
+    (vm/make-mutant "M22_bad_args_nsects_4097" "macho_validate_bad_args_rc_neg1"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4097)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))")
-    (list "M23_bad_args_fat_0" "macho_checked.aln" "macho_validate_bad_args_rc_neg1"
+    (vm/make-mutant "M23_bad_args_fat_0" "macho_validate_bad_args_rc_neg1"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 0) (> max-fat-arches 16))\n       (meta-fail meta -1))")
-    (list "M24_bad_args_fat_17" "macho_checked.aln" "macho_validate_bad_args_rc_neg1"
+    (vm/make-mutant "M24_bad_args_fat_17" "macho_validate_bad_args_rc_neg1"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 16))\n       (meta-fail meta -1))"
           "(< max-ncmds 1) (> max-ncmds 4096)\n           (< max-nsects 1) (> max-nsects 4096)\n           (< max-fat-arches 1) (> max-fat-arches 17))\n       (meta-fail meta -1))")))
 
 ;; Catalog B: Truncation/Magic (-2) & Universal Fat Container (-3) (15 mutants: M25..M36, M38..M40).
-(def- macho-mutants-trunc-fat () -> (list (list str))
+(def- macho-mutants-trunc-fat () -> (list vm/MutantSpec)
   (list
-    (list "M25_avail_lt_7" "macho_checked.aln" "macho_validate_magic_and_truncation_rc_neg2"
+    (vm/make-mutant "M25_avail_lt_7" "macho_validate_magic_and_truncation_rc_neg2"
           "((< avail 8) (meta-fail meta -2))"
           "((< avail 7) (meta-fail meta -2))")
-    (list "M26_avail_lt_8_err_neg3" "macho_checked.aln" "macho_validate_magic_and_truncation_rc_neg2"
+    (vm/make-mutant "M26_avail_lt_8_err_neg3" "macho_validate_magic_and_truncation_rc_neg2"
           "((< avail 8) (meta-fail meta -2))"
           "((< avail 8) (meta-fail meta -3))")
-    (list "M27_fat_no_flag_err_neg3" "macho_checked.aln" "macho_validate_magic_and_truncation_rc_neg2"
+    (vm/make-mutant "M27_fat_no_flag_err_neg3" "macho_validate_magic_and_truncation_rc_neg2"
           "(validate-fat buf pos avail flags max-ncmds max-nsects max-fat-arches meta)\n              (meta-fail meta -2)))"
           "(validate-fat buf pos avail flags max-ncmds max-nsects max-fat-arches meta)\n              (meta-fail meta -3)))")
-    (list "M28_slice_lt_32_err_neg4" "macho_checked.aln" "macho_validate_magic_and_truncation_rc_neg2"
+    (vm/make-mutant "M28_slice_lt_32_err_neg4" "macho_validate_magic_and_truncation_rc_neg2"
           "((< slice-len 32) (meta-fail meta -2))"
           "((< slice-len 32) (meta-fail meta -4))")
-    (list "M29_fat_allow_nfat_0" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M29_fat_allow_nfat_0" "macho_fat_header_bounds_rc_neg3"
           "((or (<= nfat 0) (> nfat max-fat-arches)) (meta-fail meta -3))"
           "((or (< nfat 0) (> nfat max-fat-arches)) (meta-fail meta -3))")
-    (list "M30_fat_allow_nfat_over" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M30_fat_allow_nfat_over" "macho_fat_header_bounds_rc_neg3"
           "((or (<= nfat 0) (> nfat max-fat-arches)) (meta-fail meta -3))"
           "((or (<= nfat 0) (> nfat (+ max-fat-arches 1))) (meta-fail meta -3))")
-    (list "M31_fat_hdr_trunc_err_neg2" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M31_fat_hdr_trunc_err_neg2" "macho_fat_header_bounds_rc_neg3"
           "(if (> hdr-end avail)\n             (meta-fail meta -3)"
           "(if (> hdr-end avail)\n             (meta-fail meta -2)")
-    (list "M32_fat_allow_aln_31" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M32_fat_allow_aln_31" "macho_fat_header_bounds_rc_neg3"
           "((or (< aln 0) (> aln 30)"
           "((or (< aln 0) (> aln 31)")
-    (list "M33_fat_allow_off_in_hdr" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M33_fat_allow_off_in_hdr" "macho_fat_header_bounds_rc_neg3"
           "(< off hdr-end)"
           "(< off (- hdr-end 1))")
-    (list "M34_fat_allow_sz_31" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M34_fat_allow_sz_31" "macho_fat_header_bounds_rc_neg3"
           "(< sz 32)"
           "(< sz 31)")
-    (list "M35_fat_drop_span_check" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M35_fat_drop_span_check" "macho_fat_header_bounds_rc_neg3"
           "(not (span-in-slice? off sz avail)))"
           "nil)")
-    (list "M36_fat_allow_unaligned" "macho_checked.aln" "macho_fat_header_bounds_rc_neg3"
+    (vm/make-mutant "M36_fat_allow_unaligned" "macho_fat_header_bounds_rc_neg3"
           "((not (= (mod off p2) 0)) -3)"
           "((not (= (mod off p2) 0)) 0)")
-    (list "M38_fat_overlap_err_neg10" "macho_checked.aln" "macho_fat_overlap_soundness_rc_neg3"
+    (vm/make-mutant "M38_fat_overlap_err_neg10" "macho_fat_overlap_soundness_rc_neg3"
           "((ranges-overlap? off-i sz-i off-j sz-j) -3)"
           "((ranges-overlap? off-i sz-i off-j sz-j) -10)")
-    (list "M39_fat_dup_arch_allow" "macho_checked.aln" "macho_fat_overlap_soundness_rc_neg3"
+    (vm/make-mutant "M39_fat_dup_arch_allow" "macho_fat_overlap_soundness_rc_neg3"
           "((and (= cpu-i cpu-j) (= sub-i sub-j)) -4)"
           "((and (= cpu-i cpu-j) (= sub-i sub-j)) 0)")
-    (list "M40_fat_mismatch_allow" "macho_checked.aln" "macho_fat_overlap_soundness_rc_neg3"
+    (vm/make-mutant "M40_fat_mismatch_allow" "macho_fat_overlap_soundness_rc_neg3"
           "(if (or (not (= fcpu scpu)) (not (= fsub ssub)))\n              (meta-fail m1 -4)"
           "(if nil\n              (meta-fail m1 -4)")))
 
 ;; Catalog C: Mach-O 64 Header (-4), PIE (-9) & Load Command Framing (-5) (15 mutants: M41..M55).
-(def- macho-mutants-hdr-pie-cmd () -> (list (list str))
+(def- macho-mutants-hdr-pie-cmd () -> (list vm/MutantSpec)
   (list
-    (list "M41_hdr_allow_ft_0" "macho_checked.aln" "macho_header_validation_rc_neg4"
+    (vm/make-mutant "M41_hdr_allow_ft_0" "macho_header_validation_rc_neg4"
           "((or (< filetype 1) (> filetype 12)"
           "((or (< filetype 0) (> filetype 12)")
-    (list "M42_hdr_allow_ft_13" "macho_checked.aln" "macho_header_validation_rc_neg4"
+    (vm/make-mutant "M42_hdr_allow_ft_13" "macho_header_validation_rc_neg4"
           "((or (< filetype 1) (> filetype 12)"
           "((or (< filetype 1) (> filetype 13)")
-    (list "M43_hdr_allow_reserved" "macho_checked.aln" "macho_header_validation_rc_neg4"
+    (vm/make-mutant "M43_hdr_allow_reserved" "macho_header_validation_rc_neg4"
           "(not (= reserved 0))"
           "nil")
-    (list "M44_hdr_allow_ncmds_over" "macho_checked.aln" "macho_header_validation_rc_neg4"
+    (vm/make-mutant "M44_hdr_allow_ncmds_over" "macho_header_validation_rc_neg4"
           "(> ncmds max-ncmds)"
           "(> ncmds (+ max-ncmds 1))")
-    (list "M45_hdr_allow_szcmds_over" "macho_checked.aln" "macho_header_validation_rc_neg4"
+    (vm/make-mutant "M45_hdr_allow_szcmds_over" "macho_header_validation_rc_neg4"
           "(> sizeofcmds (- slice-len 32))"
           "(> sizeofcmds (- slice-len 31))")
-    (list "M46_hdr_allow_szcmds_unalign" "macho_checked.aln" "macho_header_validation_rc_neg4"
+    (vm/make-mutant "M46_hdr_allow_szcmds_unalign" "macho_header_validation_rc_neg4"
           "(not (= (mod sizeofcmds 8) 0))"
           "nil")
-    (list "M47_hdr_drop_cputype_check" "macho_checked.aln" "macho_header_validation_rc_neg4"
+    (vm/make-mutant "M47_hdr_drop_cputype_check" "macho_header_validation_rc_neg4"
           "(not (cputype-allowed? cputype flags)))"
           "nil)")
-    (list "M48_pie_err_neg8" "macho_checked.aln" "macho_pie_policy_rc_neg9"
+    (vm/make-mutant "M48_pie_err_neg8" "macho_pie_policy_rc_neg9"
           "((and (flag-set? flags 4) (= filetype 2) (not (pie-set? mh-flags)))\n            (meta-fail meta -9))"
           "((and (flag-set? flags 4) (= filetype 2) (not (pie-set? mh-flags)))\n            (meta-fail meta -8))")
-    (list "M49_pie_wrong_filetype_3" "macho_checked.aln" "macho_pie_policy_rc_neg9"
+    (vm/make-mutant "M49_pie_wrong_filetype_3" "macho_pie_policy_rc_neg9"
           "((and (flag-set? flags 4) (= filetype 2) (not (pie-set? mh-flags)))\n            (meta-fail meta -9))"
           "((and (flag-set? flags 4) (= filetype 3) (not (pie-set? mh-flags)))\n            (meta-fail meta -9))")
-    (list "M50_pie_disable_policy" "macho_checked.aln" "macho_pie_policy_rc_neg9"
+    (vm/make-mutant "M50_pie_disable_policy" "macho_pie_policy_rc_neg9"
           "((and (flag-set? flags 4) (= filetype 2) (not (pie-set? mh-flags)))\n            (meta-fail meta -9))"
           "((and nil (= filetype 2) (not (pie-set? mh-flags)))\n            (meta-fail meta -9))")
-    (list "M51_cmd_trailing_err_neg4" "macho_checked.aln" "macho_load_cmd_framing_rc_neg5"
+    (vm/make-mutant "M51_cmd_trailing_err_neg4" "macho_load_cmd_framing_rc_neg5"
           "(if (not (= rem-bytes 0))\n         (meta-fail meta -5)"
           "(if (not (= rem-bytes 0))\n         (meta-fail meta -4)")
-    (list "M52_cmd_rem_lt_8_err_neg4" "macho_checked.aln" "macho_load_cmd_framing_rc_neg5"
+    (vm/make-mutant "M52_cmd_rem_lt_8_err_neg4" "macho_load_cmd_framing_rc_neg5"
           "((< rem-bytes 8) (meta-fail meta -5))"
           "((< rem-bytes 8) (meta-fail meta -4))")
-    (list "M53_cmd_allow_sz_0" "macho_checked.aln" "macho_load_cmd_framing_rc_neg5"
+    (vm/make-mutant "M53_cmd_allow_sz_0" "macho_load_cmd_framing_rc_neg5"
           "((or (< cmdsize 8) (not (= (mod cmdsize 8) 0)) (> cmdsize rem-bytes))"
           "((or (< cmdsize 0) (not (= (mod cmdsize 8) 0)) (> cmdsize rem-bytes))")
-    (list "M54_cmd_allow_unaligned" "macho_checked.aln" "macho_load_cmd_framing_rc_neg5"
+    (vm/make-mutant "M54_cmd_allow_unaligned" "macho_load_cmd_framing_rc_neg5"
           "((or (< cmdsize 8) (not (= (mod cmdsize 8) 0)) (> cmdsize rem-bytes))"
           "((or (< cmdsize 8) nil (> cmdsize rem-bytes))")
-    (list "M55_cmd_allow_over_rem" "macho_checked.aln" "macho_load_cmd_framing_rc_neg5"
+    (vm/make-mutant "M55_cmd_allow_over_rem" "macho_load_cmd_framing_rc_neg5"
           "((or (< cmdsize 8) (not (= (mod cmdsize 8) 0)) (> cmdsize rem-bytes))"
           "((or (< cmdsize 8) (not (= (mod cmdsize 8) 0)) (> cmdsize (+ rem-bytes 8)))")))
 
 ;; Catalog D: Segment64 (-6), Section64 (-6), W^X (-8) & Segment Overlap (-10) (22 mutants: M56..M76, M37_scan_clobber_vm_wm).
-(def- macho-mutants-seg-sect-wx () -> (list (list str))
+(def- macho-mutants-seg-sect-wx () -> (list vm/MutantSpec)
   (list
-    (list "M56_seg_short_err_neg5" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M56_seg_short_err_neg5" "macho_segment64_bounds_prot_rc_neg6"
           "(if (< cmdsize 72)\n      -6"
           "(if (< cmdsize 72)\n      -5")
-    (list "M57_seg_bounds_err_neg7" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M57_seg_bounds_err_neg7" "macho_segment64_bounds_prot_rc_neg6"
           "(not (= (fxand initprot maxprot) initprot)))\n           -6)"
           "(not (= (fxand initprot maxprot) initprot)))\n           -7)")
-    (list "M58_seg_drop_total_nsects" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M58_seg_drop_total_nsects" "macho_segment64_bounds_prot_rc_neg6"
           "(> nsects (- max-nsects total-sects))"
           "nil")
-    (list "M59_seg_drop_cmdsize_eq" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M59_seg_drop_cmdsize_eq" "macho_segment64_bounds_prot_rc_neg6"
           "(not (= cmdsize (+ 72 (* 80 nsects))))"
           "nil")
-    (list "M60_seg_drop_vmaddr_neg" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M60_seg_drop_vmaddr_neg" "macho_segment64_bounds_prot_rc_neg6"
           "(< vmaddr 0) (< vmsize 0) (< fileoff 0) (< filesize 0)"
           "nil (< vmsize 0) (< fileoff 0) (< filesize 0)")
-    (list "M61_seg_drop_fs_le_vm" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M61_seg_drop_fs_le_vm" "macho_segment64_bounds_prot_rc_neg6"
           "(> filesize vmsize)"
           "nil")
-    (list "M62_seg_drop_vm_ovf" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M62_seg_drop_vm_ovf" "macho_segment64_bounds_prot_rc_neg6"
           "(> vmsize (- (max-fixnum) vmaddr))"
           "nil")
-    (list "M63_seg_drop_file_span" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M63_seg_drop_file_span" "macho_segment64_bounds_prot_rc_neg6"
           "(not (span-in-slice? fileoff filesize slice-len))"
           "nil")
-    (list "M64_seg_allow_maxprot_8" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M64_seg_allow_maxprot_8" "macho_segment64_bounds_prot_rc_neg6"
           "(> maxprot 7) (> initprot 7)"
           "(> maxprot 8) (> initprot 7)")
-    (list "M65_seg_drop_init_sub_max" "macho_checked.aln" "macho_segment64_bounds_prot_rc_neg6"
+    (vm/make-mutant "M65_seg_drop_init_sub_max" "macho_segment64_bounds_prot_rc_neg6"
           "(not (= (fxand initprot maxprot) initprot)))"
           "nil)")
-    (list "M66_sect_drop_vm_lo" "macho_checked.aln" "macho_section64_bounds_rc_neg6"
+    (vm/make-mutant "M66_sect_drop_vm_lo" "macho_section64_bounds_rc_neg6"
           "(< addr seg-vmaddr)"
           "nil")
-    (list "M67_sect_drop_tls_zfill" "macho_checked.aln" "macho_section64_bounds_rc_neg6"
+    (vm/make-mutant "M67_sect_drop_tls_zfill" "macho_section64_bounds_rc_neg6"
           "(or (= stype 1) (= stype 12) (= stype 18))"
           "(or (= stype 1) (= stype 12))")
-    (list "M68_sect_bounds_err_neg7" "macho_checked.aln" "macho_section64_bounds_rc_neg6"
+    (vm/make-mutant "M68_sect_bounds_err_neg7" "macho_section64_bounds_rc_neg6"
           "(> sz (- (+ fileoff filesize) off))))\n           -6)"
           "(> sz (- (+ fileoff filesize) off))))\n           -7)")
-    (list "M69_sect_drop_off_lt_fo" "macho_checked.aln" "macho_section64_bounds_rc_neg6"
+    (vm/make-mutant "M69_sect_drop_off_lt_fo" "macho_section64_bounds_rc_neg6"
           "(< off fileoff)"
           "nil")
-    (list "M70_sect_drop_end_gt_seg" "macho_checked.aln" "macho_section64_bounds_rc_neg6"
+    (vm/make-mutant "M70_sect_drop_end_gt_seg" "macho_section64_bounds_rc_neg6"
           "(> sz (- (+ fileoff filesize) off))))"
           "nil))")
-    (list "M71_wx_mask_7_needs_r" "macho_checked.aln" "macho_wx_policy_rc_neg8"
+    (vm/make-mutant "M71_wx_mask_7_needs_r" "macho_wx_policy_rc_neg8"
           "(= (fxand prot 6) 6)"
           "(= (fxand prot 7) 7)")
-    (list "M72_wx_drop_maxprot_check" "macho_checked.aln" "macho_wx_policy_rc_neg8"
+    (vm/make-mutant "M72_wx_drop_maxprot_check" "macho_wx_policy_rc_neg8"
           "((and (flag-set? flags 2) (or (wx-prot? initprot) (wx-prot? maxprot))) -8)"
           "((and (flag-set? flags 2) (wx-prot? initprot)) -8)")
-    (list "M73_wx_err_neg6" "macho_checked.aln" "macho_wx_policy_rc_neg8"
+    (vm/make-mutant "M73_wx_err_neg6" "macho_wx_policy_rc_neg8"
           "((and (flag-set? flags 2) (or (wx-prot? initprot) (wx-prot? maxprot))) -8)"
           "((and (flag-set? flags 2) (or (wx-prot? initprot) (wx-prot? maxprot))) -6)")
-    (list "M74_segov_err_neg6" "macho_checked.aln" "macho_segment_overlap_soundness_rc_neg10"
+    (vm/make-mutant "M74_segov_err_neg6" "macho_segment_overlap_soundness_rc_neg10"
           "((or (and (> vmsize 0) (< vmaddr prev-vm-end))\n                    (and (> filesize 0) (< fileoff prev-file-end)))\n                -10)"
           "((or (and (> vmsize 0) (< vmaddr prev-vm-end))\n                    (and (> filesize 0) (< fileoff prev-file-end)))\n                -6)")
-    (list "M75_segov_drop_vm_mono" "macho_checked.aln" "macho_segment_overlap_soundness_rc_neg10"
+    (vm/make-mutant "M75_segov_drop_vm_mono" "macho_segment_overlap_soundness_rc_neg10"
           "(and (> vmsize 0) (< vmaddr prev-vm-end))"
           "nil")
-    (list "M76_segov_drop_file_mono" "macho_checked.aln" "macho_segment_overlap_soundness_rc_neg10"
+    (vm/make-mutant "M76_segov_drop_file_mono" "macho_segment_overlap_soundness_rc_neg10"
           "(and (> filesize 0) (< fileoff prev-file-end))"
           "nil")
-    (list "M37_scan_clobber_vm_wm" "macho_checked.aln" "macho_scan_cmds_loop_watermark_non_overlap"
+    (vm/make-mutant "M37_scan_clobber_vm_wm" "macho_scan_cmds_loop_watermark_non_overlap"
           "(nve (if (> vmsize 0) (+ vmaddr vmsize) prev-vm-end))"
           "(nve (+ vmaddr vmsize))")))
 
 ;; Catalog E: Aux Cmds (-7), Dup/Conflict/UUID (-11), Encoder, Err Msg, Wrapper & 5 Witnesses (24 mutants: M77..M100).
-(def- macho-mutants-aux-enc-witness () -> (list (list str))
+(def- macho-mutants-aux-enc-witness () -> (list vm/MutantSpec)
   (list
-    (list "M77_lc_seg32_allow" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M77_lc_seg32_allow" "macho_aux_cmds_rc_neg7"
           "((= cmd 1) -6)"
           "((= cmd 1) 0)")
-    (list "M78_symtab_drop_sym_span" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M78_symtab_drop_sym_span" "macho_aux_cmds_rc_neg7"
           "(if (and (span-in-slice? symoff (* nsyms 16) slice-len)\n                     (span-in-slice? stroff strsize slice-len))"
           "(if (and t\n                     (span-in-slice? stroff strsize slice-len))")
-    (list "M79_symtab_drop_str_span" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M79_symtab_drop_str_span" "macho_aux_cmds_rc_neg7"
           "(if (and (span-in-slice? symoff (* nsyms 16) slice-len)\n                     (span-in-slice? stroff strsize slice-len))"
           "(if (and (span-in-slice? symoff (* nsyms 16) slice-len)\n                     t)")
-    (list "M80_linkedit_drop_drs_43" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M80_linkedit_drop_drs_43" "macho_aux_cmds_rc_neg7"
           "(or (= cmd 29) (= cmd 38) (= cmd 41) (= cmd 43) (= cmd 2147483699) (= cmd 2147483700))"
           "(or (= cmd 29) (= cmd 38) (= cmd 41) (= cmd 2147483699) (= cmd 2147483700))")
-    (list "M81_linkedit_drop_span" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M81_linkedit_drop_span" "macho_aux_cmds_rc_neg7"
           "((span-in-slice? (read-u32 buf (+ p 8) be) (read-u32 buf (+ p 12) be) slice-len)\n          0)\n         (t -7)))"
           "((span-in-slice? (read-u32 buf (+ p 8) be) (read-u32 buf (+ p 12) be) slice-len)\n          0)\n         (t 0)))")
-    (list "M82_main_allow_eoff_in_hdr" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M82_main_allow_eoff_in_hdr" "macho_aux_cmds_rc_neg7"
           "(if (or (< eoff hdr-end) (>= eoff slice-len)) -7 0)"
           "(if (or (< eoff 0) (>= eoff slice-len)) -7 0)")
-    (list "M83_dyld_sz_err_neg5" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M83_dyld_sz_err_neg5" "macho_aux_cmds_rc_neg7"
           "((not (= cmdsize 48)) -7)"
           "((not (= cmdsize 48)) -5)")
-    (list "M84_dyld_drop_export_span" "macho_checked.aln" "macho_aux_cmds_rc_neg7"
+    (vm/make-mutant "M84_dyld_drop_export_span" "macho_aux_cmds_rc_neg7"
           "(span-in-slice? (read-u32 buf (+ p 40) be) (read-u32 buf (+ p 44) be) slice-len))"
           "t)")
-    (list "M85_dup_main_err_neg7" "macho_checked.aln" "macho_dup_main_and_uuid_rc_neg11"
+    (vm/make-mutant "M85_dup_main_err_neg7" "macho_dup_main_and_uuid_rc_neg11"
           "((or (seen-bit? seen 2) (seen-bit? seen 4)) -11)"
           "((or (seen-bit? seen 2) (seen-bit? seen 4)) -7)")
-    (list "M86_dup_symtab_allow" "macho_checked.aln" "macho_dup_main_and_uuid_rc_neg11"
+    (vm/make-mutant "M86_dup_symtab_allow" "macho_dup_main_and_uuid_rc_neg11"
           "((seen-bit? seen 1) -11)"
           "((seen-bit? seen 1) 0)")
-    (list "M87_unixthread_main_allow" "macho_checked.aln" "macho_dup_main_and_uuid_rc_neg11"
+    (vm/make-mutant "M87_unixthread_main_allow" "macho_dup_main_and_uuid_rc_neg11"
           "(if (seen-bit? seen 2) -11 0)"
           "(if (seen-bit? seen 2) 0 0)")
-    (list "M88_enc_size_allow_over" "macho_checked.aln" "macho_encode_min64_size_and_check"
+    (vm/make-mutant "M88_enc_size_allow_over" "macho_encode_min64_size_and_check"
           "(if (or (< code-len 0) (> code-len 1048576)) -1 (+ 208 code-len))"
           "(if (or (< code-len 0) (> code-len 1048577)) -1 (+ 208 code-len))")
-    (list "M89_enc_check_drop_arm64" "macho_checked.aln" "macho_encode_min64_size_and_check"
+    (vm/make-mutant "M89_enc_check_drop_arm64" "macho_encode_min64_size_and_check"
           "(not (or (= cputype 16777223) (= cputype 16777228)))"
           "(not (= cputype 16777223))")
-    (list "M90_enc_check_allow_ft3" "macho_checked.aln" "macho_encode_min64_size_and_check"
+    (vm/make-mutant "M90_enc_check_allow_ft3" "macho_encode_min64_size_and_check"
           "(not (or (= filetype 1) (= filetype 2)))"
           "(not (or (= filetype 1) (= filetype 2) (= filetype 3)))")
-    (list "M91_enc_check_err_neg1" "macho_checked.aln" "macho_encode_min64_size_and_check"
+    (vm/make-mutant "M91_enc_check_err_neg1" "macho_encode_min64_size_and_check"
           "((> (+ 208 code-len) (- dst-len wp)) -12)"
           "((> (+ 208 code-len) (- dst-len wp)) -1)")
-    (list "M92_enc_into_touch_dst" "macho_checked.aln" "macho_encode_min64_into_error_untouched"
+    (vm/make-mutant "M92_enc_into_touch_dst" "macho_encode_min64_into_error_untouched"
           "(< (macho-encode-min64-check cputype filetype code-len (u8-vec-len dst) wp) 0))\n      dst"
           "(< (macho-encode-min64-check cputype filetype code-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst wp 0)")
-    (list "M93_err_msg_collide_11_12" "macho_checked.aln" "macho_err_msg_complete"
+    (vm/make-mutant "M93_err_msg_collide_11_12" "macho_err_msg_complete"
           "(-11 \"macho: duplicate/conflicting load command or malformed LC_UUID\")"
           "(-11 \"macho: encoder destination buffer too small\")")
-    (list "M94_err_msg_corrupt_default" "macho_checked.aln" "macho_err_msg_complete"
+    (vm/make-mutant "M94_err_msg_corrupt_default" "macho_err_msg_complete"
           "(else \"macho: malformed\")"
           "(else \"macho: error\")")
-    (list "M95_valid_p_allow_neg1" "macho_checked.aln" "macho_validate_valid_wrapper_equiv"
+    (vm/make-mutant "M95_valid_p_allow_neg1" "macho_validate_valid_wrapper_equiv"
           "(>= (macho-validate buf pos end flags max-ncmds max-nsects max-fat-arches) 0)"
           "(>= (macho-validate buf pos end flags max-ncmds max-nsects max-fat-arches) -1)")
-    (list "M96_enc_size_off_by_1" "macho_checked.aln" "witness_encode_roundtrip_arm64_flags15"
+    (vm/make-mutant "M96_enc_size_off_by_1" "witness_encode_roundtrip_arm64_flags15"
           "(if (or (< code-len 0) (> code-len 1048576)) -1 (+ 208 code-len))"
           "(if (or (< code-len 0) (> code-len 1048576)) -1 (+ 209 code-len))")
-    (list "M97_enc_size_reject_zero" "macho_checked.aln" "witness_encode_roundtrip_x64_flags15"
+    (vm/make-mutant "M97_enc_size_reject_zero" "witness_encode_roundtrip_x64_flags15"
           "(if (or (< code-len 0) (> code-len 1048576)) -1 (+ 208 code-len))"
           "(if (or (<= code-len 0) (> code-len 1048576)) -1 (+ 208 code-len))")
-    (list "M98_fat_meta_is_fat_0" "macho_checked.aln" "witness_universal_fat_valid_and_overlap_reject"
+    (vm/make-mutant "M98_fat_meta_is_fat_0" "witness_universal_fat_valid_and_overlap_reject"
           "(meta-write meta avail 1 nfat cpu0 ft0 tot-cmds tot-segs tot-sects mhf0 tot-feats)"
           "(meta-write meta avail 0 nfat cpu0 ft0 tot-cmds tot-segs tot-sects mhf0 tot-feats)")
-    (list "M99_wx_always_enforced" "macho_checked.aln" "witness_wx_and_pie_policy_reject"
+    (vm/make-mutant "M99_wx_always_enforced" "witness_wx_and_pie_policy_reject"
           "((and (flag-set? flags 2) (or (wx-prot? initprot) (wx-prot? maxprot))) -8)"
           "((or (wx-prot? initprot) (wx-prot? maxprot)) -8)")
-    (list "M100_scan_drop_seen_update" "macho_checked.aln" "witness_seg_overlap_and_dup_main_reject"
+    (vm/make-mutant "M100_scan_drop_seen_update" "witness_seg_overlap_and_dup_main_reject"
           "(feat-or seen (cmd-seen-bit cmd))"
           "seen")))
 
 ;; Full mutant catalog: 100 strictly non-equivalent, pairwise-distinct faults across lib/macho_checked.aln.
-(def- macho-mutants () -> (list (list str))
+(def- macho-mutants () -> (list vm/MutantSpec)
   (append (macho-mutants-flags-meta-args)
           (append (macho-mutants-trunc-fat)
                   (append (macho-mutants-hdr-pie-cmd)
                           (append (macho-mutants-seg-sect-wx) (macho-mutants-aux-enc-witness))))))
 
-(def- expected-mutant-count () -> i64 100)
-
-(def- expected-theorem-count () -> i64 27)
-
-;; O(M) duplicate mutant-ID check via (map str bool).
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-;; O(M) duplicate (needle + repl) edit check via (map str bool).
-(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (key (cat (nth 1 m) "\n" (nth 3 m) "\n==>\n" (nth 4 m))))
-      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
-
-;; O(M) unique target-theorem counter via (map str bool).
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-;; O(M) missing-target check against the O(lines) public-theorem index.
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (dup (find-dup-id ms (make-map)))
-        (duped (find-dup-edit ms (make-map)))
-        (miss (find-missing-target ms thm-idx))
-        (nthms (count-unique-targets ms (make-map) 0))
-        (exp-thms (expected-theorem-count)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] macho mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] macho mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len duped) 0)
-       (progn (print-err (cat "[FAIL] macho mutants: duplicate (needle, repl) edit on " duped)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] macho mutants: target theorem not public in proof file: " miss)) nil))
-      ((not (fx= nthms exp-thms))
-       (progn (print-err (cat "[FAIL] macho mutants: expected " (str exp-thms) " unique theorems, found " (str nthms))) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 4. Fail-Closed O(N) Public-Theorem Catalog Coverage Guard, CLI & Runner
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
-
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "MACHO_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Build AlienPrelude.olean + unmutated MachoCheckedExtracted.olean and verify MachoCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "MachoCheckedExtracted.olean")
-                                  "bench/verify/macho_checked/MachoCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated MachoCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/macho_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "macho_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+;; Project mutant specs to (id . target-thm) pairs for verify_mutants_guard.
+(def- mutant-pairs ((ms (list vm/MutantSpec)) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+    (reverse acc)
+    (let ((m (car ms)))
+      (mutant-pairs (cdr ms) (cons (cons (vm/MutantSpec-id m) (vm/MutantSpec-target-thm m)) acc)))))
 
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+;; Project mutant specs to pairwise-distinct edit keys for duplicate-edit detection.
+(def- mutant-edit-keys ((ms (list vm/MutantSpec)) (acc (list str))) -> (list str)
   (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "macho_checked.aln"))
-           (expanded (sh/path-join mdir "MachoCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "MachoCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "MachoCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "MachoCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+    (reverse acc)
+    (let ((es (vm/MutantSpec-edits (car ms))))
+      (mutant-edit-keys (cdr ms)
+        (if (null es)
+          acc
+          (let ((e (car es)))
+            (cons (cat (vm/MutantEdit-file e) "\n" (vm/MutantEdit-needle e) "\n==>\n" (vm/MutantEdit-repl e)) acc)))))))
 
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+;; Load proof-file and enforce full 100-mutant / 27-public-theorem coverage, unique edits, and guard self-checks.
+(def- check-catalog-coverage ((ms (list vm/MutantSpec)) (proof-file str)) -> i64 (!io !fs-ro !try)
+  (let* ((dup-e (vmg/find-dup-str (mutant-edit-keys ms nil) (make-map)))
+         (res (if (fx> (len dup-e) 0)
+                (cons nil "duplicate (needle, repl) mutant edit")
+                (vmg/check-proof-catalog (sh/read-file-or proof-file "") (mutant-pairs ms nil) 100 27 "i64Len_nonneg"))))
+    (if (car res) 0 (progn (print-err (cat "[FAIL] macho mutants: " (cdr res))) 1))))
 
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
-
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (macho-mutants))
-         (n-ms (length ms))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
-      1
-      (sh/with-temp-dir "macho-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated MachoCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--only <ids>] [--json] [--quiet] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/macho_checked/macho_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "MachoCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/macho_checked/MachoCheckedProof.lean")
-              (ms (macho-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] macho mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] macho mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] macho mutants: missing MachoCheckedExtracted in macho_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] macho mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production macho mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+  (bind ((fok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vm-args (list str)) (ferr str))
+    (vmg/split-fuzz-args (cdr (sys-argv)) 500000)
+    (if (not fok)
+      (progn (print-err (cat "[FAIL] macho mutants: " ferr)) 2)
+      (bind ((ok bool) (opts vm/RunOpts) (err str))
+        (vm/parse-cli-opts vm-args (vmg/parse-strict-jobs (sh/getenv-or "MACHO_MUTANT_JOBS" "") 8))
+        (cond
+          ((not ok) (progn (print-err (cat "[FAIL] macho mutants: " err)) 2))
+          ((and fuzz-only (not (null (vm/RunOpts-only-ids opts))))
+           (progn (print-err "[FAIL] macho mutants: cannot combine --fuzz-only and --only") 2))
+          (t
+           (let* ((ms (macho-mutants))
+                  (proof-file "bench/verify/macho_checked/MachoCheckedProof.lean")
+                  (cat-rc (check-catalog-coverage ms proof-file)))
+             (cond
+               ((not (fx= cat-rc 0)) cat-rc)
+               (fuzz-only
+                (let ((fuzz-rc (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts))))
+                  (if (vm/RunOpts-json-out opts)
+                    (progn
+                      (print (cat "{\"suite\":\"macho_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                                  (str fuzz-iters) ",\"status\":\""
+                                  (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                      fuzz-rc)
+                    fuzz-rc)))
+               (t
+                (let ((suite (vm/make-MutantSuite
+                               "macho_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/macho_checked.aln"
+                               nil "bench/verify/macho_checked/macho_roots.txt" "MachoCheckedExtracted" ""
+                               "MachoCheckedExtracted" proof-file ""
+                               (list "--no-macro-cache") (list "--import-prelude")
+                               (list "-DwarningAsError=true") ms)))
+                  (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
+                    (vm/filter-mutants ms (vm/RunOpts-only-ids opts))
+                    (if (not sel-ok)
+                      (vm/print-report (vm/run-mutant-suite suite opts) opts)
+                      (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
+                        (if (not (fx= fuzz-rc 0))
+                          fuzz-rc
+                          (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))))))))

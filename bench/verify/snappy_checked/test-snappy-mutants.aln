@@ -14,122 +14,23 @@
 ;;;    - Suite 4: canonical uncompressed framing encoder (-1, -12, round-trip, 0xAA canaries at wp > 0)
 ;;;    - Suite 5: Snappy Framing v1.1 (mixed valid chunks, -3/-4/-5/-6/-7/-8/-9/-10/-11)
 ;;;    Prints exact measured scenario buckets hit via `popcount` on short runs and asserts 35/35 on full runs.
-;;; 2. Reads bench/verify/snappy_checked/snappy_roots.txt, positive-control checks unmutated
-;;;    SnappyCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem`
-;;;    declarations in one single-pass O(lines) scan stopping at `#print axioms `, validates
-;;;    all 100 mutants in O(M) via (map str bool) for duplicate IDs and unique needles,
-;;;    injects 100 strictly non-equivalent exported-API faults into temp copies of
-;;;    lib/snappy_checked.aln, re-extracts SnappyCheckedExtracted via build/alien +
-;;;    build/alien-lean, enforces exact result-count == mutant-count across every phase,
-;;;    and asserts Lean rejects the SPECIFIC pinned PUBLIC `theorem` declaration in
-;;;    SnappyCheckedProof.lean (25/25 coverage).
+;;; 2. Delegates positive control, fail-closed unique mutation, macro expansion,
+;;;    alien-lean extraction, signature parity, mutated .olean compilation,
+;;;    target-pinned diagnostic verification, and parallel worker dispatch to
+;;;    lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`,
+;;;    `--quiet`, `--fuzz-iters <N>`, `--fuzz-only`, `--mutants-only`) with the
+;;;    shared O(N) fail-closed Lean catalog coverage guard in lib/verify_mutants_guard.aln
+;;;    across all 100 strictly non-equivalent exported-API faults (25/25 public theorems).
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
 (import snappy_checked :as sn)
+(import verify_mutants :as vm)
+(import verify_mutants_guard :as vmg)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/snappy_checked/snappy_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((st str) (i i64)) -> i64
-  (if (fx>= i (len st))
-    i
-    (let ((c (byte st i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end st (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
-(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len st))
-    (if seen acc -1)
-    (let ((c (byte st i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. Decorrelated 500,000-Iteration Differential & Property Fuzzer
+;; 1. Decorrelated 500,000-Iteration Differential & Property Fuzzer
 ;; ============================================================================
 
 ;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
@@ -584,7 +485,7 @@
              (fuzz-suite5-loop (fx- rem 1) s2 b0 meta (cov-set cov 34))
              (values 509 s2 cov))))))))
 
-(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
   (let* ((per (fx/ total-iters 5))
          (n5 (fx- total-iters (fx* per 4)))
          (chk-cov (fx>= total-iters 1000)))
@@ -614,575 +515,349 @@
                            (progn (print-err (cat "[FAIL] snappy fuzz scenario bucket coverage " (str hits) "/35 < 35/35")) 1))
                           (else
                            (progn
-                             (print (cat "[PASS] snappy decorrelated fuzzer: " (str total-iters)
-                                         " iterations across 5 suites (" (str hits) "/35 scenario buckets hit), 0 violations"))
+                             (if (not json-p)
+                               (print (cat "[PASS] snappy decorrelated fuzzer: " (str total-iters)
+                                           " iterations across 5 suites (" (str hits) "/35 scenario buckets hit), 0 violations"))
+                               nil)
                              0)))))))))))))))
 
 ;; ============================================================================
-;; 3. 100 Real-Production Mutants Spanning ALL 25/25 Public Theorems
+;; 2. 100 Real-Production Mutants Spanning ALL 25/25 Public Theorems
 ;; ============================================================================
 
-(def- snappy-mutants-g1 () -> (list (list str))
+(def- snappy-mutants-g1 () -> (list vm/MutantSpec)
   (list
-    (list "S01_flags_allow_16" "snappy_checked.aln" "snappy_flags_valid_iff_universal"
+    (vm/make-mutant "S01_flags_allow_16" "snappy_flags_valid_iff_universal"
           "(and (>= flags 0) (<= flags 15))" "(and (>= flags 0) (<= flags 16))")
-    (list "S02_flags_reject_0" "snappy_checked.aln" "snappy_flags_valid_iff_universal"
+    (vm/make-mutant "S02_flags_reject_0" "snappy_flags_valid_iff_universal"
           "(and (>= flags 0) (<= flags 15))" "(and (>= flags 1) (<= flags 15))")
-    (list "S03_flag_bit1_inv" "snappy_checked.aln" "snappy_flags_valid_iff_universal"
+    (vm/make-mutant "S03_flag_bit1_inv" "snappy_flags_valid_iff_universal"
           "(1 (= (mod flags 2) 1))" "(1 (= (mod flags 2) 0))")
-    (list "S04_flag_bit2_inv" "snappy_checked.aln" "snappy_flags_valid_iff_universal"
+    (vm/make-mutant "S04_flag_bit2_inv" "snappy_flags_valid_iff_universal"
           "(2 (= (mod (/ flags 2) 2) 1))" "(2 (= (mod (/ flags 2) 2) 0))")
-    (list "S05_flag_bit4_inv" "snappy_checked.aln" "snappy_flags_valid_iff_universal"
+    (vm/make-mutant "S05_flag_bit4_inv" "snappy_flags_valid_iff_universal"
           "(4 (= (mod (/ flags 4) 2) 1))" "(4 (= (mod (/ flags 4) 2) 0))")
-    (list "S06_flag_bit8_inv" "snappy_checked.aln" "snappy_flags_valid_iff_universal"
+    (vm/make-mutant "S06_flag_bit8_inv" "snappy_flags_valid_iff_universal"
           "(8 (= (mod (/ flags 8) 2) 1))" "(8 (= (mod (/ flags 8) 2) 0))")
-    (list "S07_magic_min_11" "snappy_checked.aln" "snappy_has_frame_magic_iff_universal"
+    (vm/make-mutant "S07_magic_min_11" "snappy_has_frame_magic_iff_universal"
           "(< (- end pos) 10)" "(< (- end pos) 11)")
-    (list "S08_magic_min_9" "snappy_checked.aln" "snappy_has_frame_magic_iff_universal"
+    (vm/make-mutant "S08_magic_min_9" "snappy_has_frame_magic_iff_universal"
           "(< (- end pos) 10)" "(< (- end pos) 9)")
-    (list "S09_magic_b0_254" "snappy_checked.aln" "snappy_has_frame_magic_iff_universal"
+    (vm/make-mutant "S09_magic_b0_254" "snappy_has_frame_magic_iff_universal"
           "(= (get-u8 buf p) 255)" "(= (get-u8 buf p) 254)")
-    (list "S10_magic_b1_7" "snappy_checked.aln" "snappy_has_frame_magic_iff_universal"
+    (vm/make-mutant "S10_magic_b1_7" "snappy_has_frame_magic_iff_universal"
           "(= (get-u8 buf (+ p 1)) 6)" "(= (get-u8 buf (+ p 1)) 7)")
-    (list "S11_magic_b4_116" "snappy_checked.aln" "snappy_has_frame_magic_iff_universal"
+    (vm/make-mutant "S11_magic_b4_116" "snappy_has_frame_magic_iff_universal"
           "(= (get-u8 buf (+ p 4)) 115)" "(= (get-u8 buf (+ p 4)) 116)")
-    (list "S12_crc32c_bad_span_neg2" "snappy_checked.aln" "snappy_crc32c_empty_bad_args_and_mask_universal"
+    (vm/make-mutant "S12_crc32c_bad_span_neg2" "snappy_crc32c_empty_bad_args_and_mask_universal"
           "(if (not (check-span (u8-vec-len buf) pos clen))\n      -1"
           "(if (not (check-span (u8-vec-len buf) pos clen))\n      -2")
-    (list "S13_crc32c_init_0" "snappy_checked.aln" "snappy_crc32c_empty_bad_args_and_mask_universal"
+    (vm/make-mutant "S13_crc32c_init_0" "snappy_crc32c_empty_bad_args_and_mask_universal"
           "(crc32c-loop buf pos (+ pos clen) 4294967295 clen)"
           "(crc32c-loop buf pos (+ pos clen) 0 clen)")
-    (list "S14_crc32c_no_final_xor" "snappy_checked.aln" "snappy_crc32c_empty_bad_args_and_mask_universal"
+    (vm/make-mutant "S14_crc32c_no_final_xor" "snappy_crc32c_empty_bad_args_and_mask_universal"
           "((>= i end) (fxxor c 4294967295))" "((>= i end) c)")
-    (list "S15_crc32c_m0_corrupt" "snappy_checked.aln" "snappy_crc32c_step_exact_universal"
+    (vm/make-mutant "S15_crc32c_m0_corrupt" "snappy_crc32c_step_exact_universal"
           "(m0 (fxand (fx- 0 (fxand x 1)) 4067132163))"
           "(m0 (fxand (fx- 0 (fxand x 1)) 4067132162))")
-    (list "S16_crc32c_m1_corrupt" "snappy_checked.aln" "snappy_crc32c_step_exact_universal"
+    (vm/make-mutant "S16_crc32c_m1_corrupt" "snappy_crc32c_step_exact_universal"
           "(m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 3778769143))"
           "(m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 3778769142))")
-    (list "S17_crc32c_m4_corrupt" "snappy_checked.aln" "snappy_crc32c_step_exact_universal"
+    (vm/make-mutant "S17_crc32c_m4_corrupt" "snappy_crc32c_step_exact_universal"
           "(m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 274646895))"
           "(m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 274646894))")
-    (list "S18_crc32c_m6_corrupt" "snappy_checked.aln" "snappy_crc32c_step_exact_universal"
+    (vm/make-mutant "S18_crc32c_m6_corrupt" "snappy_crc32c_step_exact_universal"
           "(m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 1098587580))"
           "(m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 1098587581))")
-    (list "S19_crc32c_m7_corrupt" "snappy_checked.aln" "witness_crc32c_123456789_and_mask"
+    (vm/make-mutant "S19_crc32c_m7_corrupt" "witness_crc32c_123456789_and_mask"
           "(m7 (fxand (fx- 0 (fxshr x 7)) 2197175160))"
           "(m7 (fxand (fx- 0 (fxshr x 7)) 2197175161))")
-    (list "S20_mask_const_plus1" "snappy_checked.aln" "witness_crc32c_123456789_and_mask"
+    (vm/make-mutant "S20_mask_const_plus1" "witness_crc32c_123456789_and_mask"
           "(fxand (fx+ rot 2726488792) 4294967295)"
           "(fxand (fx+ rot 2726488793) 4294967295)")
-    (list "S21_meta_new_init0" "snappy_checked.aln" "snappy_meta_new_clear_short_and_fail_universal"
+    (vm/make-mutant "S21_meta_new_init0" "snappy_meta_new_clear_short_and_fail_universal"
           "(i64-vec-make 10 -1)" "(i64-vec-make 10 0)")
-    (list "S22_meta_new_len9" "snappy_checked.aln" "snappy_meta_new_clear_short_and_fail_universal"
+    (vm/make-mutant "S22_meta_new_len9" "snappy_meta_new_clear_short_and_fail_universal"
           "(i64-vec-make 10 -1)" "(i64-vec-make 9 -1)")
-    (list "S23_meta_fail_slot2_0" "snappy_checked.aln" "snappy_meta_new_clear_short_and_fail_universal"
+    (vm/make-mutant "S23_meta_fail_slot2_0" "snappy_meta_new_clear_short_and_fail_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
           "(meta-write meta err -1 -1 0 -1 -1 -1 -1 -1 -1)")
-    (list "S24_meta_fail_slot1_0" "snappy_checked.aln" "snappy_meta_new_clear_short_and_fail_universal"
+    (vm/make-mutant "S24_meta_fail_slot1_0" "snappy_meta_new_clear_short_and_fail_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
           "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
-    (list "S25_meta_fail_slot9_0" "snappy_checked.aln" "snappy_meta_new_clear_short_and_fail_universal"
+    (vm/make-mutant "S25_meta_fail_slot9_0" "snappy_meta_new_clear_short_and_fail_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")))
 
-(def- snappy-mutants-g2 () -> (list (list str))
+(def- snappy-mutants-g2 () -> (list vm/MutantSpec)
   (list
-    (list "S26_varint_empty_zero" "snappy_checked.aln" "snappy_parse_varint_u32_universal"
+    (vm/make-mutant "S26_varint_empty_zero" "snappy_parse_varint_u32_universal"
           "(if (>= pos end) -4 (read-varint-loop buf pos end 0 0 1 5))"
           "(if (>= pos end) 0 (read-varint-loop buf pos end 0 0 1 5))")
-    (list "S27_varint_5th_ge17" "snappy_checked.aln" "snappy_parse_varint_u32_universal"
+    (vm/make-mutant "S27_varint_5th_ge17" "snappy_parse_varint_u32_universal"
           "(if (>= b 16)\n              -4" "(if (>= b 17)\n              -4")
-    (list "S28_varint_5th_ge15" "snappy_checked.aln" "snappy_parse_varint_u32_universal"
+    (vm/make-mutant "S28_varint_5th_ge15" "snappy_parse_varint_u32_universal"
           "(if (>= b 16)\n              -4" "(if (>= b 15)\n              -4")
-    (list "S29_varint_mul_64" "snappy_checked.aln" "snappy_parse_varint_u32_universal"
+    (vm/make-mutant "S29_varint_mul_64" "snappy_parse_varint_u32_universal"
           "(* mul 128) (- rem 1))))))))" "(* mul 64) (- rem 1))))))))")
-    (list "S30_lit_inline_lt59" "snappy_checked.aln" "snappy_step_raw_lit_universal"
+    (vm/make-mutant "S30_lit_inline_lt59" "snappy_step_raw_lit_universal"
           "(if (< c 60)" "(if (< c 59)")
-    (list "S31_lit_inline_plus2" "snappy_checked.aln" "snappy_step_raw_lit_universal"
+    (vm/make-mutant "S31_lit_inline_plus2" "snappy_step_raw_lit_universal"
           "(let ((lit-len (+ c 1)))" "(let ((lit-len (+ c 2)))")
-    (list "S32_lit_inline_err_neg6" "snappy_checked.aln" "snappy_step_raw_lit_universal"
+    (vm/make-mutant "S32_lit_inline_err_neg6" "snappy_step_raw_lit_universal"
           "(if (or (> lit-len avail) (> lit-len need))\n            -5"
           "(if (or (> lit-len avail) (> lit-len need))\n            -6")
-    (list "S33_lit_ext_w_58" "snappy_checked.aln" "snappy_step_raw_lit_universal"
+    (vm/make-mutant "S33_lit_ext_w_58" "snappy_step_raw_lit_universal"
           "(let ((w (- c 59)))" "(let ((w (- c 58)))")
-    (list "S34_lit_ext_plus2" "snappy_checked.aln" "snappy_step_raw_lit_universal"
+    (vm/make-mutant "S34_lit_ext_plus2" "snappy_step_raw_lit_universal"
           "(let ((lit-len (+ (get-le-width buf p1 w) 1))"
           "(let ((lit-len (+ (get-le-width buf p1 w) 2))")
-    (list "S35_copy1_len_plus5" "snappy_checked.aln" "snappy_step_raw_copy_universal"
+    (vm/make-mutant "S35_copy1_len_plus5" "snappy_step_raw_copy_universal"
           "(let ((copy-len (+ 4 (fxand (fxshr tag 2) 7)))"
           "(let ((copy-len (+ 5 (fxand (fxshr tag 2) 7)))")
-    (list "S36_copy1_off_no_high" "snappy_checked.aln" "snappy_step_raw_copy_universal"
+    (vm/make-mutant "S36_copy1_off_no_high" "snappy_step_raw_copy_universal"
           "(off (+ (* (fxand tag 224) 8) (get-u8 buf p1))))" "(off (get-u8 buf p1)))")
-    (list "S37_copy1_allow_off0" "snappy_checked.aln" "snappy_step_raw_copy_universal"
+    (vm/make-mutant "S37_copy1_allow_off0" "snappy_step_raw_copy_universal"
           "(if (or (= off 0) (> off dec) (> copy-len need))\n               -6\n               (+ (* 4 4294967296) copy-len)))))"
           "(if (or (> off dec) (> copy-len need))\n               -6\n               (+ (* 4 4294967296) copy-len)))))")
-    (list "S38_copy2_avail_lt3" "snappy_checked.aln" "snappy_step_raw_copy_universal"
+    (vm/make-mutant "S38_copy2_avail_lt3" "snappy_step_raw_copy_universal"
           "((= kind 2)\n         (if (< avail 2)" "((= kind 2)\n         (if (< avail 3)")
-    (list "S39_copy2_len_plus2" "snappy_checked.aln" "snappy_step_raw_copy_universal"
+    (vm/make-mutant "S39_copy2_len_plus2" "snappy_step_raw_copy_universal"
           "((= kind 2)\n         (if (< avail 2)\n           -6\n           (let ((copy-len (+ 1 (fxshr tag 2)))"
           "((= kind 2)\n         (if (< avail 2)\n           -6\n           (let ((copy-len (+ 2 (fxshr tag 2)))")
-    (list "S40_copy4_avail_lt5" "snappy_checked.aln" "snappy_step_raw_copy_universal"
+    (vm/make-mutant "S40_copy4_avail_lt5" "snappy_step_raw_copy_universal"
           "(t\n         (if (< avail 4)" "(t\n         (if (< avail 5)")
-    (list "S41_raw_short_meta_untouched" "snappy_checked.aln" "snappy_validate_raw_into_guards_universal"
+    (vm/make-mutant "S41_raw_short_meta_untouched" "snappy_validate_raw_into_guards_universal"
           "((< (i64-vec-len meta) 10) (clear-short-meta meta))\n      ((or (not (check-bounds (u8-vec-len buf) pos end))\n           (< max-uncomp-bytes 0))"
           "((< (i64-vec-len meta) 10) meta)\n      ((or (not (check-bounds (u8-vec-len buf) pos end))\n           (< max-uncomp-bytes 0))")
-    (list "S42_raw_max_uncomp_le0" "snappy_checked.aln" "snappy_validate_raw_into_guards_universal"
+    (vm/make-mutant "S42_raw_max_uncomp_le0" "snappy_validate_raw_into_guards_universal"
           "(or (not (check-bounds (u8-vec-len buf) pos end))\n           (< max-uncomp-bytes 0))"
           "(or (not (check-bounds (u8-vec-len buf) pos end))\n           (<= max-uncomp-bytes 0))")
-    (list "S43_raw_varint_err_neg5" "snappy_checked.aln" "snappy_validate_raw_into_guards_universal"
+    (vm/make-mutant "S43_raw_varint_err_neg5" "snappy_validate_raw_into_guards_universal"
           "(if (< vp 0)\n           (meta-fail meta -4)" "(if (< vp 0)\n           (meta-fail meta -5)")
-    (list "S44_raw_max_uncomp_ge" "snappy_checked.aln" "snappy_validate_raw_into_guards_universal"
+    (vm/make-mutant "S44_raw_max_uncomp_ge" "snappy_validate_raw_into_guards_universal"
           "(if (> uncomp max-uncomp-bytes)\n               (meta-fail meta -4)"
           "(if (>= uncomp max-uncomp-bytes)\n               (meta-fail meta -4)")
-    (list "S45_raw_kind_1" "snappy_checked.aln" "snappy_validate_raw_into_empty_and_errors_universal"
+    (vm/make-mutant "S45_raw_kind_1" "snappy_validate_raw_into_empty_and_errors_universal"
           "(meta-write meta end 0 uncomp 1 1 1 0 0 0 tags)"
           "(meta-write meta end 1 uncomp 1 1 1 0 0 0 tags)")
-    (list "S46_raw_chunks_0" "snappy_checked.aln" "snappy_validate_raw_into_empty_and_errors_universal"
+    (vm/make-mutant "S46_raw_chunks_0" "snappy_validate_raw_into_empty_and_errors_universal"
           "(meta-write meta end 0 uncomp 1 1 1 0 0 0 tags)"
           "(meta-write meta end 0 uncomp 0 1 1 0 0 0 tags)")
-    (list "S47_raw_mismatch_neg6" "snappy_checked.aln" "snappy_validate_raw_into_empty_and_errors_universal"
+    (vm/make-mutant "S47_raw_mismatch_neg6" "snappy_validate_raw_into_empty_and_errors_universal"
           "((>= p end) (if (= dec decl-uncomp) tags -7))"
           "((>= p end) (if (= dec decl-uncomp) tags -6))")
-    (list "S48_raw_trail_neg6" "snappy_checked.aln" "snappy_validate_raw_into_empty_and_errors_universal"
+    (vm/make-mutant "S48_raw_trail_neg6" "snappy_validate_raw_into_empty_and_errors_universal"
           "((>= dec decl-uncomp) -7)" "((>= dec decl-uncomp) -6)")
-    (list "S49_raw_tags_plus1" "snappy_checked.aln" "witness_raw_block_lit_and_copy_accepted_and_rejected"
+    (vm/make-mutant "S49_raw_tags_plus1" "witness_raw_block_lit_and_copy_accepted_and_rejected"
           "(meta-write meta end 0 uncomp 1 1 1 0 0 0 tags)"
           "(meta-write meta end 0 uncomp 1 1 1 0 0 0 (+ tags 1))")
-    (list "S50_raw_uncomp_plus1" "snappy_checked.aln" "witness_raw_block_lit_and_copy_accepted_and_rejected"
+    (vm/make-mutant "S50_raw_uncomp_plus1" "witness_raw_block_lit_and_copy_accepted_and_rejected"
           "(meta-write meta end 0 uncomp 1 1 1 0 0 0 tags)"
           "(meta-write meta end 0 (+ uncomp 1) 1 1 1 0 0 0 tags)")))
 
-(def- snappy-mutants-g3 () -> (list (list str))
+(def- snappy-mutants-g3 () -> (list vm/MutantSpec)
   (list
-    (list "S51_comp_clen_lt4_neg11" "snappy_checked.aln" "snappy_validate_comp_chunk_universal"
+    (vm/make-mutant "S51_comp_clen_lt4_neg11" "snappy_validate_comp_chunk_universal"
           "((< clen 4) -7)" "((< clen 4) -11)")
-    (list "S52_comp_clen_lt6" "snappy_checked.aln" "snappy_validate_comp_chunk_universal"
+    (vm/make-mutant "S52_comp_clen_lt6" "snappy_validate_comp_chunk_universal"
           "((< clen 5) -11)"
           "((< clen 6) -11)")
-    (list "S53_comp_bomb_err_neg4" "snappy_checked.aln" "snappy_validate_comp_chunk_universal"
+    (vm/make-mutant "S53_comp_bomb_err_neg4" "snappy_validate_comp_chunk_universal"
           "((> uncomp (- max-uncomp total-uncomp)) -7)"
           "((> uncomp (- max-uncomp total-uncomp)) -4)")
-    (list "S54_comp_err_neg7" "snappy_checked.aln" "snappy_validate_comp_chunk_universal"
+    (vm/make-mutant "S54_comp_err_neg7" "snappy_validate_comp_chunk_universal"
           "((< clen 5) -11)"
           "((< clen 5) -7)")
-    (list "S55_comp_uncomp_65535" "snappy_checked.aln" "snappy_validate_comp_chunk_universal"
+    (vm/make-mutant "S55_comp_uncomp_65535" "snappy_validate_comp_chunk_universal"
           "((> uncomp 65536) -4)" "((> uncomp 65535) -4)")
-    (list "S56_comp_uncomp_err_neg7" "snappy_checked.aln" "snappy_validate_comp_chunk_universal"
+    (vm/make-mutant "S56_comp_uncomp_err_neg7" "snappy_validate_comp_chunk_universal"
           "((> uncomp 65536) -4)" "((> uncomp 65536) -7)")
-    (list "S57_uncomp_clen_lt4_neg3" "snappy_checked.aln" "snappy_validate_uncomp_chunk_universal"
+    (vm/make-mutant "S57_uncomp_clen_lt4_neg3" "snappy_validate_uncomp_chunk_universal"
           "(if (< clen 4)\n      -7" "(if (< clen 4)\n      -3")
-    (list "S58_uncomp_max_65535" "snappy_checked.aln" "snappy_validate_uncomp_chunk_universal"
+    (vm/make-mutant "S58_uncomp_max_65535" "snappy_validate_uncomp_chunk_universal"
           "((> ulen 65536) -7)" "((> ulen 65535) -7)")
-    (list "S59_uncomp_max_err_neg4" "snappy_checked.aln" "snappy_validate_uncomp_chunk_universal"
+    (vm/make-mutant "S59_uncomp_max_err_neg4" "snappy_validate_uncomp_chunk_universal"
           "((> ulen 65536) -7)" "((> ulen 65536) -4)")
-    (list "S60_uncomp_bomb_ge" "snappy_checked.aln" "snappy_validate_uncomp_chunk_universal"
+    (vm/make-mutant "S60_uncomp_bomb_ge" "snappy_validate_uncomp_chunk_universal"
           "((> ulen (- max-uncomp total-uncomp)) -7)"
           "((>= ulen (- max-uncomp total-uncomp)) -7)")
-    (list "S61_uncomp_crc_err_neg7" "snappy_checked.aln" "snappy_validate_uncomp_chunk_universal"
+    (vm/make-mutant "S61_uncomp_crc_err_neg7" "snappy_validate_uncomp_chunk_universal"
           "-8)\n          (t ulen)))))" "-7)\n          (t ulen)))))")
-    (list "S62_sid_mid_allow_clen5" "snappy_checked.aln" "snappy_step_frame_chunk_dispatch_universal"
+    (vm/make-mutant "S62_sid_mid_allow_clen5" "snappy_step_frame_chunk_dispatch_universal"
           "(if (or (not (flag-set? flags 1)) (not (= clen 6)) (not (stream-id-at? buf cur))) -3 0))"
           "(if (or (not (flag-set? flags 1)) (not (= clen 5)) (not (stream-id-at? buf cur))) -3 0))")
-    (list "S63_sid_mid_err_neg2" "snappy_checked.aln" "snappy_step_frame_chunk_dispatch_universal"
+    (vm/make-mutant "S63_sid_mid_err_neg2" "snappy_step_frame_chunk_dispatch_universal"
           "(if (or (not (flag-set? flags 1)) (not (= clen 6)) (not (stream-id-at? buf cur))) -3 0))"
           "(if (or (not (flag-set? flags 1)) (not (= clen 6)) (not (stream-id-at? buf cur))) -2 0))")
-    (list "S64_skip_ge129" "snappy_checked.aln" "snappy_step_frame_chunk_dispatch_universal"
+    (vm/make-mutant "S64_skip_ge129" "snappy_step_frame_chunk_dispatch_universal"
           "((>= ctype 128) (if (flag-set? flags 4) -9 0))"
           "((>= ctype 129) (if (flag-set? flags 4) -9 0))")
-    (list "S65_skip_err_neg3" "snappy_checked.aln" "snappy_step_frame_chunk_dispatch_universal"
+    (vm/make-mutant "S65_skip_err_neg3" "snappy_step_frame_chunk_dispatch_universal"
           "((>= ctype 128) (if (flag-set? flags 4) -9 0))"
           "((>= ctype 128) (if (flag-set? flags 4) -3 0))")
-    (list "S66_unskip_err_neg9" "snappy_checked.aln" "snappy_step_frame_chunk_dispatch_universal"
+    (vm/make-mutant "S66_unskip_err_neg9" "snappy_step_frame_chunk_dispatch_universal"
           "(t -3))))" "(t -9))))")
-    (list "S67_frame_short_meta_untouched" "snappy_checked.aln" "snappy_validate_frame_into_guards_universal"
+    (vm/make-mutant "S67_frame_short_meta_untouched" "snappy_validate_frame_into_guards_universal"
           "((< (i64-vec-len meta) 10) (clear-short-meta meta))\n      ((or (not (check-bounds (u8-vec-len buf) pos end))\n           (not (snappy-flags-valid? flags))"
           "((< (i64-vec-len meta) 10) meta)\n      ((or (not (check-bounds (u8-vec-len buf) pos end))\n           (not (snappy-flags-valid? flags))")
-    (list "S68_frame_max_chunks_lt2" "snappy_checked.aln" "snappy_validate_frame_into_guards_universal"
+    (vm/make-mutant "S68_frame_max_chunks_lt2" "snappy_validate_frame_into_guards_universal"
           "(< max-chunks 1) (> max-chunks 1000000))" "(< max-chunks 2) (> max-chunks 1000000))")
-    (list "S69_frame_max_chunks_gt999999" "snappy_checked.aln" "snappy_validate_frame_into_guards_universal"
+    (vm/make-mutant "S69_frame_max_chunks_gt999999" "snappy_validate_frame_into_guards_universal"
           "(< max-chunks 1) (> max-chunks 1000000))" "(< max-chunks 1) (> max-chunks 999999))")
-    (list "S70_frame_bad_args_neg2" "snappy_checked.aln" "snappy_validate_frame_into_guards_universal"
+    (vm/make-mutant "S70_frame_bad_args_neg2" "snappy_validate_frame_into_guards_universal"
           "(> max-chunks 1000000))\n       (meta-fail meta -1))"
           "(> max-chunks 1000000))\n       (meta-fail meta -2))")
-    (list "S71_frame_bad_magic_neg3" "snappy_checked.aln" "snappy_validate_frame_into_guards_universal"
+    (vm/make-mutant "S71_frame_bad_magic_neg3" "snappy_validate_frame_into_guards_universal"
           "((not (snappy-has-frame-magic? buf pos end)) (meta-fail meta -2))"
           "((not (snappy-has-frame-magic? buf pos end)) (meta-fail meta -3))")
-    (list "S72_empty_stream_err_neg9" "snappy_checked.aln" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
+    (vm/make-mutant "S72_empty_stream_err_neg9" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
           "(if (and (= dchunks 0) (flag-set? flags 8))\n         (meta-fail meta -10)"
           "(if (and (= dchunks 0) (flag-set? flags 8))\n         (meta-fail meta -9)")
-    (list "S73_chunk_hdr_lt5" "snappy_checked.aln" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
+    (vm/make-mutant "S73_chunk_hdr_lt5" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
           "((< (- end cur) 4) (meta-fail meta -3))" "((< (- end cur) 5) (meta-fail meta -3))")
-    (list "S74_max_chunks_gt" "snappy_checked.aln" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
+    (vm/make-mutant "S74_max_chunks_gt" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
           "((>= chunks max-chunks) (meta-fail meta -7))" "((> chunks max-chunks) (meta-fail meta -7))")
-    (list "S75_chunk_trunc_neg7" "snappy_checked.aln" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
+    (vm/make-mutant "S75_chunk_trunc_neg7" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
           "(if (> clen (- end body))\n           (meta-fail meta -3)"
           "(if (> clen (- end body))\n           (meta-fail meta -7)")))
 
-(def- snappy-mutants-g4 () -> (list (list str))
+(def- snappy-mutants-g4 () -> (list vm/MutantSpec)
   (list
-    (list "S76_enc_size_max_minus1" "snappy_checked.aln" "snappy_encode_frame_size_and_check_universal"
+    (vm/make-mutant "S76_enc_size_max_minus1" "snappy_encode_frame_size_and_check_universal"
           "(if (or (< src-len 0) (> src-len 67108864))"
           "(if (or (< src-len 0) (> src-len 67108863))")
-    (list "S77_enc_size_base_11" "snappy_checked.aln" "snappy_encode_frame_size_and_check_universal"
+    (vm/make-mutant "S77_enc_size_base_11" "snappy_encode_frame_size_and_check_universal"
           "(+ (+ 10 src-len) (* nchunks 8))))" "(+ (+ 11 src-len) (* nchunks 8))))")
-    (list "S78_enc_size_hdr_9" "snappy_checked.aln" "snappy_encode_frame_size_and_check_universal"
+    (vm/make-mutant "S78_enc_size_hdr_9" "snappy_encode_frame_size_and_check_universal"
           "(+ (+ 10 src-len) (* nchunks 8))))" "(+ (+ 10 src-len) (* nchunks 9))))")
-    (list "S79_enc_check_wp_ge" "snappy_checked.aln" "snappy_encode_frame_size_and_check_universal"
+    (vm/make-mutant "S79_enc_check_wp_ge" "snappy_encode_frame_size_and_check_universal"
           "((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)"
           "((or (< sz 0) (< dst-len 0) (< wp 0) (>= wp dst-len)) -1)")
-    (list "S80_enc_check_le" "snappy_checked.aln" "snappy_encode_frame_size_and_check_universal"
+    (vm/make-mutant "S80_enc_check_le" "snappy_encode_frame_size_and_check_universal"
           "((< (- dst-len wp) sz) -12)" "((<= (- dst-len wp) sz) -12)")
-    (list "S81_enc_check_neg1" "snappy_checked.aln" "snappy_encode_frame_size_and_check_universal"
+    (vm/make-mutant "S81_enc_check_neg1" "snappy_encode_frame_size_and_check_universal"
           "((< (- dst-len wp) sz) -12)" "((< (- dst-len wp) sz) -1)")
-    (list "S82_enc_touch_on_err" "snappy_checked.aln" "snappy_encode_frame_into_error_untouched_universal"
+    (vm/make-mutant "S82_enc_touch_on_err" "snappy_encode_frame_into_error_untouched_universal"
           "(< (snappy-encode-frame-check src-len (u8-vec-len dst) wp) 0))\n      dst"
           "(< (snappy-encode-frame-check src-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
-    (list "S83_frame_init_chunks_2" "snappy_checked.aln" "snappy_encode_frame_into_empty_roundtrip_universal"
+    (vm/make-mutant "S83_frame_init_chunks_2" "snappy_encode_frame_into_empty_roundtrip_universal"
           "0 1 0 0 0 0 1 0 meta max-chunks)" "0 2 0 0 0 0 1 0 meta max-chunks)")
-    (list "S84_frame_init_sids_0" "snappy_checked.aln" "snappy_encode_frame_into_empty_roundtrip_universal"
+    (vm/make-mutant "S84_frame_init_sids_0" "snappy_encode_frame_into_empty_roundtrip_universal"
           "0 1 0 0 0 0 1 0 meta max-chunks)" "0 1 0 0 0 0 0 0 meta max-chunks)")
-    (list "S85_frame_init_tags_1" "snappy_checked.aln" "snappy_encode_frame_into_empty_roundtrip_universal"
+    (vm/make-mutant "S85_frame_init_tags_1" "snappy_encode_frame_into_empty_roundtrip_universal"
           "0 1 0 0 0 0 1 0 meta max-chunks)" "0 1 0 0 0 0 1 1 meta max-chunks)")
-    (list "S86_enc_chunk_type_0" "snappy_checked.aln" "snappy_encode_frame_into_single_chunk_roundtrip_universal"
+    (vm/make-mutant "S86_enc_chunk_type_0" "snappy_encode_frame_into_single_chunk_roundtrip_universal"
           "((d0 !u8-vec) (put-u8 dst dp 1))" "((d0 !u8-vec) (put-u8 dst dp 0))")
-    (list "S87_enc_chunk_len_plus5" "snappy_checked.aln" "snappy_encode_frame_into_single_chunk_roundtrip_universal"
+    (vm/make-mutant "S87_enc_chunk_len_plus5" "snappy_encode_frame_into_single_chunk_roundtrip_universal"
           "((d1 !u8-vec) (put-le24 d0 (+ dp 1) (+ chunk 4)))"
           "((d1 !u8-vec) (put-le24 d0 (+ dp 1) (+ chunk 5)))")
-    (list "S88_enc_chunk_crc_xor1" "snappy_checked.aln" "snappy_encode_frame_into_single_chunk_roundtrip_universal"
+    (vm/make-mutant "S88_enc_chunk_crc_xor1" "snappy_encode_frame_into_single_chunk_roundtrip_universal"
           "((d2 !u8-vec) (put-le32 d1 (+ dp 4) mcrc))"
           "((d2 !u8-vec) (put-le32 d1 (+ dp 4) (fxxor mcrc 1)))")
-    (list "S89_err_msg_neg1" "snappy_checked.aln" "snappy_err_msg_and_wrappers_universal"
+    (vm/make-mutant "S89_err_msg_neg1" "snappy_err_msg_and_wrappers_universal"
           "(-1 \"snappy: bad args, bounds, flags, caps, or undersized meta\")" "(-1 \"\")")
-    (list "S90_err_msg_neg4" "snappy_checked.aln" "snappy_err_msg_and_wrappers_universal"
+    (vm/make-mutant "S90_err_msg_neg4" "snappy_err_msg_and_wrappers_universal"
           "(-4 \"snappy: invalid raw-block varint uncompressed_length or exceeds ceiling\")" "(-4 \"\")")
-    (list "S91_err_msg_neg8" "snappy_checked.aln" "snappy_err_msg_and_wrappers_universal"
+    (vm/make-mutant "S91_err_msg_neg8" "snappy_err_msg_and_wrappers_universal"
           "(-8 \"snappy: uncompressed chunk masked CRC-32C mismatch\")" "(-8 \"\")")
-    (list "S92_err_msg_neg11" "snappy_checked.aln" "snappy_err_msg_and_wrappers_universal"
+    (vm/make-mutant "S92_err_msg_neg11" "snappy_err_msg_and_wrappers_universal"
           "(-11 \"snappy: compressed chunk missing raw-block payload (chunk_len < 5)\")" "(-11 \"\")")
-    (list "S93_err_msg_neg12" "snappy_checked.aln" "snappy_err_msg_and_wrappers_universal"
+    (vm/make-mutant "S93_err_msg_neg12" "snappy_err_msg_and_wrappers_universal"
           "(-12 \"snappy: encoder destination buffer too small\")" "(-12 \"\")")
-    (list "S94_valid_ge_neg1" "snappy_checked.aln" "snappy_err_msg_and_wrappers_universal"
+    (vm/make-mutant "S94_valid_ge_neg1" "snappy_err_msg_and_wrappers_universal"
           "(> (snappy-validate buf pos end flags max-uncomp-bytes max-chunks) 0)"
           "(>= (snappy-validate buf pos end flags max-uncomp-bytes max-chunks) -1)")
-    (list "S95_frame_kind_0" "snappy_checked.aln" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
+    (vm/make-mutant "S95_frame_kind_0" "snappy_scan_frame_chunks_terminal_and_bounds_universal"
           "(meta-write meta end 1 total-uncomp chunks dchunks cchunks uchunks schunks sids tags)"
           "(meta-write meta end 0 total-uncomp chunks dchunks cchunks uchunks schunks sids tags)")
-    (list "S96_frame_cchunks_0" "snappy_checked.aln" "witness_framed_compressed_and_uncompressed_accepted"
+    (vm/make-mutant "S96_frame_cchunks_0" "witness_framed_compressed_and_uncompressed_accepted"
           "(cinc (if (= ctype 0) 1 0))" "(cinc (if (= ctype 0) 0 0))")
-    (list "S97_frame_schunks_0" "snappy_checked.aln" "witness_framed_compressed_and_uncompressed_accepted"
+    (vm/make-mutant "S97_frame_schunks_0" "witness_framed_compressed_and_uncompressed_accepted"
           "(sinc (if (and (>= ctype 128) (< ctype 255)) 1 0))"
           "(sinc (if (and (>= ctype 128) (< ctype 255)) 0 0))")
-    (list "S98_frame_magic_b9_88" "snappy_checked.aln" "snappy_has_frame_magic_iff_universal"
+    (vm/make-mutant "S98_frame_magic_b9_88" "snappy_has_frame_magic_iff_universal"
           "(= (get-u8 buf (+ p 9)) 89)))" "(= (get-u8 buf (+ p 9)) 88)))")
-    (list "S99_enc_check_neg11" "snappy_checked.aln" "witness_framed_anti_cve_rejections"
+    (vm/make-mutant "S99_enc_check_neg11" "witness_framed_anti_cve_rejections"
           "((< (- dst-len wp) sz) -12)" "((< (- dst-len wp) sz) -11)")
-    (list "S100_enc_size_hdr_7" "snappy_checked.aln" "witness_encode_frame_roundtrip_and_canary_preservation"
+    (vm/make-mutant "S100_enc_size_hdr_7" "witness_encode_frame_roundtrip_and_canary_preservation"
           "(+ (+ 10 src-len) (* nchunks 8))))" "(+ (+ 10 src-len) (* nchunks 7))))")))
 
 ;; Full mutant catalog: 100 strictly non-equivalent exported-API faults across lib/snappy_checked.aln.
-(def- snappy-mutants () -> (list (list str))
+(def- snappy-mutants () -> (list vm/MutantSpec)
   (append (snappy-mutants-g1)
           (append (snappy-mutants-g2)
                   (append (snappy-mutants-g3) (snappy-mutants-g4)))))
 
-(def- expected-mutant-count () -> i64 100)
-(def- expected-theorem-count () -> i64 25)
-
-;; O(M) duplicate-ID check via (map str bool).
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-;; O(M) duplicate (needle, repl) edit-pair check via (map str bool).
-(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (key (cat (nth 1 m) (cat "\n<<<\n" (cat (nth 3 m) (cat "\n>>>\n" (nth 4 m)))))))
-      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
-
-;; O(M) unique target theorem counter via (map str bool).
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-;; O(M) missing public theorem check against O(lines) theorem index.
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-;; Validate every mutant needle matches uniquely in lib/snappy_checked.aln.
-(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (needle (nth 3 m))
-           (repl (nth 4 m)))
-      (bind ((ok bool) (_out str)) (replace-unique src needle repl)
-        (if ok (find-bad-needle (cdr ms) src) (car m))))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
-                               (src str)) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (ut (count-unique-targets ms (make-map) 0))
-        (exp-t (expected-theorem-count))
-        (dup (find-dup-id ms (make-map)))
-        (dup-e (find-dup-edit ms (make-map)))
-        (miss (find-missing-target ms thm-idx))
-        (bad-n (find-bad-needle ms src)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] snappy mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((not (fx= ut exp-t))
-       (progn (print-err (cat "[FAIL] snappy mutants: expected " (str exp-t) " unique public theorems, found " (str ut))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] snappy mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len dup-e) 0)
-       (progn (print-err (cat "[FAIL] snappy mutants: duplicate mutant edit on " dup-e)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] snappy mutants: target theorem not public in proof file: " miss)) nil))
-      ((fx> (len bad-n) 0)
-       (progn (print-err (cat "[FAIL] snappy mutants: needle not unique in lib/snappy_checked.aln: " bad-n)) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 3. Fail-Closed O(N) Public-Theorem Catalog Coverage Guard, CLI & Runner
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
-
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "SNAPPY_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Build AlienPrelude.olean + unmutated SnappyCheckedExtracted.olean and verify SnappyCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "SnappyCheckedExtracted.olean")
-                                  "bench/verify/snappy_checked/SnappyCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated SnappyCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/snappy_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "snappy_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+;; Project mutant specs to (id . target-thm) pairs for verify_mutants_guard.
+(def- mutant-pairs ((ms (list vm/MutantSpec)) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+    (reverse acc)
+    (let ((m (car ms)))
+      (mutant-pairs (cdr ms) (cons (cons (vm/MutantSpec-id m) (vm/MutantSpec-target-thm m)) acc)))))
 
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+;; Project mutant specs to pairwise-distinct edit keys for duplicate-edit detection.
+(def- mutant-edit-keys ((ms (list vm/MutantSpec)) (acc (list str))) -> (list str)
   (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "snappy_checked.aln"))
-           (expanded (sh/path-join mdir "SnappyCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "SnappyCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "SnappyCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "SnappyCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+    (reverse acc)
+    (let ((es (vm/MutantSpec-edits (car ms))))
+      (mutant-edit-keys (cdr ms)
+        (if (null es)
+          acc
+          (let ((e (car es)))
+            (cons (cat (vm/MutantEdit-file e) "\n" (vm/MutantEdit-needle e) "\n==>\n" (vm/MutantEdit-repl e)) acc)))))))
 
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+;; Load proof-file and enforce full 100-mutant / 25-public-theorem coverage, unique edits, and guard self-checks.
+(def- check-catalog-coverage ((ms (list vm/MutantSpec)) (proof-file str)) -> i64 (!io !fs-ro !try)
+  (let* ((dup-e (vmg/find-dup-str (mutant-edit-keys ms nil) (make-map)))
+         (res (if (fx> (len dup-e) 0)
+                (cons nil "duplicate (needle, repl) mutant edit")
+                (vmg/check-proof-catalog (sh/read-file-or proof-file "") (mutant-pairs ms nil) 100 25 "i64Len_set"))))
+    (if (car res) 0 (progn (print-err (cat "[FAIL] snappy mutants: " (cdr res))) 1))))
 
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
-
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (snappy-mutants))
-         (n-ms (length ms))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file ""))))
-         (lib-src (sh/read-file-or "lib/snappy_checked.aln" "")))
-    (if (not (validate-mutant-catalog ms thm-idx lib-src))
-      1
-      (sh/with-temp-dir "snappy-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated SnappyCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--only <ids>] [--json] [--quiet] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/snappy_checked/snappy_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "SnappyCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/snappy_checked/SnappyCheckedProof.lean")
-              (ms (snappy-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] snappy mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] snappy mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] snappy mutants: missing SnappyCheckedExtracted in snappy_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] snappy mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production snappy mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+  (bind ((fok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vm-args (list str)) (ferr str))
+    (vmg/split-fuzz-args (cdr (sys-argv)) 500000)
+    (if (not fok)
+      (progn (print-err (cat "[FAIL] snappy mutants: " ferr)) 2)
+      (bind ((ok bool) (opts vm/RunOpts) (err str))
+        (vm/parse-cli-opts vm-args (vmg/parse-strict-jobs (sh/getenv-or "SNAPPY_MUTANT_JOBS" "") 8))
+        (cond
+          ((not ok) (progn (print-err (cat "[FAIL] snappy mutants: " err)) 2))
+          ((and fuzz-only (not (null (vm/RunOpts-only-ids opts))))
+           (progn (print-err "[FAIL] snappy mutants: cannot combine --fuzz-only and --only") 2))
+          (t
+           (let* ((ms (snappy-mutants))
+                  (proof-file "bench/verify/snappy_checked/SnappyCheckedProof.lean")
+                  (cat-rc (check-catalog-coverage ms proof-file)))
+             (cond
+               ((not (fx= cat-rc 0)) cat-rc)
+               (fuzz-only
+                (let ((fuzz-rc (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts))))
+                  (if (vm/RunOpts-json-out opts)
+                    (progn
+                      (print (cat "{\"suite\":\"snappy_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                                  (str fuzz-iters) ",\"status\":\""
+                                  (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                      fuzz-rc)
+                    fuzz-rc)))
+               (t
+                (let ((suite (vm/make-MutantSuite
+                               "snappy_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/snappy_checked.aln"
+                               nil "bench/verify/snappy_checked/snappy_roots.txt" "SnappyCheckedExtracted" ""
+                               "SnappyCheckedExtracted" proof-file ""
+                               (list "--no-macro-cache") (list "--import-prelude")
+                               (list "-DwarningAsError=true") ms)))
+                  (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
+                    (vm/filter-mutants ms (vm/RunOpts-only-ids opts))
+                    (if (not sel-ok)
+                      (vm/print-report (vm/run-mutant-suite suite opts) opts)
+                      (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
+                        (if (not (fx= fuzz-rc 0))
+                          fuzz-rc
+                          (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))))))))

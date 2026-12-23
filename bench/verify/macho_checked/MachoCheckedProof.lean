@@ -1406,7 +1406,7 @@ theorem macho_scan_cmds_loop_watermark_non_overlap
                   (rem_bytes' - macho_checked_read_u32_typed buf (pos + cur' + 4) be)
                   nsegs' nsects'
                   (macho_checked_feat_or_typed feats' (macho_checked_cmd_feat_bit_typed (macho_checked_read_u32_typed buf (pos + cur') be)))
-                  (macho_checked_feat_or_typed seen' (macho_checked_cmd_seen_bit_typed (macho_checked_read_u32_typed buf (pos + cur') be)))
+                  _
                   prev_vm prev_file (rem' - 1) (by omega) (by omega) hok' k' (by omega)
                 dsimp only [cmdCursor, scanVmWatermark, scanFileWatermark]
                 simp only [hcmdne, ↓reduceIte]

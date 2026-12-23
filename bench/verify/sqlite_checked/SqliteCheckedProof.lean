@@ -79,8 +79,9 @@ private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : 
   · repeat rw [put_i64_len]
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
-    aI64VecLenTyped (sqlite_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-  meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    aI64VecLenTyped (sqlite_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
+  unfold sqlite_checked_meta_fail_typed
+  exact meta_write_len mt _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 ≤ i) (hi1 : i < 10) :
@@ -103,18 +104,6 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
       (sqlite_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) = s0 := by
   rw [meta_rc_in_bounds _ (by rw [meta_write_len]; omega)]
   exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
-
-private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    sqlite_checked_sqlite_meta_rc_typed (sqlite_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
-
-private theorem meta_fail_ref_tail (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt)
-    (j : Int) (hj1 : 1 ≤ j) (hj10 : j < 10) :
-    aI64VecRefTyped (sqlite_checked_meta_fail_typed mt e) j = -1 := by
-  unfold sqlite_checked_meta_fail_typed
-  rw [meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
-  have hcases : j = 9 ∨ j = 8 ∨ j = 7 ∨ j = 6 ∨ j = 5 ∨ j = 4 ∨ j = 3 ∨ j = 2 ∨ j = 1 := by omega
-  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
 private theorem clear_short_meta_loop_len (mt : List Int) (i rem : Int) (hrem : rem ≥ 0) :
     aI64VecLenTyped (sqlite_checked_clear_short_meta_loop_typed mt i rem hrem) = aI64VecLenTyped mt := by
@@ -377,9 +366,8 @@ theorem sqlite_meta_new_and_rc_universal (mt : List Int) (j : Int) :
     (10 ≤ aI64VecLenTyped mt → sqlite_checked_sqlite_meta_rc_typed mt = aI64VecRefTyped mt 0) := by
   have hlen : aI64VecLenTyped sqlite_checked_sqlite_meta_new_typed = 2058 := by
     unfold sqlite_checked_sqlite_meta_new_typed sqlite_checked_alloc_meta_buf_typed aI64VecLenTyped aI64VecMakeTyped
-    simp only [show (0 : Int) ≤ 0 by omega, ↓reduceDIte, show ¬ ((2058 : Int) < 0) by omega, ↓reduceIte,
-               List.length_replicate]
-    rfl
+    simp only [show (0 : Int) <= 0 by omega, dite_true, show Not ((2058 : Int) < 0) by omega, ite_false,
+               List.length_replicate, Int.ofNat_eq_natCast, Int.toNat_of_nonneg (by omega : (0 : Int) <= 2058)]
   have href : ∀ k : Int, 0 ≤ k → k < 2058 →
       aI64VecRefTyped sqlite_checked_sqlite_meta_new_typed k = -1 := by
     intro k hk0 hk1
@@ -431,11 +419,18 @@ theorem sqlite_meta_fail_universal (mt : List Int) (rc : Int)
     sqlite_checked_sqlite_meta_rc_typed res = rc ∧
     aI64VecRefTyped res 0 = rc ∧
     ∀ j : Int, 1 ≤ j → j < 10 → aI64VecRefTyped res j = -1 := by
-  refine ⟨meta_fail_len mt rc, meta_fail_rc_typed mt rc hm, ?_, ?_⟩
+  have hrc : sqlite_checked_sqlite_meta_rc_typed (sqlite_checked_meta_fail_typed mt rc) = rc := by
+    unfold sqlite_checked_meta_fail_typed
+    rw [meta_rc_in_bounds _ (by rw [meta_write_len]; exact hm)]
+    rw [meta_write_ref mt hm _ _ _ _ _ _ _ _ _ _ 0 (by omega) (by omega)]
+    simp only [ite_true]
+  refine And.intro (meta_fail_len mt rc) (And.intro hrc (And.intro ?_ ?_))
   · rw [← meta_rc_in_bounds _ (by rw [meta_fail_len]; exact hm)]
-    exact meta_fail_rc_typed mt rc hm
+    exact hrc
   · intro j hj1 hj10
-    exact meta_fail_ref_tail mt rc hm j hj1 hj10
+    unfold sqlite_checked_meta_fail_typed
+    rw [meta_write_ref mt hm rc (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
+    repeat (split <;> try omega) <;> rfl
 
 /-- 8. Universal bad-args `-1` rejection across EVERY argument check (`len(mt) < 2058`,
     `pos < 0`, `end < pos`, `end > len(buf)`, invalid `flags`, `max-page-size` not in
@@ -494,7 +489,7 @@ theorem sqlite_validate_bad_args_universal (buf mt : List Int)
           simp only [decide_eq_true_eq]
           omega
       simp only [hcond, ↓reduceDIte]
-  exact ⟨hres, by rw [hres]; exact meta_fail_rc_typed mt (-1) hm⟩
+  exact And.intro hres (by rw [hres]; exact (sqlite_meta_fail_universal mt (-1) hm).2.1)
 
 /-- 9. Universal header rejections under valid args: bad/truncated `"SQLite format 3\0"` magic
     (`-2`), invalid power-of-two `page_size` (with `raw_ps = 1 -> 65536`), `ps > max-page-size`,
@@ -2430,9 +2425,8 @@ theorem sqlite_encode_empty_roundtrip_universal (page_size wp flags max_page_siz
   let out := sqlite_checked_put_be16_typed (sqlite_checked_put_u8_typed d3 (wp + 100) 13) (wp + 105) raw_ccs
   have hout_eq : sqlite_checked_sqlite_encode_empty_into_typed page_size dst wp = out := by
     unfold sqlite_checked_sqlite_encode_empty_into_typed
-    simp only [show ¬ (page_size < 0) by omega, hchk, decide_eq_false (show ¬ (page_size < 0) by omega),
-               decide_false, Bool.false_eq_true, ↓reduceDIte, dite_eq_ite]
-    rfl
+    simp only [show Not (page_size < 0) by omega, hchk, decide_eq_false (show Not (page_size < 0) by omega),
+               decide_false, Bool.false_eq_true, ite_false, dite_false, dite_eq_ite, out, d3, d2, d1, d0, raw_ps, raw_ccs]
   have hlen_d0 : aU8VecLenTyped d0 = aU8VecLenTyped dst := zero_fill_loop_len dst wp page_size (by omega)
   have hlen_d1 : aU8VecLenTyped d1 = aU8VecLenTyped dst := by rw [write_magic_len, hlen_d0]
   have hlen_d2 : aU8VecLenTyped d2 = aU8VecLenTyped dst := by
@@ -2790,6 +2784,24 @@ theorem sqlite_concrete_witnesses_and_canary :
   dsimp only
   have hlen4 : aU8VecLenTyped (sparseBuf 4112 (fun _ => 170)) = 4112 := sparseBuf_len 4112 _
   have hlen64 : aU8VecLenTyped (sparseBuf 65552 (fun _ => 170)) = 65552 := sparseBuf_len 65552 _
+  have hchk4 : sqlite_checked_sqlite_encode_empty_check_typed 4096 (aU8VecLenTyped (sparseBuf 4112 (fun _ => 170))) 7 = 4096 :=
+    (sqlite_encode_empty_size_and_check_universal 4096 (aU8VecLenTyped (sparseBuf 4112 (fun _ => 170))) 7
+      (sparseBuf 4112 (fun _ => 170))).2.2.2.2.1 (by decide) (u8Len_nonneg _) (by omega) (by rw [hlen4]; omega) (by rw [hlen4]; omega)
+  have _henc4 : sqlite_checked_sqlite_encode_empty_into_typed 4096 (sparseBuf 4112 (fun _ => 170)) 7 =
+      (let d0 := sqlite_checked_zero_fill_loop_typed (sparseBuf 4112 (fun _ => 170)) 7 4096 (by omega)
+       let d1 := sqlite_checked_write_magic_typed d0 7
+       let d2 := sqlite_checked_put_u8_typed (sqlite_checked_put_u8_typed (sqlite_checked_put_u8_typed
+                   (sqlite_checked_put_u8_typed (sqlite_checked_put_u8_typed
+                     (sqlite_checked_put_be16_typed d1 (7 + 16) 4096)
+                     (7 + 18) 1) (7 + 19) 1) (7 + 21) 64) (7 + 22) 32) (7 + 23) 32
+       let d3 := sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed
+                   (sqlite_checked_put_be32_typed (sqlite_checked_put_be32_typed
+                     (sqlite_checked_put_be32_typed d2 (7 + 24) 1)
+                     (7 + 28) 1) (7 + 44) 4) (7 + 56) 1) (7 + 92) 1) (7 + 96) 3045000
+       sqlite_checked_put_be16_typed (sqlite_checked_put_u8_typed d3 (7 + 100) 13) (7 + 105) 4096) := by
+    unfold sqlite_checked_sqlite_encode_empty_into_typed
+    simp only [show Not ((4096 : Int) < 0) by omega, hchk4, show Not ((4096 : Int) = 65536) by omega,
+               decide_false, Bool.false_eq_true, ite_false, dite_false]
   have hrt4 := sqlite_encode_empty_roundtrip_universal 4096 7 15 65536 100 64
     (sparseBuf 4112 (fun _ => 170)) dirtyMeta (by decide) (by omega) (by rw [hlen4]; omega)
     (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)

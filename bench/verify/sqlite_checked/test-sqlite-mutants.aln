@@ -11,127 +11,23 @@
 ;;;    + all 8 legal page sizes 512..65536 with 0xAA encoder canaries at non-zero wp,
 ;;;    non-empty 64 KiB Page-1 + reserved bytes + cell/freeblock fuzzing,
 ;;;    short 0..9-slot meta clearing, and MAX_FIXNUM cap fuzzing).
-;;; 2. Reads bench/verify/sqlite_checked/sqlite_roots.txt, positive-control checks
-;;;    unmutated SqliteCheckedProof.lean on Lean 4.36.0, indexes all top-level public
-;;;    `theorem` declarations in one single-pass O(lines) scan stopping at
-;;;    `#print axioms `, validates the 100-mutant catalog in O(M) via `(map str bool)`
-;;;    (exact count, zero duplicate IDs, zero duplicate edits, unique needles, 24/24
-;;;    public theorems), injects 100 strictly non-equivalent exported-API faults into
-;;;    temp copies of lib/sqlite_checked.aln, re-extracts SqliteCheckedExtracted,
-;;;    enforces result-count == mutant-count across all 4 parallel phases, and asserts
-;;;    Lean rejects each mutant inside its pinned PUBLIC theorem span.
+;;; 2. Delegates positive control, fail-closed unique mutation, macro expansion,
+;;;    alien-lean extraction, signature parity, mutated .olean compilation,
+;;;    target-pinned diagnostic verification, and parallel worker dispatch to
+;;;    lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`,
+;;;    `--quiet`, `--fuzz-iters <N>`, `--fuzz-only`, `--mutants-only`) with the
+;;;    shared O(N) fail-closed Lean catalog coverage guard in lib/verify_mutants_guard.aln
+;;;    across all 100 strictly non-equivalent exported-API faults (24/24 public theorems).
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
 (import sqlite_checked :as sq)
+(import verify_mutants :as vm)
+(import verify_mutants_guard :as vmg)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; True iff needle occurs exactly once in haystack.
-(def- needle-unique? ((haystack str) (needle str)) -> bool
-  (let ((idx (string-find haystack needle 0)))
-    (and (fx>= idx 0) (fx< (string-find haystack needle (fx+ idx 1)) 0))))
-
-;; Lookup roots column for mod-name in bench/verify/sqlite_checked/sqlite_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((st str) (i i64)) -> i64
-  (if (fx>= i (len st))
-    i
-    (let ((c (byte st i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end st (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
-(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len st))
-    (if seen acc -1)
-    (let ((c (byte st i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. Decorrelated 500,000-Iteration Property Fuzzer (xorshift32 + splitmix)
+;; 1. Decorrelated 500,000-Iteration Property Fuzzer (xorshift32 + splitmix)
 ;; ============================================================================
 
 ;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
@@ -628,7 +524,7 @@
              (fuzz-suite5-loop (fx- rem 1) s4 buf b2 m1 c1)
              (values 507 s4 0))))))))
 
-(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
   (let* ((per (fx/ total-iters 5))
          (n4 (if (fx> per 2000) 2000 per))
          (n5 (fx- total-iters (fx+ (fx* per 3) n4)))
@@ -665,577 +561,349 @@
                              1))
                           (else
                            (progn
-                             (print (cat "[PASS] sqlite decorrelated fuzzer: " (str total-iters)
-                                         " iterations across 5 suites (" (str bhit) "/27 scenario buckets + "
-                                         (str phit) "/8 page sizes hit), 0 violations"))
+                             (if (not json-p)
+                               (print (cat "[PASS] sqlite decorrelated fuzzer: " (str total-iters)
+                                           " iterations across 5 suites (" (str bhit) "/27 scenario buckets + "
+                                           (str phit) "/8 page sizes hit), 0 violations"))
+                               nil)
                              0)))))))))))))))
 
 ;; ============================================================================
-;; 3. 100 Real-Production Mutants Spanning ALL 24/24 Public Theorems
+;; 2. 100 Real-Production Mutants Spanning ALL 24/24 Public Theorems
 ;; ============================================================================
 
-(def- sqlite-mutants-g1 () -> (list (list str))
+(def- sqlite-mutants-g1 () -> (list vm/MutantSpec)
   (list
-    (list "S01_flags_allow_16" "sqlite_checked.aln" "sqlite_flags_valid_iff_universal"
+    (vm/make-mutant "S01_flags_allow_16" "sqlite_flags_valid_iff_universal"
           "(and (>= flags 0) (<= flags 15))" "(and (>= flags 0) (<= flags 16))")
-    (list "S02_flags_reject_0" "sqlite_checked.aln" "sqlite_flags_valid_iff_universal"
+    (vm/make-mutant "S02_flags_reject_0" "sqlite_flags_valid_iff_universal"
           "(and (>= flags 0) (<= flags 15))" "(and (>= flags 1) (<= flags 15))")
-    (list "S03_flag_bit1_inv" "sqlite_checked.aln" "sqlite_flags_valid_iff_universal"
+    (vm/make-mutant "S03_flag_bit1_inv" "sqlite_flags_valid_iff_universal"
           "(1 (= (mod flags 2) 1))" "(1 (= (mod flags 2) 0))")
-    (list "S04_flag_bit2_inv" "sqlite_checked.aln" "sqlite_flags_valid_iff_universal"
+    (vm/make-mutant "S04_flag_bit2_inv" "sqlite_flags_valid_iff_universal"
           "(2 (= (mod (/ flags 2) 2) 1))" "(2 (= (mod (/ flags 2) 2) 0))")
-    (list "S05_flag_bit8_inv" "sqlite_checked.aln" "sqlite_flags_valid_iff_universal"
+    (vm/make-mutant "S05_flag_bit8_inv" "sqlite_flags_valid_iff_universal"
           "(8 (= (mod (/ flags 8) 2) 1))" "(8 (= (mod (/ flags 8) 2) 0))")
-    (list "S06_vps_reject_512" "sqlite_checked.aln" "sqlite_valid_page_size_and_div_universal"
+    (vm/make-mutant "S06_vps_reject_512" "sqlite_valid_page_size_and_div_universal"
           "(512 t)" "(512 nil)")
-    (list "S07_vps_reject_4096" "sqlite_checked.aln" "sqlite_valid_page_size_and_div_universal"
+    (vm/make-mutant "S07_vps_reject_4096" "sqlite_valid_page_size_and_div_universal"
           "(4096 t)" "(4096 nil)")
-    (list "S08_vps_reject_65536" "sqlite_checked.aln" "sqlite_valid_page_size_and_div_universal"
+    (vm/make-mutant "S08_vps_reject_65536" "sqlite_valid_page_size_and_div_universal"
           "(65536 t)" "(65536 nil)")
-    (list "S09_div_ps_512_1024" "sqlite_checked.aln" "sqlite_valid_page_size_and_div_universal"
+    (vm/make-mutant "S09_div_ps_512_1024" "sqlite_valid_page_size_and_div_universal"
           "(512 (/ avail 512))" "(512 (/ avail 1024))")
-    (list "S10_div_ps_4096_2048" "sqlite_checked.aln" "sqlite_valid_page_size_and_div_universal"
+    (vm/make-mutant "S10_div_ps_4096_2048" "sqlite_valid_page_size_and_div_universal"
           "(4096 (/ avail 4096))" "(4096 (/ avail 2048))")
-    (list "S11_ver_wal_allow_3" "sqlite_checked.aln" "sqlite_version_ok_iff_universal"
+    (vm/make-mutant "S11_ver_wal_allow_3" "sqlite_version_ok_iff_universal"
           "(or (= v 1) (= v 2))" "(or (= v 1) (= v 3))")
-    (list "S12_ver_nowal_eq2" "sqlite_checked.aln" "sqlite_version_ok_iff_universal"
+    (vm/make-mutant "S12_ver_nowal_eq2" "sqlite_version_ok_iff_universal"
           "(or (= v 1) (= v 2))\n      (= v 1))" "(or (= v 1) (= v 2))\n      (= v 2))")
-    (list "S13_ver_wal_ignore" "sqlite_checked.aln" "sqlite_version_ok_iff_universal"
+    (vm/make-mutant "S13_ver_wal_ignore" "sqlite_version_ok_iff_universal"
           "(or (= v 1) (= v 2))\n      (= v 1))" "(= v 1)\n      (= v 1))")
-    (list "S14_magic_min_101" "sqlite_checked.aln" "sqlite_has_magic_iff_universal"
+    (vm/make-mutant "S14_magic_min_101" "sqlite_has_magic_iff_universal"
           "(< (- end pos) 100)" "(< (- end pos) 101)")
-    (list "S15_magic_min_99" "sqlite_checked.aln" "sqlite_has_magic_iff_universal"
+    (vm/make-mutant "S15_magic_min_99" "sqlite_has_magic_iff_universal"
           "(< (- end pos) 100)" "(< (- end pos) 99)")
-    (list "S16_magic_b0_84" "sqlite_checked.aln" "sqlite_has_magic_iff_universal"
+    (vm/make-mutant "S16_magic_b0_84" "sqlite_has_magic_iff_universal"
           "(= (get-u8 buf pos) 83)" "(= (get-u8 buf pos) 84)")
-    (list "S17_magic_b14_52" "sqlite_checked.aln" "sqlite_has_magic_iff_universal"
+    (vm/make-mutant "S17_magic_b14_52" "sqlite_has_magic_iff_universal"
           "(= (get-u8 buf (+ pos 14)) 51)" "(= (get-u8 buf (+ pos 14)) 52)")
-    (list "S18_magic_b15_1" "sqlite_checked.aln" "sqlite_has_magic_iff_universal"
+    (vm/make-mutant "S18_magic_b15_1" "sqlite_has_magic_iff_universal"
           "(= (get-u8 buf (+ pos 15)) 0)" "(= (get-u8 buf (+ pos 15)) 1)")
-    (list "S19_meta_new_init0" "sqlite_checked.aln" "sqlite_meta_new_and_rc_universal"
+    (vm/make-mutant "S19_meta_new_init0" "sqlite_meta_new_and_rc_universal"
           "(i64-vec-make 2058 -1)" "(i64-vec-make 2058 0)")
-    (list "S20_meta_new_len2057" "sqlite_checked.aln" "sqlite_meta_new_and_rc_universal"
+    (vm/make-mutant "S20_meta_new_len2057" "sqlite_meta_new_and_rc_universal"
           "(i64-vec-make 2058 -1)" "(i64-vec-make 2057 -1)")
-    (list "S21_meta_rc_min11" "sqlite_checked.aln" "sqlite_meta_new_and_rc_universal"
+    (vm/make-mutant "S21_meta_rc_min11" "sqlite_meta_new_and_rc_universal"
           "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
           "(if (< (i64-vec-len meta) 11) -1 (get-i64 meta 0))")
-    (list "S22_meta_rc_short_neg2" "sqlite_checked.aln" "sqlite_meta_new_and_rc_universal"
+    (vm/make-mutant "S22_meta_rc_short_neg2" "sqlite_meta_new_and_rc_universal"
           "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
           "(if (< (i64-vec-len meta) 10) -2 (get-i64 meta 0))")
-    (list "S23_short_meta_untouched" "sqlite_checked.aln" "sqlite_clear_short_meta_universal"
+    (vm/make-mutant "S23_short_meta_untouched" "sqlite_clear_short_meta_universal"
           "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
           "((< (i64-vec-len meta) 10) meta)")
-    (list "S24_short_meta_lt9" "sqlite_checked.aln" "sqlite_clear_short_meta_universal"
+    (vm/make-mutant "S24_short_meta_lt9" "sqlite_clear_short_meta_universal"
           "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
           "((< (i64-vec-len meta) 9) (clear-short-meta meta))")
-    (list "S25_short_meta_only_s0" "sqlite_checked.aln" "sqlite_clear_short_meta_universal"
+    (vm/make-mutant "S25_short_meta_only_s0" "sqlite_clear_short_meta_universal"
           "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
           "((< (i64-vec-len meta) 10) (put-i64 meta 0 -1))")))
 
-(def- sqlite-mutants-g2 () -> (list (list str))
+(def- sqlite-mutants-g2 () -> (list vm/MutantSpec)
   (list
-    (list "S26_meta_fail_slot1_0" "sqlite_checked.aln" "sqlite_meta_fail_universal"
+    (vm/make-mutant "S26_meta_fail_slot1_0" "sqlite_meta_fail_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
           "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
-    (list "S27_meta_fail_slot9_0" "sqlite_checked.aln" "sqlite_meta_fail_universal"
+    (vm/make-mutant "S27_meta_fail_slot9_0" "sqlite_meta_fail_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")
-    (list "S28_meta_fail_clobber_rc" "sqlite_checked.aln" "sqlite_meta_fail_universal"
+    (vm/make-mutant "S28_meta_fail_clobber_rc" "sqlite_meta_fail_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
           "(meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)")
-    (list "S29_mps_allow_511" "sqlite_checked.aln" "sqlite_validate_bad_args_universal"
+    (vm/make-mutant "S29_mps_allow_511" "sqlite_validate_bad_args_universal"
           "(< max-page-size 512) (> max-page-size 65536)"
           "(< max-page-size 511) (> max-page-size 65536)")
-    (list "S30_mps_allow_65537" "sqlite_checked.aln" "sqlite_validate_bad_args_universal"
+    (vm/make-mutant "S30_mps_allow_65537" "sqlite_validate_bad_args_universal"
           "(< max-page-size 512) (> max-page-size 65536)"
           "(< max-page-size 512) (> max-page-size 65537)")
-    (list "S31_mpg_allow_0" "sqlite_checked.aln" "sqlite_validate_bad_args_universal"
+    (vm/make-mutant "S31_mpg_allow_0" "sqlite_validate_bad_args_universal"
           "(< max-pages 1) (> max-pages 1073741823)"
           "(< max-pages 0) (> max-pages 1073741823)")
-    (list "S32_mpg_allow_1073741824" "sqlite_checked.aln" "sqlite_validate_bad_args_universal"
+    (vm/make-mutant "S32_mpg_allow_1073741824" "sqlite_validate_bad_args_universal"
           "(< max-pages 1) (> max-pages 1073741823)"
           "(< max-pages 1) (> max-pages 1073741824)")
-    (list "S33_mc_allow_neg1" "sqlite_checked.aln" "sqlite_validate_bad_args_universal"
+    (vm/make-mutant "S33_mc_allow_neg1" "sqlite_validate_bad_args_universal"
           "(< max-cells 0) (> max-cells 32768)"
           "(< max-cells -1) (> max-cells 32768)")
-    (list "S34_mc_allow_32769" "sqlite_checked.aln" "sqlite_validate_bad_args_universal"
+    (vm/make-mutant "S34_mc_allow_32769" "sqlite_validate_bad_args_universal"
           "(< max-cells 0) (> max-cells 32768)"
           "(< max-cells 0) (> max-cells 32769)")
-    (list "S35_bad_args_neg2" "sqlite_checked.aln" "sqlite_validate_bad_args_universal"
+    (vm/make-mutant "S35_bad_args_neg2" "sqlite_validate_bad_args_universal"
           "(< max-cells 0) (> max-cells 32768))\n       (meta-fail meta -1)"
           "(< max-cells 0) (> max-cells 32768))\n       (meta-fail meta -2)")
-    (list "S36_bad_magic_neg3" "sqlite_checked.aln" "sqlite_validate_bad_magic_and_page_size_universal"
+    (vm/make-mutant "S36_bad_magic_neg3" "sqlite_validate_bad_magic_and_page_size_universal"
           "((not (sqlite-has-magic? buf pos end)) (meta-fail meta -2))"
           "((not (sqlite-has-magic? buf pos end)) (meta-fail meta -3))")
-    (list "S37_raw_ps1_512" "sqlite_checked.aln" "sqlite_validate_bad_magic_and_page_size_universal"
+    (vm/make-mutant "S37_raw_ps1_512" "sqlite_validate_bad_magic_and_page_size_universal"
           "(ps (if (= raw-ps 1) 65536 raw-ps))"
           "(ps (if (= raw-ps 1) 512 raw-ps))")
-    (list "S38_ps_gt_mps_plus1" "sqlite_checked.aln" "sqlite_validate_bad_magic_and_page_size_universal"
+    (vm/make-mutant "S38_ps_gt_mps_plus1" "sqlite_validate_bad_magic_and_page_size_universal"
           "(> ps max-page-size)" "(> ps (+ max-page-size 1))")
-    (list "S39_avail_lt_ps_minus1" "sqlite_checked.aln" "sqlite_validate_bad_magic_and_page_size_universal"
+    (vm/make-mutant "S39_avail_lt_ps_minus1" "sqlite_validate_bad_magic_and_page_size_universal"
           "(< (- end pos) ps)" "(< (- end pos) (- ps 1))")
-    (list "S40_usable_lt_479" "sqlite_checked.aln" "sqlite_validate_bad_magic_and_page_size_universal"
+    (vm/make-mutant "S40_usable_lt_479" "sqlite_validate_bad_magic_and_page_size_universal"
           "(< usable 480))\n            (meta-fail meta -3)"
           "(< usable 479))\n            (meta-fail meta -3)")
-    (list "S41_bad_ps_neg4" "sqlite_checked.aln" "sqlite_validate_bad_magic_and_page_size_universal"
+    (vm/make-mutant "S41_bad_ps_neg4" "sqlite_validate_bad_magic_and_page_size_universal"
           "(meta-fail meta -3)" "(meta-fail meta -4)")
-    (list "S42_frac_max_63" "sqlite_checked.aln" "sqlite_validate_bad_version_and_fractions_universal"
+    (vm/make-mutant "S42_frac_max_63" "sqlite_validate_bad_version_and_fractions_universal"
           "(not (= (get-u8 buf (+ pos 21)) 64))" "(not (= (get-u8 buf (+ pos 21)) 63))")
-    (list "S43_frac_min_31" "sqlite_checked.aln" "sqlite_validate_bad_version_and_fractions_universal"
+    (vm/make-mutant "S43_frac_min_31" "sqlite_validate_bad_version_and_fractions_universal"
           "(not (= (get-u8 buf (+ pos 22)) 32))" "(not (= (get-u8 buf (+ pos 22)) 31))")
-    (list "S44_frac_leaf_33" "sqlite_checked.aln" "sqlite_validate_bad_version_and_fractions_universal"
+    (vm/make-mutant "S44_frac_leaf_33" "sqlite_validate_bad_version_and_fractions_universal"
           "(not (= (get-u8 buf (+ pos 23)) 32))" "(not (= (get-u8 buf (+ pos 23)) 33))")
-    (list "S45_bad_ver_neg5" "sqlite_checked.aln" "sqlite_validate_bad_version_and_fractions_universal"
+    (vm/make-mutant "S45_bad_ver_neg5" "sqlite_validate_bad_version_and_fractions_universal"
           "(meta-fail meta -4)" "(meta-fail meta -5)")
-    (list "S46_rv_check_uses_wv" "sqlite_checked.aln" "sqlite_validate_bad_version_and_fractions_universal"
+    (vm/make-mutant "S46_rv_check_uses_wv" "sqlite_validate_bad_version_and_fractions_universal"
           "(not (version-ok? rv flags))" "(not (version-ok? wv flags))")
-    (list "S47_all_zero_ret_t" "sqlite_checked.aln" "sqlite_all_zero_loop_iff_universal"
+    (vm/make-mutant "S47_all_zero_ret_t" "sqlite_all_zero_loop_iff_universal"
           "((not (= (get-u8 buf p) 0)) nil)" "((not (= (get-u8 buf p) 0)) t)")
-    (list "S48_all_zero_le1" "sqlite_checked.aln" "sqlite_all_zero_loop_iff_universal"
+    (vm/make-mutant "S48_all_zero_le1" "sqlite_all_zero_loop_iff_universal"
           "((<= rem 0) t)" "((<= rem 1) t)")
-    (list "S49_schema_fmt_gt5" "sqlite_checked.aln" "sqlite_validate_db_fields_err5_universal"
+    (vm/make-mutant "S49_schema_fmt_gt5" "sqlite_validate_db_fields_err5_universal"
           "(> schema-fmt 4)" "(> schema-fmt 5)")
-    (list "S50_enc0_schema1" "sqlite_checked.aln" "sqlite_validate_db_fields_err5_universal"
+    (vm/make-mutant "S50_enc0_schema1" "sqlite_validate_db_fields_err5_universal"
           "(not (and (= enc 0) (= schema-fmt 0)))" "(not (and (= enc 0) (= schema-fmt 1)))")))
 
-(def- sqlite-mutants-g3 () -> (list (list str))
+(def- sqlite-mutants-g3 () -> (list vm/MutantSpec)
   (list
-    (list "S51_vvf_gt1_sver0" "sqlite_checked.aln" "sqlite_validate_db_fields_err5_universal"
+    (vm/make-mutant "S51_vvf_gt1_sver0" "sqlite_validate_db_fields_err5_universal"
           "(and (> vvf 0) (= sver 0))" "(and (> vvf 1) (= sver 0))")
-    (list "S52_err5_neg6" "sqlite_checked.aln" "sqlite_validate_db_fields_err5_universal"
+    (vm/make-mutant "S52_err5_neg6" "sqlite_validate_db_fields_err5_universal"
           "(meta-fail meta -5)" "(meta-fail meta -6)")
-    (list "S53_schema_fmt_gt3" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S53_schema_fmt_gt3" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(> schema-fmt 4)" "(> schema-fmt 3)")
-    (list "S54_pages_ge_max" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S54_pages_ge_max" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(> pages max-pages)" "(>= pages max-pages)")
-    (list "S55_fl_trunk_ge_pages" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S55_fl_trunk_ge_pages" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(> fl-trunk pages)" "(>= fl-trunk pages)")
-    (list "S56_fl_cnt_gt_pages" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S56_fl_cnt_gt_pages" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(>= fl-cnt pages)" "(> fl-cnt pages)")
-    (list "S57_fl_trunk_lt1" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S57_fl_trunk_lt1" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(and (> fl-cnt 0) (< fl-trunk 2))" "(and (> fl-cnt 0) (< fl-trunk 1))")
-    (list "S58_err6_neg7" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S58_err6_neg7" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(meta-fail meta -6)" "(meta-fail meta -7)")
-    (list "S59_err8_neg6" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S59_err8_neg6" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(meta-fail meta -8)" "(meta-fail meta -6)")
-    (list "S60_hdr_pages_ignore_chg" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S60_hdr_pages_ignore_chg" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(and (> db-pages 0) (= chg vvf))"
           "(> db-pages 0)")
-    (list "S61_nonmult_avail_allow" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S61_nonmult_avail_allow" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(and (not use-hdr-pages) (not (= avail (* avail-pages page-size))))"
           "nil")
-    (list "S62_err11_neg6" "sqlite_checked.aln" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
+    (vm/make-mutant "S62_err11_neg6" "sqlite_validate_db_fields_err6_err8_err10_err11_universal"
           "(meta-fail meta -11)" "(meta-fail meta -6)")
-    (list "S63_ptype_allow_10" "sqlite_checked.aln" "sqlite_validate_page1_hdr_err7_universal"
+    (vm/make-mutant "S63_ptype_allow_10" "sqlite_validate_page1_hdr_err7_universal"
           "(and (not (= ptype 13)) (not (= ptype 5)))"
           "(and (not (= ptype 13)) (not (= ptype 10)))")
-    (list "S64_rmost_allow_1" "sqlite_checked.aln" "sqlite_validate_page1_hdr_err7_universal"
+    (vm/make-mutant "S64_rmost_allow_1" "sqlite_validate_page1_hdr_err7_universal"
           "(or (< rmost 2) (> rmost pages))" "(or (< rmost 1) (> rmost pages))")
-    (list "S65_cells_gt_mc_plus1" "sqlite_checked.aln" "sqlite_validate_page1_hdr_err7_universal"
+    (vm/make-mutant "S65_cells_gt_mc_plus1" "sqlite_validate_page1_hdr_err7_universal"
           "(> cells max-cells)" "(> cells (+ max-cells 1))")
-    (list "S66_raw_ccs0_512" "sqlite_checked.aln" "sqlite_validate_page1_hdr_err7_universal"
+    (vm/make-mutant "S66_raw_ccs0_512" "sqlite_validate_page1_hdr_err7_universal"
           "(ccs (if (= raw-ccs 0) 65536 raw-ccs))"
           "(ccs (if (= raw-ccs 0) 512 raw-ccs))")
-    (list "S67_frag_gt_61" "sqlite_checked.aln" "sqlite_validate_page1_hdr_err7_universal"
+    (vm/make-mutant "S67_frag_gt_61" "sqlite_validate_page1_hdr_err7_universal"
           "(> frag 60)" "(> frag 61)")
-    (list "S68_ccs_gt_usable_plus1" "sqlite_checked.aln" "sqlite_validate_page1_hdr_err7_universal"
+    (vm/make-mutant "S68_ccs_gt_usable_plus1" "sqlite_validate_page1_hdr_err7_universal"
           "(> ccs usable)" "(> ccs (+ usable 1))")
-    (list "S69_first_fb_usable_m3" "sqlite_checked.aln" "sqlite_validate_page1_hdr_err7_universal"
+    (vm/make-mutant "S69_first_fb_usable_m3" "sqlite_validate_page1_hdr_err7_universal"
           "(or (< first-fb ccs) (> first-fb (- usable 4)))"
           "(or (< first-fb ccs) (> first-fb (- usable 3)))")
-    (list "S70_fb_size_lt3" "sqlite_checked.aln" "sqlite_mark_freeblocks_chain_sound_universal"
+    (vm/make-mutant "S70_fb_size_lt3" "sqlite_mark_freeblocks_chain_sound_universal"
           "((or (< fb-size 4) (> fb-size (- usable fb))) (put-i64 meta 0 -9))"
           "((or (< fb-size 3) (> fb-size (- usable fb))) (put-i64 meta 0 -9))")
-    (list "S71_fb_size_gt_plus1" "sqlite_checked.aln" "sqlite_mark_freeblocks_chain_sound_universal"
+    (vm/make-mutant "S71_fb_size_gt_plus1" "sqlite_mark_freeblocks_chain_sound_universal"
           "((or (< fb-size 4) (> fb-size (- usable fb))) (put-i64 meta 0 -9))"
           "((or (< fb-size 4) (> fb-size (+ (- usable fb) 1))) (put-i64 meta 0 -9))")
-    (list "S72_fb_gap_lt3" "sqlite_checked.aln" "sqlite_mark_freeblocks_chain_sound_universal"
+    (vm/make-mutant "S72_fb_gap_lt3" "sqlite_mark_freeblocks_chain_sound_universal"
           "((or (< next-fb (+ fb (+ fb-size 4))) (> next-fb (- usable 4)))"
           "((or (< next-fb (+ fb (+ fb-size 3))) (> next-fb (- usable 4)))")
-    (list "S73_fb_term_neg9" "sqlite_checked.aln" "sqlite_mark_freeblocks_chain_sound_universal"
+    (vm/make-mutant "S73_fb_term_neg9" "sqlite_mark_freeblocks_chain_sound_universal"
           "((= next-fb 0) (put-i64 (mark-fb-bits-loop meta fb fb-size) 0 0))"
           "((= next-fb 0) (put-i64 (mark-fb-bits-loop meta fb fb-size) 0 -9))")
-    (list "S74_cptr_le_ccs" "sqlite_checked.aln" "sqlite_check_cells_loop_iff_universal"
+    (vm/make-mutant "S74_cptr_le_ccs" "sqlite_check_cells_loop_iff_universal"
           "((or (< cptr ccs) (> cptr (- usable 4))) -9)"
           "((or (<= cptr ccs) (> cptr (- usable 4))) -9)")
-    (list "S75_cptr_gt_usable_m3" "sqlite_checked.aln" "sqlite_check_cells_loop_iff_universal"
+    (vm/make-mutant "S75_cptr_gt_usable_m3" "sqlite_check_cells_loop_iff_universal"
           "((or (< cptr ccs) (> cptr (- usable 4))) -9)"
           "((or (< cptr ccs) (> cptr (- usable 3))) -9)")))
 
-(def- sqlite-mutants-g4 () -> (list (list str))
+(def- sqlite-mutants-g4 () -> (list vm/MutantSpec)
   (list
-    (list "S76_cptr_step2" "sqlite_checked.aln" "sqlite_check_cells_loop_iff_universal"
+    (vm/make-mutant "S76_cptr_step2" "sqlite_check_cells_loop_iff_universal"
           "(check-cells-loop buf meta ptr-base ccs usable check-fb (+ i 1) (- rem 1))"
           "(check-cells-loop buf meta ptr-base ccs usable check-fb (+ i 2) (- rem 1))")
-    (list "S77_mark_fb_step2" "sqlite_checked.aln" "sqlite_bitmap_freeblock_equiv_universal"
+    (vm/make-mutant "S77_mark_fb_step2" "sqlite_bitmap_freeblock_equiv_universal"
           "(mark-fb-bits-loop (fb-bit-mark meta p) (+ p 1) (- rem 1))"
           "(mark-fb-bits-loop (fb-bit-mark meta p) (+ p 2) (- rem 1))")
-    (list "S78_clear_bm_ones" "sqlite_checked.aln" "sqlite_bitmap_freeblock_equiv_universal"
+    (vm/make-mutant "S78_clear_bm_ones" "sqlite_bitmap_freeblock_equiv_universal"
           "(clear-bitmap-loop (put-i64 meta (+ 10 i) 0) (+ i 1) (- rem 1))"
           "(clear-bitmap-loop (put-i64 meta (+ 10 i) 1) (+ i 1) (- rem 1))")
-    (list "S79_pow2_lo8_bit0_zero" "sqlite_checked.aln" "sqlite_bitmap_freeblock_equiv_universal"
+    (vm/make-mutant "S79_pow2_lo8_bit0_zero" "sqlite_bitmap_freeblock_equiv_universal"
           "(0 1)\n      (1 2)"
           "(0 0)\n      (1 2)")
-    (list "S80_empty_p1_fb_allow" "sqlite_checked.aln" "sqlite_validate_page1_cells_errors_and_ok_universal"
+    (vm/make-mutant "S80_empty_p1_fb_allow" "sqlite_validate_page1_cells_errors_and_ok_universal"
           "((and (= cells 0) (not (= first-fb 0)))\n       (put-i64 meta 0 -9))"
           "((and (= cells 0) (not (= first-fb 0)))\n       (put-i64 meta 0 0))")
-    (list "S81_ovl_err_neg9" "sqlite_checked.aln" "sqlite_check_cells_loop_iff_universal"
+    (vm/make-mutant "S81_ovl_err_neg9" "sqlite_check_cells_loop_iff_universal"
           "((and check-fb (fb-bit-set? meta cptr 0)) -10)"
           "((and check-fb (fb-bit-set? meta cptr 0)) -9)")
-    (list "S82_cells_skip_fb_check" "sqlite_checked.aln" "sqlite_validate_page1_cells_errors_and_ok_universal"
+    (vm/make-mutant "S82_cells_skip_fb_check" "sqlite_validate_page1_cells_errors_and_ok_universal"
           "(check-cells-loop buf m1 ptr-base ccs usable t 0 cells)"
           "(check-cells-loop buf m1 ptr-base ccs usable nil 0 cells)")
-    (list "S83_meta_slot1_usable" "sqlite_checked.aln" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
+    (vm/make-mutant "S83_meta_slot1_usable" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
           "(meta-write m1 (+ pos (* pages page-size)) page-size usable pages"
           "(meta-write m1 (+ pos (* pages page-size)) usable usable pages")
-    (list "S84_meta_next_pos_1page" "sqlite_checked.aln" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
+    (vm/make-mutant "S84_meta_next_pos_1page" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
           "(meta-write m1 (+ pos (* pages page-size)) page-size usable pages"
           "(meta-write m1 (+ pos page-size) page-size usable pages")
-    (list "S85_meta_cells_plus1" "sqlite_checked.aln" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
+    (vm/make-mutant "S85_meta_cells_plus1" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
           "enc schema-fmt ptype cells ccs fl-cnt)))))))"
           "enc schema-fmt ptype (+ cells 1) ccs fl-cnt)))))))")
-    (list "S86_meta_flcnt_plus1" "sqlite_checked.aln" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
+    (vm/make-mutant "S86_meta_flcnt_plus1" "sqlite_validate_page1_accept_and_fixnum_cap_universal"
           "enc schema-fmt ptype cells ccs fl-cnt)))))))"
           "enc schema-fmt ptype cells ccs (+ fl-cnt 1))))))))")
-    (list "S87_enc_size_plus1" "sqlite_checked.aln" "sqlite_encode_empty_size_and_check_universal"
+    (vm/make-mutant "S87_enc_size_plus1" "sqlite_encode_empty_size_and_check_universal"
           "(if (valid-page-size? page-size) page-size -1)"
           "(if (valid-page-size? page-size) (+ page-size 1) -1)")
-    (list "S88_enc_cap_le" "sqlite_checked.aln" "sqlite_encode_empty_size_and_check_universal"
+    (vm/make-mutant "S88_enc_cap_le" "sqlite_encode_empty_size_and_check_universal"
           "((< (- dst-len wp) page-size) -12)" "((<= (- dst-len wp) page-size) -12)")
-    (list "S89_enc_cap_neg1" "sqlite_checked.aln" "sqlite_encode_empty_size_and_check_universal"
+    (vm/make-mutant "S89_enc_cap_neg1" "sqlite_encode_empty_size_and_check_universal"
           "((< (- dst-len wp) page-size) -12)" "((< (- dst-len wp) page-size) -1)")
-    (list "S90_enc_touch_on_err" "sqlite_checked.aln" "sqlite_encode_empty_size_and_check_universal"
+    (vm/make-mutant "S90_enc_touch_on_err" "sqlite_encode_empty_size_and_check_universal"
           "(if (or (< page-size 0) (< (sqlite-encode-empty-check page-size (u8-vec-len dst) wp) 0))\n      dst"
           "(if (or (< page-size 0) (< (sqlite-encode-empty-check page-size (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
-    (list "S91_enc_canary_trail" "sqlite_checked.aln" "sqlite_encode_empty_canary_universal"
+    (vm/make-mutant "S91_enc_canary_trail" "sqlite_encode_empty_canary_universal"
           "(zero-fill-loop dst wp page-size)" "(zero-fill-loop dst wp (+ page-size 1))")
-    (list "S92_enc_canary_lead" "sqlite_checked.aln" "sqlite_encode_empty_canary_universal"
+    (vm/make-mutant "S92_enc_canary_lead" "sqlite_encode_empty_canary_universal"
           "(zero-fill-loop dst wp page-size)" "(zero-fill-loop dst (- wp 1) (+ page-size 1))")
-    (list "S93_enc_schema_fmt_5" "sqlite_checked.aln" "sqlite_concrete_witnesses_and_canary"
+    (vm/make-mutant "S93_enc_schema_fmt_5" "sqlite_concrete_witnesses_and_canary"
           "(+ wp 44) 4)" "(+ wp 44) 5)")
-    (list "S94_enc_ptype_10" "sqlite_checked.aln" "sqlite_encode_empty_roundtrip_universal"
+    (vm/make-mutant "S94_enc_ptype_10" "sqlite_encode_empty_roundtrip_universal"
           "(put-be16 (put-u8 d3 (+ wp 100) 13) (+ wp 105) raw-ccs)"
           "(put-be16 (put-u8 d3 (+ wp 100) 10) (+ wp 105) raw-ccs)")
-    (list "S95_enc_text_enc_4" "sqlite_checked.aln" "sqlite_concrete_witnesses_and_canary"
+    (vm/make-mutant "S95_enc_text_enc_4" "sqlite_concrete_witnesses_and_canary"
           "(+ wp 56) 1)" "(+ wp 56) 4)")
-    (list "S96_valid_ge_neg1" "sqlite_checked.aln" "sqlite_validate_convenience_and_err_msg_universal"
+    (vm/make-mutant "S96_valid_ge_neg1" "sqlite_validate_convenience_and_err_msg_universal"
           "(> (sqlite-validate buf pos end flags max-page-size max-pages max-cells) 0)"
           "(>= (sqlite-validate buf pos end flags max-page-size max-pages max-cells) -1)")
-    (list "S97_err_msg_neg1_empty" "sqlite_checked.aln" "sqlite_validate_convenience_and_err_msg_universal"
+    (vm/make-mutant "S97_err_msg_neg1_empty" "sqlite_validate_convenience_and_err_msg_universal"
           "(-1 \"sqlite: bad args, bounds, flags, caps, or undersized meta\")" "(-1 \"\")")
-    (list "S98_err_msg_neg12_empty" "sqlite_checked.aln" "sqlite_validate_convenience_and_err_msg_universal"
+    (vm/make-mutant "S98_err_msg_neg12_empty" "sqlite_validate_convenience_and_err_msg_universal"
           "(-12 \"sqlite: destination buffer too small\")" "(-12 \"\")")
-    (list "S99_enc_db_pages_2" "sqlite_checked.aln" "sqlite_concrete_witnesses_and_canary"
+    (vm/make-mutant "S99_enc_db_pages_2" "sqlite_concrete_witnesses_and_canary"
           "(+ wp 28) 1)" "(+ wp 28) 2)")
-    (list "S100_p1_cells_meta_2059" "sqlite_checked.aln" "sqlite_validate_page1_cells_errors_and_ok_universal"
+    (vm/make-mutant "S100_p1_cells_meta_2059" "sqlite_validate_page1_cells_errors_and_ok_universal"
           "(< (i64-vec-len meta) 2058))\n       (put-i64 meta 0 -9)"
           "(< (i64-vec-len meta) 2059))\n       (put-i64 meta 0 -9)")))
 
 ;; Full mutant catalog: 100 strictly non-equivalent exported-API faults across lib/sqlite_checked.aln.
-(def- sqlite-mutants () -> (list (list str))
+(def- sqlite-mutants () -> (list vm/MutantSpec)
   (append (sqlite-mutants-g1)
           (append (sqlite-mutants-g2)
                   (append (sqlite-mutants-g3) (sqlite-mutants-g4)))))
 
-(def- expected-mutant-count () -> i64 100)
-
-(def- expected-public-theorems () -> i64 24)
-
-;; O(M) duplicate-ID check via (map str bool).
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-;; O(M) duplicate (needle, repl) edit check via (map str bool).
-(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (key (cat (nth 3 m) "\n=>\n" (nth 4 m))))
-      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
-
-;; Verify every mutant needle occurs uniquely in lib/sqlite_checked.aln and differs from repl.
-(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (needle (nth 3 m))
-           (repl (nth 4 m)))
-      (if (or (equal needle repl) (not (needle-unique? src needle)))
-        (car m)
-        (find-bad-needle (cdr ms) src)))))
-
-;; O(M) unique target theorem counter via (map str bool).
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-;; O(M) missing public theorem check against O(lines) theorem index.
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
-                               (src str)) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (dup (find-dup-id ms (make-map)))
-        (dup-e (find-dup-edit ms (make-map)))
-        (bad-n (find-bad-needle ms src))
-        (miss (find-missing-target ms thm-idx))
-        (ut (count-unique-targets ms (make-map) 0)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] sqlite mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] sqlite mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len dup-e) 0)
-       (progn (print-err (cat "[FAIL] sqlite mutants: duplicate needle/repl edit in " dup-e)) nil))
-      ((fx> (len bad-n) 0)
-       (progn (print-err (cat "[FAIL] sqlite mutants: non-unique or no-op needle in " bad-n)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] sqlite mutants: target theorem not public in proof file: " miss)) nil))
-      ((not (fx= ut (expected-public-theorems)))
-       (progn (print-err (cat "[FAIL] sqlite mutants: expected " (str (expected-public-theorems))
-                              " public theorems covered, found " (str ut))) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 3. Fail-Closed O(N) Public-Theorem Catalog Coverage Guard, CLI & Runner
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
-
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "SQLITE_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Build AlienPrelude.olean + unmutated SqliteCheckedExtracted.olean and verify SqliteCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "SqliteCheckedExtracted.olean")
-                                  "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated SqliteCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/sqlite_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "sqlite_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+;; Project mutant specs to (id . target-thm) pairs for verify_mutants_guard.
+(def- mutant-pairs ((ms (list vm/MutantSpec)) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+    (reverse acc)
+    (let ((m (car ms)))
+      (mutant-pairs (cdr ms) (cons (cons (vm/MutantSpec-id m) (vm/MutantSpec-target-thm m)) acc)))))
 
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+;; Project mutant specs to pairwise-distinct edit keys for duplicate-edit detection.
+(def- mutant-edit-keys ((ms (list vm/MutantSpec)) (acc (list str))) -> (list str)
   (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "sqlite_checked.aln"))
-           (expanded (sh/path-join mdir "SqliteCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "SqliteCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "SqliteCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "SqliteCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+    (reverse acc)
+    (let ((es (vm/MutantSpec-edits (car ms))))
+      (mutant-edit-keys (cdr ms)
+        (if (null es)
+          acc
+          (let ((e (car es)))
+            (cons (cat (vm/MutantEdit-file e) "\n" (vm/MutantEdit-needle e) "\n==>\n" (vm/MutantEdit-repl e)) acc)))))))
 
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+;; Load proof-file and enforce full 100-mutant / 24-public-theorem coverage, unique edits, and guard self-checks.
+(def- check-catalog-coverage ((ms (list vm/MutantSpec)) (proof-file str)) -> i64 (!io !fs-ro !try)
+  (let* ((dup-e (vmg/find-dup-str (mutant-edit-keys ms nil) (make-map)))
+         (res (if (fx> (len dup-e) 0)
+                (cons nil "duplicate (needle, repl) mutant edit")
+                (vmg/check-proof-catalog (sh/read-file-or proof-file "") (mutant-pairs ms nil) 100 24 "i64Len_set"))))
+    (if (car res) 0 (progn (print-err (cat "[FAIL] sqlite mutants: " (cdr res))) 1))))
 
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
-
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (sqlite-mutants))
-         (n-ms (length ms))
-         (src (sh/read-file-or "lib/sqlite_checked.aln" ""))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx src))
-      1
-      (sh/with-temp-dir "sqlite-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated SqliteCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--only <ids>] [--json] [--quiet] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/sqlite_checked/sqlite_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "SqliteCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/sqlite_checked/SqliteCheckedProof.lean")
-              (ms (sqlite-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] sqlite mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] sqlite mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] sqlite mutants: missing SqliteCheckedExtracted in sqlite_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] sqlite mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production sqlite mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+  (bind ((fok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vm-args (list str)) (ferr str))
+    (vmg/split-fuzz-args (cdr (sys-argv)) 500000)
+    (if (not fok)
+      (progn (print-err (cat "[FAIL] sqlite mutants: " ferr)) 2)
+      (bind ((ok bool) (opts vm/RunOpts) (err str))
+        (vm/parse-cli-opts vm-args (vmg/parse-strict-jobs (sh/getenv-or "SQLITE_MUTANT_JOBS" "") 8))
+        (cond
+          ((not ok) (progn (print-err (cat "[FAIL] sqlite mutants: " err)) 2))
+          ((and fuzz-only (not (null (vm/RunOpts-only-ids opts))))
+           (progn (print-err "[FAIL] sqlite mutants: cannot combine --fuzz-only and --only") 2))
+          (t
+           (let* ((ms (sqlite-mutants))
+                  (proof-file "bench/verify/sqlite_checked/SqliteCheckedProof.lean")
+                  (cat-rc (check-catalog-coverage ms proof-file)))
+             (cond
+               ((not (fx= cat-rc 0)) cat-rc)
+               (fuzz-only
+                (let ((fuzz-rc (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts))))
+                  (if (vm/RunOpts-json-out opts)
+                    (progn
+                      (print (cat "{\"suite\":\"sqlite_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                                  (str fuzz-iters) ",\"status\":\""
+                                  (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                      fuzz-rc)
+                    fuzz-rc)))
+               (t
+                (let ((suite (vm/make-MutantSuite
+                               "sqlite_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/sqlite_checked.aln"
+                               nil "bench/verify/sqlite_checked/sqlite_roots.txt" "SqliteCheckedExtracted" ""
+                               "SqliteCheckedExtracted" proof-file ""
+                               (list "--no-macro-cache") (list "--import-prelude")
+                               (list "-DwarningAsError=true") ms)))
+                  (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
+                    (vm/filter-mutants ms (vm/RunOpts-only-ids opts))
+                    (if (not sel-ok)
+                      (vm/print-report (vm/run-mutant-suite suite opts) opts)
+                      (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
+                        (if (not (fx= fuzz-rc 0))
+                          fuzz-rc
+                          (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))))))))
