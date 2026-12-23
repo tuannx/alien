@@ -1,0 +1,509 @@
+;;; Comprehensive test suite for lib/net_pkt_checked.aln
+;;; (`--caps none --strict-types`, zero external fixtures).
+;;; Covers:
+;;;   - Valid Ethernet II (0/1/2 VLAN tags), raw L3 IPv4 & IPv6, TCP/UDP/ICMPv4/ICMPv6/other
+;;;   - ALL deterministic error codes -1..-12 and 0
+;;;   - RFC 1071 IPv4 checksum golden vector & corruption detection
+;;;   - IPv4 options TLV (EOL/NOP/valid/malformed) & FORBID-L3-OPTIONS
+;;;   - IPv4 fragmentation, 16-bit reassembly overflow (>65535), non-first fragments
+;;;   - IPv6 extension header chain (Hop-by-Hop, Dest, Routing Type 2 vs forbidden RH0, Frag, cap)
+;;;   - TCP options TLV (EOL/NOP/MSS/WScale/SACKPerm/TS), opt_len==0/1 anti-loop, STRICT-TCP-FLAGS
+;;;   - MAX_FIXNUM caps, short meta clearing 0..9, 0xAA canary non-zero-wp encoder & golden bytes
+;;;   - Zero-alloc reuse loop (`validate-into` + `encode-eth-ipv4-udp-into`)
+(import net_pkt_checked :as np)
+
+(def- put-u8 ((b !u8-vec) (i i64) (v i64)) -> !u8-vec
+  (u8-vec-set b i v))
+
+(def- put-be16 ((b !u8-vec) (i i64) (v i64)) -> !u8-vec
+  (put-u8 (put-u8 b i (fxand (fxshr v 8) 255)) (+ i 1) (fxand v 255)))
+
+(def- put-be32 ((b !u8-vec) (i i64) (v i64)) -> !u8-vec
+  (put-u8
+    (put-u8
+      (put-u8 (put-u8 b i (fxand (fxshr v 24) 255)) (+ i 1) (fxand (fxshr v 16) 255))
+      (+ i 2) (fxand (fxshr v 8) 255))
+    (+ i 3) (fxand v 255)))
+
+(def- u8-all-eq? ((b &u8-vec) (i i64) (end i64) (v i64)) -> bool
+  (cond
+    ((>= i end) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (u8-all-eq? b (+ i 1) end v))))
+
+(def- i64-all-eq? ((m &i64-vec) (i i64) (end i64) (v i64)) -> bool
+  (cond
+    ((>= i end) t)
+    ((not (fx= (i64-vec-ref m i) v)) nil)
+    (t (i64-all-eq? m (+ i 1) end v))))
+
+(def- u8-span-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (i i64) (n i64)) -> bool
+  (cond
+    ((>= i n) t)
+    ((not (fx= (u8-vec-ref a (+ ao i)) (u8-vec-ref b (+ bo i)))) nil)
+    (t (u8-span-eq? a ao b bo (+ i 1) n))))
+
+(def- make-payload ((n i64) (i i64) (b !u8-vec)) -> !u8-vec
+  (if (>= i n)
+    b
+    (make-payload n (+ i 1) (u8-vec-set b i (mod (+ (* i 37) 13) 256)))))
+
+(def- copy-bytes ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (i i64) (n i64)) -> !u8-vec
+  (if (>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (+ wp i) (u8-vec-ref src (+ sp i))) wp src sp (+ i 1) n)))
+
+;; Helper: write 14B Ethernet II + optional 0/1/2 VLAN tags starting at off=0.
+(def- write-eth-vlan ((b !u8-vec) (vlans i64) (inner-et i64)) -> !u8-vec
+  (cond
+    ((fx= vlans 0) (put-be16 b 12 inner-et))
+    ((fx= vlans 1)
+     (put-be16 (put-be16 (put-be16 b 12 33024) 14 100) 16 inner-et))
+    (t
+     (put-be16
+       (put-be16
+         (put-be16 (put-be16 (put-be16 b 12 34984) 14 200) 16 33024)
+         18 100)
+       20 inner-et))))
+
+;; Helper: write IPv4 header at p3 with exact RFC 1071 checksum.
+(def- write-ipv4 ((b !u8-vec) (p3 i64) (ihl i64) (tot-len i64)
+                  (flags-frag i64) (proto i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (put-u8 (put-u8 b p3 (+ 64 ihl)) (+ p3 1) 0))
+         ((b1 !u8-vec) (put-be16 (put-be16 b0 (+ p3 2) tot-len) (+ p3 4) 4660))
+         ((b2 !u8-vec) (put-be16 b1 (+ p3 6) flags-frag))
+         ((b3 !u8-vec) (put-u8 (put-u8 b2 (+ p3 8) 64) (+ p3 9) proto))
+         ((b4 !u8-vec) (put-be16 b3 (+ p3 10) 0))
+         ((b5 !u8-vec) (put-be32 (put-be32 b4 (+ p3 12) 3232235777) (+ p3 16) 3232235778))
+         (cs (np/net-ipv4-checksum b5 p3 (* ihl 4))))
+    (put-be16 b5 (+ p3 10) cs)))
+
+;; Helper: write IPv6 40B header at p3.
+(def- write-ipv6 ((b !u8-vec) (p3 i64) (plen i64) (nh i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (put-u8 b p3 96))
+         ((b1 !u8-vec) (put-be16 b0 (+ p3 4) plen)))
+    (put-u8 (put-u8 b1 (+ p3 6) nh) (+ p3 7) 64)))
+
+;; Helper: write 8B UDP header at p4.
+(def- write-udp ((b !u8-vec) (p4 i64) (sp i64) (dp i64) (ulen i64)) -> !u8-vec
+  (put-be16 (put-be16 (put-be16 (put-be16 b p4 sp) (+ p4 2) dp) (+ p4 4) ulen) (+ p4 6) 0))
+
+;; Helper: write TCP header at p4 (doff in 32-bit words, >= 5).
+(def- write-tcp ((b !u8-vec) (p4 i64) (sp i64) (dp i64) (doff i64)
+                 (tflags i64) (uptr i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (put-be16 (put-be16 b p4 sp) (+ p4 2) dp))
+         ((b1 !u8-vec) (put-u8 (put-u8 b0 (+ p4 12) (* doff 16)) (+ p4 13) tflags)))
+    (put-be16 (put-be16 b1 (+ p4 14) 65535) (+ p4 18) uptr)))
+
+;; 1. Test RFC 1071 IPv4 checksum golden vector & valid Ethernet/VLAN/IPv4/IPv6/TCP/UDP/ICMP.
+(def- test-valid-packets () -> bool
+  (let* (;; RFC 1071 / Wikipedia standard IPv4 header vector:
+         ;; 45 00 00 73 00 00 40 00 40 11 [b8 61] c0 a8 00 01 c0 a8 00 c7
+         ((v0 !u8-vec) (put-be16 (put-be16 (u8-vec-make 20 0) 0 17664) 2 115))
+         ((v1 !u8-vec) (put-be16 (put-be16 v0 6 16384) 8 16401))
+         ((v2 !u8-vec) (put-be32 (put-be32 v1 12 3232235521) 16 3232235719))
+         (cs-gold (np/net-ipv4-checksum v2 0 20))
+         ((v3 !u8-vec) (put-be16 v2 10 cs-gold))
+         (cs-verify (np/net-ipv4-checksum v3 0 20))
+         ;; Odd-length checksum check (3 bytes: 0x01 0x02 0x03 -> 0x0102 + 0x0300 = 0x0402 -> ~0x0402 = 0xFBFD = 64509)
+         ((odd3 !u8-vec) (put-u8 (put-u8 (put-u8 (u8-vec-make 3 0) 0 1) 1 2) 2 3))
+         (cs-odd (np/net-ipv4-checksum odd3 0 3))
+         ;; Eth + 0 VLAN + IPv4 + UDP (12B payload, total 54B, padded to 60B for Eth min frame)
+         ((p0 !u8-vec) (write-eth-vlan (u8-vec-make 60 0) 0 2048))
+         ((p1 !u8-vec) (write-ipv4 p0 14 5 40 16384 17))
+         ((eth0-udp !u8-vec) (write-udp p1 34 12345 53 20))
+         ((m-e0 !i64-vec) (np/net-pkt-validate-into eth0-udp 0 60 31 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Same 54B exact slice with ALL 63 flags!
+         ((m-e0-strict !i64-vec)
+          (np/net-pkt-validate-into eth0-udp 0 54 63 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Eth + 1 VLAN (0x8100) + IPv4 + UDP (exact 58B)
+         ((q1-0 !u8-vec) (write-eth-vlan (u8-vec-make 58 0) 1 2048))
+         ((q1-1 !u8-vec) (write-ipv4 q1-0 18 5 40 16384 17))
+         ((eth1-udp !u8-vec) (write-udp q1-1 38 4000 8080 20))
+         ((m-e1 !i64-vec) (np/net-pkt-validate-into eth1-udp 0 58 63 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Eth + 2 VLANs (QinQ 0x88A8 + 0x8100) + IPv6 + ICMPv6 (type=128, code=0, 4B payload)
+         ((q2-0 !u8-vec) (write-eth-vlan (u8-vec-make 74 0) 2 34525))
+         ((q2-1 !u8-vec) (write-ipv6 q2-0 22 12 58))
+         ((eth2-icmp6 !u8-vec) (put-u8 (put-u8 q2-1 62 128) 63 0))
+         ((m-e2 !i64-vec)
+          (np/net-pkt-validate-into eth2-icmp6 0 74 63 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Raw L3 IPv4 + TCP with options: MSS(2,4,1460) + NOP(1) + WScale(3,3,7) + SACKPerm(4,2) + TS(8,10,...) + EOL(0) + pad
+         ;; Options = 4+1+3+2+10+1+3pad = 24B -> doff = 11 (44B TCP hdr) + 10B payload = 54B TCP, IPv4 tot=74B
+         ((t0 !u8-vec) (write-ipv4 (u8-vec-make 74 0) 0 5 74 16384 6))
+         ((t1 !u8-vec) (write-tcp t0 20 55555 443 11 18 0))
+         ((t2 !u8-vec) (put-be16 (put-u8 (put-u8 t1 40 2) 41 4) 42 1460))
+         ((t3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 t2 44 1) 45 3) 46 3) 47 7))
+         ((t4 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 t3 48 4) 49 2) 50 8) 51 10))
+         ((raw-tcp !u8-vec) (put-u8 t4 60 0))
+         ((m-tcp !i64-vec)
+          (np/net-pkt-validate-into raw-tcp 0 74 62 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Raw L3 IPv4 + ICMPv4 (type=8, code=0, 8B payload)
+         ((ic0 !u8-vec) (write-ipv4 (u8-vec-make 36 0) 0 5 36 16384 1))
+         ((raw-icmp4 !u8-vec) (put-u8 (put-u8 ic0 20 8) 21 0))
+         ((m-ic4 !i64-vec)
+          (np/net-pkt-validate-into raw-icmp4 0 36 62 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Raw L3 IPv4 + GRE (proto=47, other L4)
+         ((raw-gre !u8-vec) (write-ipv4 (u8-vec-make 32 0) 0 5 32 16384 47))
+         ((m-gre !i64-vec)
+          (np/net-pkt-validate-into raw-gre 0 32 62 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Raw L3 IPv4 with valid options (IHL=6 -> 24B hdr: NOP(1) + RecordRoute-like TLV(7,3,0))
+         ((op0 !u8-vec) (put-u8 (put-u8 (put-u8 (u8-vec-make 32 0) 20 1) 21 7) 22 3))
+         ((op1 !u8-vec) (write-ipv4 op0 0 6 32 16384 17))
+         ((ipv4-opts-ok !u8-vec) (write-udp op1 24 100 200 8))
+         ;; Raw L3 IPv6 + Hop-by-Hop(0,8B) + DestOpts(60,8B) + RoutingType2(43,8B) + Frag(44,8B,off=0) + UDP(8B) = 80B
+         ((v6-0 !u8-vec) (write-ipv6 (u8-vec-make 80 0) 0 40 0))
+         ((v6-1 !u8-vec) (put-u8 (put-u8 v6-0 40 60) 41 0))
+         ((v6-2 !u8-vec) (put-u8 (put-u8 v6-1 48 43) 49 0))
+         ((v6-3 !u8-vec) (put-u8 (put-u8 (put-u8 v6-2 56 44) 57 0) 58 2))
+         ((v6-4 !u8-vec) (put-be16 (put-u8 v6-3 64 17) 66 0))
+         ((ipv6-chain !u8-vec) (write-udp v6-4 72 9000 9001 8))
+         ((m-v6c !i64-vec)
+          (np/net-pkt-validate-into ipv6-chain 0 80 32 4 16 1500 (np/net-pkt-meta-new)))
+         ;; MAX_FIXNUM (2^60 - 1 = 1152921504606846975) caller caps must work cleanly!
+         (max-fx 1152921504606846975))
+    (and
+      (fx= cs-gold 47201)
+      (fx= cs-verify 0)
+      (fx= cs-odd 64509)
+      (fx= (np/net-ipv4-checksum odd3 -1 3) -1)
+      (fx= (np/net-ipv4-checksum odd3 0 4) -1)
+      ;; Eth 0 VLAN + 60B padding (flags=31 allows padding, flags=63 rejects -10)
+      (fx= (np/net-pkt-meta-rc m-e0) 0)
+      (fx= (i64-vec-ref m-e0 1) 4)
+      (fx= (i64-vec-ref m-e0 2) 17)
+      (fx= (i64-vec-ref m-e0 3) 0)
+      (fx= (i64-vec-ref m-e0 4) 14)
+      (fx= (i64-vec-ref m-e0 5) 34)
+      (fx= (i64-vec-ref m-e0 6) 42)
+      (fx= (i64-vec-ref m-e0 7) 12)
+      (fx= (i64-vec-ref m-e0 8) 12345)
+      (fx= (i64-vec-ref m-e0 9) 53)
+      (fx= (np/net-pkt-meta-rc m-e0-strict) 0)
+      ;; Eth 1 VLAN
+      (fx= (np/net-pkt-meta-rc m-e1) 0)
+      (fx= (i64-vec-ref m-e1 3) 1)
+      (fx= (i64-vec-ref m-e1 4) 18)
+      (fx= (i64-vec-ref m-e1 5) 38)
+      (fx= (i64-vec-ref m-e1 6) 46)
+      (fx= (i64-vec-ref m-e1 7) 12)
+      (fx= (i64-vec-ref m-e1 8) 4000)
+      (fx= (i64-vec-ref m-e1 9) 8080)
+      ;; Eth 2 VLAN + IPv6 + ICMPv6
+      (fx= (np/net-pkt-meta-rc m-e2) 0)
+      (fx= (i64-vec-ref m-e2 1) 6)
+      (fx= (i64-vec-ref m-e2 2) 58)
+      (fx= (i64-vec-ref m-e2 3) 2)
+      (fx= (i64-vec-ref m-e2 4) 22)
+      (fx= (i64-vec-ref m-e2 5) 62)
+      (fx= (i64-vec-ref m-e2 6) 70)
+      (fx= (i64-vec-ref m-e2 7) 4)
+      (fx= (i64-vec-ref m-e2 8) 128)
+      (fx= (i64-vec-ref m-e2 9) 0)
+      ;; Raw L3 IPv4 + TCP with options
+      (fx= (np/net-pkt-meta-rc m-tcp) 0)
+      (fx= (i64-vec-ref m-tcp 1) 4)
+      (fx= (i64-vec-ref m-tcp 2) 6)
+      (fx= (i64-vec-ref m-tcp 4) 0)
+      (fx= (i64-vec-ref m-tcp 5) 20)
+      (fx= (i64-vec-ref m-tcp 6) 64)
+      (fx= (i64-vec-ref m-tcp 7) 10)
+      (fx= (i64-vec-ref m-tcp 8) 55555)
+      (fx= (i64-vec-ref m-tcp 9) 443)
+      ;; Raw L3 ICMPv4 & GRE
+      (fx= (np/net-pkt-meta-rc m-ic4) 0)
+      (fx= (i64-vec-ref m-ic4 7) 8)
+      (fx= (i64-vec-ref m-ic4 8) 8)
+      (fx= (i64-vec-ref m-ic4 9) 0)
+      (fx= (np/net-pkt-meta-rc m-gre) 0)
+      (fx= (i64-vec-ref m-gre 2) 47)
+      (fx= (i64-vec-ref m-gre 7) 12)
+      ;; IPv4 options valid when FORBID-L3-OPTIONS unset
+      (np/net-pkt-valid? ipv4-opts-ok 0 32 54 8 16 1500)
+      ;; IPv6 4-ext-hdr chain
+      (fx= (np/net-pkt-meta-rc m-v6c) 0)
+      (fx= (i64-vec-ref m-v6c 1) 6)
+      (fx= (i64-vec-ref m-v6c 2) 17)
+      (fx= (i64-vec-ref m-v6c 5) 72)
+      (fx= (i64-vec-ref m-v6c 6) 80)
+      (fx= (i64-vec-ref m-v6c 7) 0)
+      (fx= (i64-vec-ref m-v6c 8) 9000)
+      (fx= (i64-vec-ref m-v6c 9) 9001)
+      ;; MAX_FIXNUM caps
+      (np/net-pkt-valid? eth0-udp 0 54 63 max-fx max-fx max-fx))))
+
+;; 2. Test error codes -1..-5 (args/meta, L2/L3 trunc/VLAN/EtherType, IP ver, framing, IPv4 csum/opts).
+(def- test-errors-1-to-5 () -> bool
+  (let* (((ok-eth !u8-vec) (write-udp (write-ipv4 (write-eth-vlan (u8-vec-make 42 0) 0 2048) 14 5 28 16384 17) 34 1 2 8))
+         ;; Short meta clearing 0, 1, 5, 9
+         ((sm0 !i64-vec) (np/net-pkt-validate-into ok-eth 0 42 1 4 4 100 (i64-vec-make 0 77)))
+         ((sm1 !i64-vec) (np/net-pkt-validate-into ok-eth 0 42 1 4 4 100 (i64-vec-make 1 77)))
+         ((sm5 !i64-vec) (np/net-pkt-validate-into ok-eth 0 42 1 4 4 100 (i64-vec-make 5 77)))
+         ((sm9 !i64-vec) (np/net-pkt-validate-into ok-eth 0 42 1 4 4 100 (i64-vec-make 9 77)))
+         ;; -2: VLAN depth 3, ARP EtherType 0x0806, truncated VLAN, truncated L3
+         ((v3 !u8-vec) (put-be16 (put-be16 (put-be16 (u8-vec-make 64 0) 12 33024) 16 33024) 20 33024))
+         ((arp !u8-vec) (put-be16 (u8-vec-make 42 0) 12 2054))
+         ((v1-trunc !u8-vec) (put-be16 (u8-vec-make 17 0) 12 33024))
+         ((v6-short !u8-vec) (put-be16 (u8-vec-make 53 0) 12 34525))
+         ;; -3: IP version 5 raw, Eth 0x0800 with IPv6 nibble, Eth 0x86DD with IPv4 nibble
+         ((raw-v5 !u8-vec) (put-u8 (u8-vec-make 28 0) 0 85))
+         ((eth-v4-bad !u8-vec) (put-u8 (put-be16 (u8-vec-make 42 0) 12 2048) 14 96))
+         ((eth-v6-bad !u8-vec) (put-u8 (put-be16 (u8-vec-make 60 0) 12 34525) 14 69))
+         ;; -4: IPv4 IHL=4, ihl_bytes > avail, tot < ihl, tot > avail, IPv6 40+plen > avail
+         ((ihl4 !u8-vec) (put-be16 (put-u8 (u8-vec-make 28 0) 0 68) 2 28))
+         ((ihl-oob !u8-vec) (put-be16 (put-u8 (u8-vec-make 24 0) 0 71) 2 24))
+         ((tot-lt !u8-vec) (put-be16 (put-u8 (u8-vec-make 28 0) 0 69) 2 19))
+         ((tot-gt !u8-vec) (put-be16 (put-u8 (u8-vec-make 28 0) 0 69) 2 29))
+         ((v6-oob !u8-vec) (write-ipv6 (u8-vec-make 48 0) 0 9 17))
+         ;; -5: corrupt IPv4 checksum, IPv4 opt_len=0, opt_len=1, opt_len OOB, truncated 1B opt
+         ((bad-cs !u8-vec) (put-u8 (copy-bytes (u8-vec-make 42 0) 0 ok-eth 0 0 42) 24 255))
+         ((o-len0 !u8-vec) (write-ipv4 (put-u8 (put-u8 (u8-vec-make 32 0) 20 7) 21 0) 0 6 32 16384 17))
+         ((o-len1 !u8-vec) (write-ipv4 (put-u8 (put-u8 (u8-vec-make 32 0) 20 7) 21 1) 0 6 32 16384 17))
+         ((o-oob !u8-vec) (write-ipv4 (put-u8 (put-u8 (u8-vec-make 32 0) 20 7) 21 5) 0 6 32 16384 17))
+         ((o-1b !u8-vec)
+          (write-ipv4 (put-u8 (put-u8 (put-u8 (put-u8 (u8-vec-make 32 0) 20 1) 21 1) 22 1) 23 7)
+                      0 6 32 16384 17)))
+    (and
+      ;; -1 checks
+      (not (np/net-pkt-flags-valid? -1))
+      (not (np/net-pkt-flags-valid? 64))
+      (np/net-pkt-flags-valid? 0)
+      (np/net-pkt-flags-valid? 63)
+      (fx= (np/net-pkt-validate ok-eth 0 42 -1 4 4 100) -1)
+      (fx= (np/net-pkt-validate ok-eth 0 42 64 4 4 100) -1)
+      (fx= (np/net-pkt-validate ok-eth 0 42 1 0 4 100) -1)
+      (fx= (np/net-pkt-validate ok-eth 0 42 1 4 0 100) -1)
+      (fx= (np/net-pkt-validate ok-eth 0 42 1 4 4 0) -1)
+      (fx= (np/net-pkt-validate ok-eth -1 42 1 4 4 100) -1)
+      (fx= (np/net-pkt-validate ok-eth 0 -1 1 4 4 100) -1)
+      (fx= (np/net-pkt-validate ok-eth 1 42 1 4 4 100) -1)
+      (fx= (np/net-pkt-meta-rc sm0) -1)
+      (fx= (np/net-pkt-meta-rc sm1) -1)
+      (i64-all-eq? sm1 0 1 -1)
+      (fx= (np/net-pkt-meta-rc sm5) -1)
+      (i64-all-eq? sm5 0 5 -1)
+      (fx= (np/net-pkt-meta-rc sm9) -1)
+      (i64-all-eq? sm9 0 9 -1)
+      ;; -2 checks
+      (fx= (np/net-pkt-validate ok-eth 0 13 1 4 4 100) -2)
+      (fx= (np/net-pkt-validate v1-trunc 0 17 1 4 4 100) -2)
+      (fx= (np/net-pkt-validate v3 0 64 1 4 4 100) -2)
+      (fx= (np/net-pkt-validate arp 0 42 1 4 4 100) -2)
+      (fx= (np/net-pkt-validate ok-eth 0 33 1 4 4 100) -2)
+      (fx= (np/net-pkt-validate v6-short 0 53 1 4 4 100) -2)
+      (fx= (np/net-pkt-validate ok-eth 0 0 0 4 4 100) -2)
+      ;; -3 checks
+      (fx= (np/net-pkt-validate raw-v5 0 28 0 4 4 100) -3)
+      (fx= (np/net-pkt-validate eth-v4-bad 0 42 1 4 4 100) -3)
+      (fx= (np/net-pkt-validate eth-v6-bad 0 60 1 4 4 100) -3)
+      ;; -4 checks
+      (fx= (np/net-pkt-validate ihl4 0 28 0 4 4 100) -4)
+      (fx= (np/net-pkt-validate ihl-oob 0 24 0 4 4 100) -4)
+      (fx= (np/net-pkt-validate tot-lt 0 28 0 4 4 100) -4)
+      (fx= (np/net-pkt-validate tot-gt 0 28 0 4 4 100) -4)
+      (fx= (np/net-pkt-validate v6-oob 0 48 0 4 4 100) -4)
+      ;; -5 checks
+      (fx= (np/net-pkt-validate bad-cs 0 42 3 4 4 100) -5)
+      (fx= (np/net-pkt-validate bad-cs 0 42 1 4 4 100) 0)
+      (fx= (np/net-pkt-validate o-len0 0 32 2 4 4 100) -5)
+      (fx= (np/net-pkt-validate o-len1 0 32 2 4 4 100) -5)
+      (fx= (np/net-pkt-validate o-oob 0 32 2 4 4 100) -5)
+      (fx= (np/net-pkt-validate o-1b 0 32 2 4 4 100) -5))))
+
+;; 3. Test error codes -6..-11 (frag, IPv6 ext/RH0/L3 opts, UDP/ICMP, TCP/flags/opts, trailing, max-pay).
+(def- test-errors-6-to-11 () -> bool
+  (let* (;; -6: IPv4 MF=1, IPv4 frag_off!=0, IPv4 frag overflow (8191*8 + 16 = 65544 > 65535), IPv6 Frag, short IPv6 Frag
+         ((v4-mf !u8-vec) (write-udp (write-ipv4 (u8-vec-make 28 0) 0 5 28 8192 17) 20 1 2 8))
+         ((v4-foff !u8-vec) (write-ipv4 (u8-vec-make 28 0) 0 5 28 10 17))
+         ((v4-fovf !u8-vec) (write-ipv4 (u8-vec-make 36 0) 0 5 36 8191 17))
+         ((v6-frag !u8-vec) (write-udp (put-u8 (write-ipv6 (u8-vec-make 56 0) 0 16 44) 40 17) 48 1 2 8))
+         ((v6-fshort !u8-vec) (write-ipv6 (u8-vec-make 46 0) 0 6 44))
+         ;; -7: IPv6 RH0 (routing_type=0), IPv6 ext cap bomb, truncated Hop-by-Hop, IPv4 IHL>5 w/ FORBID-L3-OPTIONS
+         ((v6-rh0 !u8-vec) (put-u8 (put-u8 (put-u8 (write-ipv6 (u8-vec-make 56 0) 0 16 43) 40 17) 41 0) 42 0))
+         ((v6-hbh2 !u8-vec)
+          (write-udp
+            (put-u8 (put-u8 (put-u8 (put-u8 (write-ipv6 (u8-vec-make 64 0) 0 24 0) 40 60) 41 0) 48 17) 49 0)
+            56 1 2 8))
+         ((v6-trunc-ext !u8-vec) (put-u8 (put-u8 (write-ipv6 (u8-vec-make 48 0) 0 8 0) 40 17) 41 1))
+         ((v4-opt-forbid !u8-vec) (write-udp (write-ipv4 (u8-vec-make 32 0) 0 6 32 16384 17) 24 1 2 8))
+         ;; -8: UDP short, ulen<8, ulen>l4_len, ulen<l4_len w/ FORBID-TRAILING, short ICMPv4, short ICMPv6
+         ((u-short !u8-vec) (write-ipv4 (u8-vec-make 27 0) 0 5 27 16384 17))
+         ((u-lt8 !u8-vec) (write-udp (write-ipv4 (u8-vec-make 28 0) 0 5 28 16384 17) 20 1 2 7))
+         ((u-gt !u8-vec) (write-udp (write-ipv4 (u8-vec-make 28 0) 0 5 28 16384 17) 20 1 2 9))
+         ((u-trail !u8-vec) (write-udp (write-ipv4 (u8-vec-make 32 0) 0 5 32 16384 17) 20 1 2 8))
+         ((ic4-short !u8-vec) (write-ipv4 (u8-vec-make 27 0) 0 5 27 16384 1))
+         ((ic6-short !u8-vec) (write-ipv6 (u8-vec-make 47 0) 0 7 58))
+         ;; -9: TCP short, doff<5, doff>l4_len, opt_len==0 (anti-loop!), opt_len==1, opt OOB, opt cap, strict flags
+         ((t-short !u8-vec) (write-ipv4 (u8-vec-make 39 0) 0 5 39 16384 6))
+         ((t-doff4 !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 4 2 0))
+         ((t-doff-oob !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 6 2 0))
+         ((t-opt0 !u8-vec)
+          (put-u8 (put-u8 (write-tcp (write-ipv4 (u8-vec-make 44 0) 0 5 44 16384 6) 20 1 2 6 2 0) 40 2) 41 0))
+         ((t-opt1 !u8-vec)
+          (put-u8 (put-u8 (write-tcp (write-ipv4 (u8-vec-make 44 0) 0 5 44 16384 6) 20 1 2 6 2 0) 40 2) 41 1))
+         ((t-optoob !u8-vec)
+          (put-u8 (put-u8 (write-tcp (write-ipv4 (u8-vec-make 44 0) 0 5 44 16384 6) 20 1 2 6 2 0) 40 2) 41 5))
+         ((t-nops !u8-vec)
+          (put-u8 (put-u8 (put-u8 (put-u8 (write-tcp (write-ipv4 (u8-vec-make 44 0) 0 5 44 16384 6) 20 1 2 6 2 0) 40 1) 41 1) 42 1) 43 1))
+         ((t-synfin !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 5 3 0))
+         ((t-synrst !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 5 6 0))
+         ((t-finrst !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 5 5 0))
+         ((t-null !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 5 0 0))
+         ((t-xmas !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 5 41 1))
+         ((t-urg0 !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 5 48 0))
+         ((t-urgok !u8-vec) (write-tcp (write-ipv4 (u8-vec-make 40 0) 0 5 40 16384 6) 20 1 2 5 48 5))
+         ;; -10: trailing bytes past L3 end (IPv4 & IPv6)
+         ((v4-trail !u8-vec) (write-udp (write-ipv4 (u8-vec-make 32 0) 0 5 28 16384 17) 20 1 2 8))
+         ((v6-trail !u8-vec) (write-udp (write-ipv6 (u8-vec-make 52 0) 0 8 17) 40 1 2 8))
+         ;; -11: payload exceeds max-payload
+         ((v4-pay20 !u8-vec) (write-udp (write-ipv4 (u8-vec-make 48 0) 0 5 48 16384 17) 20 1 2 28)))
+    (and
+      ;; -6 checks
+      (fx= (np/net-pkt-validate v4-mf 0 28 4 4 4 100) -6)
+      (fx= (np/net-pkt-validate v4-mf 0 28 0 4 4 100) 0)
+      (fx= (np/net-pkt-validate v4-foff 0 28 4 4 4 100) -6)
+      (fx= (np/net-pkt-validate v4-foff 0 28 0 4 4 100) 0)
+      (fx= (np/net-pkt-validate v4-fovf 0 36 0 4 4 100) -6)
+      (fx= (np/net-pkt-validate v6-frag 0 56 4 4 4 100) -6)
+      (fx= (np/net-pkt-validate v6-frag 0 56 0 4 4 100) 0)
+      (fx= (np/net-pkt-validate v6-fshort 0 46 0 4 4 100) -6)
+      ;; -7 checks
+      (fx= (np/net-pkt-validate v6-rh0 0 56 0 4 4 100) -7)
+      (fx= (np/net-pkt-validate v6-hbh2 0 64 0 1 4 100) -7)
+      (fx= (np/net-pkt-validate v6-hbh2 0 64 0 2 4 100) 0)
+      (fx= (np/net-pkt-validate v6-hbh2 0 64 8 4 4 100) -7)
+      (fx= (np/net-pkt-validate v6-trunc-ext 0 48 0 4 4 100) -7)
+      (fx= (np/net-pkt-validate v4-opt-forbid 0 32 8 4 4 100) -7)
+      ;; -8 checks
+      (fx= (np/net-pkt-validate u-short 0 27 0 4 4 100) -8)
+      (fx= (np/net-pkt-validate u-lt8 0 28 0 4 4 100) -8)
+      (fx= (np/net-pkt-validate u-gt 0 28 0 4 4 100) -8)
+      (fx= (np/net-pkt-validate u-trail 0 32 32 4 4 100) -8)
+      (fx= (np/net-pkt-validate u-trail 0 32 0 4 4 100) 0)
+      (fx= (np/net-pkt-validate ic4-short 0 27 0 4 4 100) -8)
+      (fx= (np/net-pkt-validate ic6-short 0 47 0 4 4 100) -8)
+      ;; -9 checks
+      (fx= (np/net-pkt-validate t-short 0 39 0 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-doff4 0 40 0 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-doff-oob 0 40 0 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-opt0 0 44 0 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-opt1 0 44 0 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-optoob 0 44 0 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-nops 0 44 0 4 3 100) -9)
+      (fx= (np/net-pkt-validate t-nops 0 44 0 4 4 100) 0)
+      (fx= (np/net-pkt-validate t-synfin 0 40 16 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-synrst 0 40 16 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-finrst 0 40 16 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-null 0 40 16 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-xmas 0 40 16 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-urg0 0 40 16 4 4 100) -9)
+      (fx= (np/net-pkt-validate t-urgok 0 40 16 4 4 100) 0)
+      ;; -10 checks
+      (fx= (np/net-pkt-validate v4-trail 0 32 32 4 4 100) -10)
+      (fx= (np/net-pkt-validate v4-trail 0 32 0 4 4 100) 0)
+      (fx= (np/net-pkt-validate v6-trail 0 52 32 4 4 100) -10)
+      (fx= (np/net-pkt-validate v6-trail 0 52 0 4 4 100) 0)
+      ;; -11 checks
+      (fx= (np/net-pkt-validate v4-pay20 0 48 0 4 4 19) -11)
+      (fx= (np/net-pkt-validate v4-pay20 0 48 0 4 4 20) 0))))
+
+;; 4. Test encoder (-12), 0xAA canary non-zero-wp + non-zero-pay_off roundtrip & golden bytes.
+(def- test-encoder-and-canary () -> bool
+  (let* ((pay (make-payload 64 0 (u8-vec-make 64 0)))
+         ;; Encode 24B from pay[7..31) at wp=13 into 100B 0xAA canary buffer (out_len=66 -> [13..79))
+         ((dst0 !u8-vec) (u8-vec-make 100 170))
+         ((dst1 !u8-vec)
+          (np/net-pkt-encode-eth-ipv4-udp-into 167772161 167772162 5000 5353 pay 7 24 dst0 13))
+         ;; Validate encoded slice at off=13, len=66 with ALL 63 flags!
+         ((m0 !i64-vec)
+          (np/net-pkt-validate-into dst1 13 66 63 8 16 1500 (np/net-pkt-meta-new)))
+         ;; Independent golden header byte check:
+         ;; Eth: 00 11 22 33 44 55 | 02 00 00 00 00 01 | 08 00
+         ;; IPv4: 45 00 00 34 00 00 40 00 40 11 [csum] 0a 00 00 01 0a 00 00 02
+         ;; UDP: 13 88 14 e9 00 20 00 00
+         (ok-gold (and (fx= (u8-vec-ref dst1 13) 0) (fx= (u8-vec-ref dst1 18) 85)
+                       (fx= (u8-vec-ref dst1 19) 2) (fx= (u8-vec-ref dst1 24) 1)
+                       (fx= (u8-vec-ref dst1 25) 8) (fx= (u8-vec-ref dst1 26) 0)
+                       (fx= (u8-vec-ref dst1 27) 69) (fx= (u8-vec-ref dst1 30) 52)
+                       (fx= (u8-vec-ref dst1 33) 64) (fx= (u8-vec-ref dst1 35) 64)
+                       (fx= (u8-vec-ref dst1 36) 17)
+                       (fx= (np/net-ipv4-checksum dst1 27 20) 0)
+                       (fx= (u8-vec-ref dst1 39) 10) (fx= (u8-vec-ref dst1 42) 1)
+                       (fx= (u8-vec-ref dst1 43) 10) (fx= (u8-vec-ref dst1 46) 2)
+                       (fx= (u8-vec-ref dst1 47) 19) (fx= (u8-vec-ref dst1 48) 136)
+                       (fx= (u8-vec-ref dst1 49) 20) (fx= (u8-vec-ref dst1 50) 233)
+                       (fx= (u8-vec-ref dst1 51) 0) (fx= (u8-vec-ref dst1 52) 32)))
+         (ok-canary (and (u8-all-eq? dst1 0 13 170)
+                         (u8-all-eq? dst1 79 100 170)
+                         (u8-span-eq? dst1 55 pay 7 0 24)))
+         ;; Error -12 leaves dst 100% untouched (all 0xAA)
+         ((bad-short !u8-vec)
+          (np/net-pkt-encode-eth-ipv4-udp-into 1 2 1 2 pay 0 24 (u8-vec-make 65 170) 0))
+         ((bad-wp !u8-vec)
+          (np/net-pkt-encode-eth-ipv4-udp-into 1 2 1 2 pay 0 24 (u8-vec-make 70 170) 5))
+         ((bad-port !u8-vec)
+          (np/net-pkt-encode-eth-ipv4-udp-into 1 2 65536 2 pay 0 24 (u8-vec-make 80 170) 0))
+         ((bad-ip !u8-vec)
+          (np/net-pkt-encode-eth-ipv4-udp-into -1 2 1 2 pay 0 24 (u8-vec-make 80 170) 0))
+         ;; Allocating convenience encoder
+         (enc (np/net-pkt-encode-eth-ipv4-udp 167772161 167772162 5000 5353 pay 7 24))
+         (enc-bad (np/net-pkt-encode-eth-ipv4-udp 167772161 167772162 70000 5353 pay 7 24)))
+    (and
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-size 24) 66)
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-size 65507) 65549)
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-size 65508) -12)
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-size -1) -12)
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-check 1 2 1 2 pay 0 24 66 0) 66)
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-check 1 2 1 2 pay 0 24 65 0) -12)
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-check 1 2 1 2 pay 50 24 80 0) -12)
+      (fx= (np/net-pkt-encode-eth-ipv4-udp-check 1 4294967296 1 2 pay 0 24 80 0) -12)
+      (fx= (np/net-pkt-meta-rc m0) 0)
+      (fx= (i64-vec-ref m0 1) 4)
+      (fx= (i64-vec-ref m0 2) 17)
+      (fx= (i64-vec-ref m0 3) 0)
+      (fx= (i64-vec-ref m0 4) 14)
+      (fx= (i64-vec-ref m0 5) 34)
+      (fx= (i64-vec-ref m0 6) 42)
+      (fx= (i64-vec-ref m0 7) 24)
+      (fx= (i64-vec-ref m0 8) 5000)
+      (fx= (i64-vec-ref m0 9) 5353)
+      ok-gold ok-canary
+      (u8-all-eq? bad-short 0 65 170)
+      (u8-all-eq? bad-wp 0 70 170)
+      (u8-all-eq? bad-port 0 80 170)
+      (u8-all-eq? bad-ip 0 80 170)
+      (fx= (u8-vec-len enc) 66)
+      (u8-span-eq? enc 0 dst1 13 0 66)
+      (fx= (u8-vec-len enc-bad) 0))))
+
+;; 5. Error messages & zero-alloc steady-state reuse loop.
+(def- test-err-msgs ((rc i64)) -> bool
+  (cond
+    ((< rc -12) t)
+    ((fx= (len (np/net-pkt-err-msg rc)) 0) nil)
+    (t (test-err-msgs (- rc 1)))))
+
+(def- reuse-loop ((pay &u8-vec) (n i64) (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (<= n 0)
+    acc
+    (let* (((d1 !u8-vec)
+            (np/net-pkt-encode-eth-ipv4-udp-into 167772161 167772162 1234 5678 pay 0 64 dst 0))
+           ((m1 !i64-vec)
+            (np/net-pkt-validate-into d1 0 106 63 8 16 1500 meta))
+           (pl (i64-vec-ref m1 7)))
+      (reuse-loop pay (- n 1) m1 d1 (+ acc pl)))))
+
+(def- test-zero-alloc-reuse () -> bool
+  (let* ((pay (make-payload 64 0 (u8-vec-make 64 0)))
+         ((meta !i64-vec) (np/net-pkt-meta-new))
+         ((dst !u8-vec) (u8-vec-make 106 0)))
+    (fx= (reuse-loop pay 2000 meta dst 0) 128000)))
+
+(def main () -> str
+  (cond
+    ((not (test-valid-packets)) (error "net_pkt_checked_test: valid packets failed"))
+    ((not (test-errors-1-to-5)) (error "net_pkt_checked_test: errors -1..-5 failed"))
+    ((not (test-errors-6-to-11)) (error "net_pkt_checked_test: errors -6..-11 failed"))
+    ((not (test-encoder-and-canary)) (error "net_pkt_checked_test: encoder/canary failed"))
+    ((not (test-err-msgs 0)) (error "net_pkt_checked_test: err-msg failed"))
+    ((not (test-zero-alloc-reuse)) (error "net_pkt_checked_test: zero-alloc reuse failed"))
+    (t "NET_PKT_CHECKED_OK ALL_TESTS_PASSED")))
