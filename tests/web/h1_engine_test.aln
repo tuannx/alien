@@ -5,6 +5,7 @@
 ;;;   build/alien --lib-dir lib --strict-types -O2 --caps try --gc-size 65536 --file tests/web/h1_engine_test.aln --run main
 
 (import result :as res)
+(import http1_checked :as h1c)
 (import web.types :as wt)
 (import web.router :as wr)
 (import web.html :as wh)
@@ -852,6 +853,111 @@
            (not (h1/h1stepres-want-credit spf1))
            (fx= (string-find (h1/h1stepres-tx-out spf1) "HTTP/1.1 200 OK\r\n" 0) 0)))))
 
+;; True iff http1_checked accepts the standalone HTTP/1.1 request wire (flags=3: H1.0 + obs).
+(def- checked-req-ok-p ((wire str)) -> bool
+  (let* (((ub !u8-vec) (u8-vec-copy-str (u8-vec-make (len wire) 0) 0 wire))
+         (flags (fxor (h1c/http1-flag-allow-http10) (h1c/http1-flag-allow-obs-text))))
+    (fx>= (h1c/http1-validate-request ub 0 (len wire) flags 8192 100 65536 1048576) 0)))
+
+;; True iff web-parse-h1-request accepts wire up to its "\r\n\r\n" header terminator.
+(def- h1-req-ok-p ((wire str)) -> bool
+  (let ((hend (string-find wire "\r\n\r\n" 0)))
+    (if (fx< hend 0) nil
+      (match (h1/web-parse-h1-request wire hend) ((res/Ok _) t) ((res/Err _) nil)))))
+
+;; Check one request-target string across web-parse-h1-request, valid-target-split, and
+;; http1_checked: web.h1 must match http1_checked on all bytes except malformed '%' (RFC 3986).
+(def- check-target-diff-one ((label str) (tstr str) (b i64)) -> bool
+  (let* ((wire (cat "GET " tstr " HTTP/1.1\r\nHost: ex.com\r\n\r\n"))
+         (c-ok (checked-req-ok-p wire))
+         (p-ok (h1-req-ok-p wire))
+         (s-ok (fx>= (h1/valid-target-split tstr 0 0 (len tstr)) -1)))
+    (chk (cat label " parse==split b=" (str b)) (eq p-ok s-ok))
+    (chk (cat label " never looser than http1_checked b=" (str b)) (or c-ok (not p-ok)))
+    (if (not (fx= b 37))
+      (chk (cat label " exact parity with http1_checked b=" (str b)) (eq p-ok c-ok))
+      t)))
+
+;; Sweep all 256 byte values across short scalar, 7B SWAR lanes, tail, and query positions.
+(def- sweep-target-bytes ((b i64)) -> bool
+  (if (fx>= b 256) t
+    (let ((ch (bytes-byte b)))
+      (check-target-diff-one "scalar" (cat "/a" ch "b") b)
+      (check-target-diff-one "swar-l0" (cat "/" ch "23456") b)
+      (check-target-diff-one "swar-l6" (cat "/12345" ch) b)
+      (check-target-diff-one "swar-tail" (cat "/123456" ch) b)
+      (check-target-diff-one "query" (cat "/123456?k=" ch "v") b)
+      (check-target-diff-one "after-pct" (cat "/a%20bcdef" ch "x") b)
+      (sweep-target-bytes (fx+ b 1)))))
+
+;; Check invalid byte b at every lane 0..6 of the second 7-byte SWAR word (indices 7..13).
+(def- check-swar-lanes ((b i64) (lane i64)) -> bool
+  (if (fx>= lane 7) t
+    (let* ((pfx (cat "/123456" (sub "abcdef" 0 lane)))
+           (suf (sub "ghijkl" 0 (fx- 6 lane)))
+           (tstr (cat pfx (bytes-byte b) suf)))
+      (check-target-diff-one (cat "swar-lane-" (str lane)) tstr b)
+      (check-swar-lanes b (fx+ lane 1)))))
+
+;; Verify '#' rejection on every SWAR lane/boundary and preservation in headers, cookies,
+;; Location, and %23 targets across both cold parse and warmed hm0 keep-alive fast path.
+(def- test-target-hash-and-checked-diff ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp)))
+  -> bool !try
+  (let* ((opts (test-opts)) (cr0 (h1/default-h1-credit))
+         (_sw (sweep-target-bytes 0))
+         (_l1 (check-swar-lanes 35 0))
+         (_l2 (check-swar-lanes 127 0))
+         (_l3 (check-swar-lanes 161 0))
+         (_l4 (check-swar-lanes 164 0))
+         (_l5 (check-swar-lanes 32 0))
+         (_l6 (chk "swar malformed pct rejected"
+                (and (not (h1-req-ok-p "GET /123456%ghijkl HTTP/1.1\r\nHost: ex.com\r\n\r\n"))
+                     (fx= (h1/valid-target-split "/123456%ghijkl" 0 0 14) -2))))
+         ;; Warm hm0 keep-alive fast path with two valid requests before testing fast-path #.
+         (c0 (h1/web-h1-conn-new 0 60 600 "10.0.1.60" 1000000 opts))
+         (kh "\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (r-warm (cat "GET /kv/1 HTTP/1.1" kh))
+         (s1 (h1/web-h1-conn-step c0 cr0 opts
+               r-warm 0 (len r-warm) nil 1000000 0 handler (full-writer)))
+         (s2 (h1/web-h1-conn-step (h1/h1stepres-conn s1) (h1/h1stepres-credit s1) opts
+               r-warm 0 (len r-warm) nil 1000100 0 handler (full-writer)))
+         ;; Valid %23 in path and query MUST succeed on warmed hm0 keep-alive connection.
+         (r-p23 (cat "GET /kv/1?q=a%23b HTTP/1.1" kh))
+         (s3 (h1/web-h1-conn-step (h1/h1stepres-conn s2) (h1/h1stepres-credit s2) opts
+               r-p23 0 (len r-p23) nil 1000200 0 handler (full-writer)))
+         (_k0 (chk "warmed hm0 accepts %23 in query"
+                (and (fx= (h1/h1stepres-handler-calls s3) 1)
+                     (fx= (string-find (h1/h1stepres-tx-out s3) "HTTP/1.1 200 OK\r\n" 0) 0))))
+         ;; Raw '#' on warmed hm0 keep-alive fast path MUST reject with 400 and close.
+         (r-hb (cat "GET /kv/1234567#frag HTTP/1.1" kh))
+         (s4 (h1/web-h1-conn-step (h1/h1stepres-conn s3) (h1/h1stepres-credit s3) opts
+               r-hb 0 (len r-hb) nil 1000300 0 handler (full-writer)))
+         (_k1 (chk "warmed hm0 rejects '#' in request-target with 400"
+                (and (fx= (h1/h1stepres-handler-calls s4) 0)
+                     (h1/h1stepres-closed s4)
+                     (fx= (string-find (h1/h1stepres-tx-out s4) "HTTP/1.1 400 " 0) 0))))
+         ;; '#' in request headers, cookies, and header names MUST remain valid.
+         (r-hdr (cat "GET /kv/1?tag=%23top HTTP/1.1\r\nHost: ex.com\r\n"
+                     "Cookie: sid=1#2; theme=dark#v3\r\n"
+                     "X-#-Color: #ff00aa1234567890\r\n"
+                     "Referer: https://ex.com/page#sec\r\n\r\n"))
+         (hr-ok (h1/web-parse-h1-request r-hdr (string-find r-hdr "\r\n\r\n" 0)))
+         (_k2 (chk "'#' preserved in request headers, cookies, Referer, and %23 query"
+                (match hr-ok
+                  ((res/Ok hd) (and (equal (h1/h1head-path hd) "/kv/1")
+                                    (equal (h1/h1head-raw-query hd) "tag=%23top")))
+                  ((res/Err _) nil))))
+         ;; '#' in response Location and Set-Cookie headers MUST serialize verbatim.
+         (resp-h (wt/resp-with-header
+                   (wt/resp-with-header (wt/resp-text 302 "moved") "location" "/next?a=1#sec")
+                   "set-cookie" "pref=a#b; Path=/"))
+         (ser-h (h1/web-serialize-h1-response resp-h nil t)))
+    (chk "'#' preserved in Location and Set-Cookie response headers"
+      (match ser-h
+        ((res/Ok w) (and (fx>= (string-find w "location: /next?a=1#sec\r\n" 0) 0)
+                         (fx>= (string-find w "set-cookie: pref=a#b; Path=/\r\n" 0) 0)))
+        ((res/Err _) nil)))))
+
 ;; Run all H1 engine parity, streaming, containment, and 768-slot credit-stress tests.
 (def main () -> str !try
   (let* ((r (make-test-router))
@@ -866,4 +972,5 @@
     (test-tx-budget-and-trickle-cap handler)
     (test-mru-hs-credit-and-linear-rxbuf)
     (test-compaction-release-and-range-bound handler)
+    (test-target-hash-and-checked-diff handler)
     "PASS h1_engine_test"))
