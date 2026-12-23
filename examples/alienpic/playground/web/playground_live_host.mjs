@@ -8,8 +8,10 @@ import { buildTree, pgBuildMultipart, pgCoreCall, pgRunScript } from "./playgrou
 
 const SAFE_ASSET_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PLAYGROUND_POLICY_MASK = 1 | 2 | 4 | 8 | 16 | 32;
-const TD = new TextDecoder("utf-8", { ignoreBOM: true });
+const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { ignoreBOM: true });
 const asText = (p) => (p instanceof Uint8Array ? TD.decode(p) : String(p ?? ""));
+/** Clamp s to <= n UTF-8 bytes on a code point boundary (TextEncoder.encodeInto never splits a character). */
+const clampUtf8 = (s, n, b = new Uint8Array(n)) => TD.decode(b.subarray(0, TE.encodeInto(String(s), b).written));
 
 /** Pack one AlienDB post into AM_EV_NATIVE_EVENT format via Pure-Alien pg_live_core.aln. */
 export function packFeedItemEvent(post) { return pgCoreCall("pack_feed_event", { post: post || {} }).event; }
@@ -126,8 +128,8 @@ function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady,
         const b64 = currentDataUrl.includes(",") ? currentDataUrl.split(",")[1] : "";
         const mp = buildMultipartBody({ world: worldSel.value, caption: capIn.value.trim() || "AlienPic live upload", photoBytes: b64 ? base64ToBytes(b64) : null });
         const r = await engine.request({ method: "POST", path: "/api/posts", contentType: mp.contentType, bodyBytes: mp.bodyBytes, callerDomain: "alienpic-ui" });
-        if (r.status === 201) { const j = JSON.parse(r.body); msg.textContent = `Committed post #${j.id} at AlienDB tx=#${j.tx_id}!`; ctx.emitEvent(5000000, j.id, j.tx_id, `Uploaded #${j.id} (tx=#${j.tx_id})`); }
-        else msg.textContent = `Upload failed (${r.status}): ${r.body}`;
+        const u = pgCoreCall("live_upload_reply", { status: r.status, body: r.body }); // a malformed 201 fails closed
+        msg.textContent = u.text; if (Array.isArray(u.ev)) ctx.emitEvent(...u.ev);
       }, { signal: ctx.signal });
       return { el: root, updateConfig() {}, setFrame: setBox(root), destroy() { const d = st.uploadComposerApi; st.uploadComposerApi = null; onPrefillUpload?.(null, d); root.replaceChildren(); } };
     },
@@ -158,12 +160,10 @@ function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
         },
         parse: () => (data = JSON.parse(r.body)),
         rank: async () => {
-          try {
+          try { // the ranker reply shape (denied / posts / scores) is checked in the Pure-Alien flow
             const ranked = await onRankFeed(data.posts || [], data, callerDomain, rankMode);
-            if (ranked?.denied) return { denied: true, error: ranked.error };
-            if (!ranked || !Array.isArray(ranked.posts)) return {};
-            validate = typeof ranked.validateCommit === "function" ? ranked.validateCommit : null;
-            return { posts: ranked.posts, scores: ranked.scores ?? null, hasVal: Boolean(validate) };
+            validate = typeof ranked?.validateCommit === "function" ? ranked.validateCommit : null;
+            return { ...ranked, hasVal: Boolean(validate) };
           } catch { return {}; }
         },
         validate: () => validate(), dbChk: () => onCheckDbRead?.(callerDomain), pre: () => beforeCommit?.(),
@@ -228,8 +228,8 @@ export function createLiveAlienPicHost({
             feed: (q) => pushFeedToVm(q ?? st.lastFeedQuery), complete,
             req: (method, path, query) => engine.request({ method, path, query, callerDomain: "alienpic-ui" }),
           });
-          if (r.ok === false) complete(-1, String(r.error || "effect failed").slice(0, 120));
-        } catch (e) { complete(-1, String(e?.message || e).slice(0, 120)); }
+          if (r.ok === false) complete(-1, clampUtf8(r.error || "effect failed", 120));
+        } catch (e) { complete(-1, clampUtf8(e?.message || e, 120)); }
       },
     },
   });

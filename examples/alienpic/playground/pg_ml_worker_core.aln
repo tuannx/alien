@@ -1,12 +1,17 @@
-;;; examples/alienpic/playground/pg_ml_worker_core.aln -- Pure-Alien Alien-ML Web Worker state machine.
-;;; Owns the worker's active/staged ALNM1 checkpoint state, OS boot / worker / model generation fencing,
-;;; optimizer-state threading, and the 2-phase staged-checkpoint protocol. The JS worker only loads
-;;; alienpic_ml.wasm, holds transferred bytes, and executes each requested ML Wasm call.
+;;; examples/alienpic/playground/pg_ml_worker_core.aln -- Pure-Alien Web Worker state machines.
+;;; mlw-step owns the Alien-ML worker's active/staged ALNM1 checkpoint state, OS boot / worker / model generation
+;;; fencing, optimizer-state threading, linear-IPC staging admission, and the 2-phase staged-checkpoint protocol.
+;;; llmw-step owns the Mini-GPT worker's message routing, prompt framing and clamps, strict tool-call parsing, and
+;;; replies; whw-step owns the AlienDW worker's 3-tuple fencing state, staging decisions, catalog stripe allowlist,
+;;; and Wasm call plans. The JS workers only load their Wasm, hold transferred bytes / large base64 payloads, and
+;;; execute each requested (allowlisted) Wasm call.
 
 (module pg_ml_worker_core
-  (export mlw-step)
+  (export mlw-step llmw-step whw-step)
   (import sjson :as j)
   (import pg_step_kit :as sk)
+  (import pg_os_core :as osc)
+  (import str :as s)
 
   ;; Request ML Wasm export fn with base64 input b64 (decoded to bytes by the host) and resume at pc.
   (def- call-b64 ((fn str) (b64 str) (pc i64) (r any)) -> (map str any)
@@ -81,17 +86,23 @@
   (def- packed-p ((r any)) -> bool
     (and (mapp r) (j/jget-bool r "ok" nil) (fx> (len (j/jget-str r "pack_b64" "")) 0)))
 
-  ;; INIT: adopt boot/worker generation, optionally validate and activate the initial pack.
+  ;; Adopt msg's boot/worker generation, drop staging, and mark the worker not ready (until its INIT succeeds).
+  (def- init-state ((st0 (map str any)) (msg (map str any))) -> (map str any)
+    (let ((boot (get-or msg "bootId" nil))
+          (gen (get-or msg "workerGen" nil)))
+      (put (put (put (clear-staged st0) "bootId" (if (and (fixnump boot) (not (fx= boot 0))) boot 1))
+                "workerGen" (if (fixnump gen) gen 0))
+           "ready" (j/json-false))))
+
+  ;; INIT: adopt boot/worker generation, optionally validate and activate the initial pack (ready once it passes).
   (def- on-init ((st0 (map str any)) (msg (map str any)) (pc i64) (res any)) -> (map str any)
-    (let* ((boot (get-or msg "bootId" nil))
-           (gen (get-or msg "workerGen" nil))
-           (st (put (put (clear-staged st0) "bootId" (if (and (fixnump boot) (not (fx= boot 0))) boot 1))
-                    "workerGen" (if (fixnump gen) gen 0)))
+    (let* ((st (init-state st0 msg))
+           (ok (put st "ready" (j/json-true)))
            (pack (sk/vs msg "packB64")))
       (cond
-        ((fx= (len pack) 0) (done st (sk/ok-map)))
+        ((fx= (len pack) 0) (done ok (sk/ok-map)))
         ((fx= pc 0) (call-b64 "ml_validate_pack" pack 1 nil))
-        ((sk/r-ok res) (done (commit-active st pack "" 0) (sk/ok-map)))
+        ((sk/r-ok res) (done (commit-active ok pack "" 0) (sk/ok-map)))
         (t (fail st (sk/r-err res "Invalid initial ALNM1 pack") nil)))))
 
   ;; IPC_RELEASE / SET_PACK / BOOTSTRAP_PRETRAINED: validate raw transferred pack bytes, optionally activate.
@@ -216,7 +227,22 @@
         (ev (done st (data-reply res (if staged (sk/vi st "sGen") (sk/vi st "modelGen")))))
         (t (done st (data-reply res -1))))))
 
-  ;; Advance one worker message: {S, msg, raw?, now, k?, res?} -> {ok, call, k} | {ok, S, reply}.
+  ;; Refuse a message without a state change: {ok: false, error: e, ms: 0}, tagged with xid when non-empty.
+  (def- refuse ((st (map str any)) (xid str) (e str)) -> (map str any)
+    (let ((r (put (sk/err-map e) "ms" 0)))
+      (done st (if (fx= (len xid) 0) r (put r "xid" xid)))))
+
+  ;; STAGE_TRANSFER: admit n transferred bytes under xid (ready worker, non-empty xid and payload) so the host stages
+  ;; them with the normalized staged info {op} for a later IPC_RELEASE; any refusal leaves nothing staged.
+  (def- on-stage ((st (map str any)) (xid str) (n i64) (op str)) -> (map str any)
+    (cond
+      ((not (j/jget-bool st "ready" nil)) (refuse st xid "ML worker not initialized"))
+      ((fx= (len xid) 0) (refuse st xid "Missing transfer xid"))
+      ((fx<= n 0) (refuse st xid "Empty or detached transfer buffer"))
+      (t (put (done st (put (sk/ok1 "xid" xid) "byteLength" n)) "stage" (put (map) "op" op)))))
+
+  ;; Advance one worker message: {S, msg, raw?, n?, now, k?, res?} -> {ok, call, k} | {ok, S, reply, stage?}; an INIT
+  ;; with begin=true (host-internal, never a message type) only adopts the new boot / generation before Wasm loads.
   (def mlw-step ((req (map str any))) -> (map str any)
     (let* ((st (j/jget-map req "S" (map)))
            (msg (j/jget-map req "msg" (map)))
@@ -226,10 +252,12 @@
            (res (get-or req "res" nil))
            (type (sk/vs msg "type")))
       (cond
+        ((and (equal type "INIT") (j/jget-bool req "begin" nil)) (done (init-state st msg) (sk/ok-map)))
         ((equal type "INIT") (on-init st msg pc res))
-        ((equal type "INIT_BEGIN") (on-init st (put msg "packB64" "") 0 nil))
         ((or (equal type "IPC_RELEASE") (equal type "SET_PACK") (equal type "BOOTSTRAP_PRETRAINED"))
          (on-pack st msg (get-or req "raw" nil) (j/jget-str req "xop" "") pc res))
+        ((equal type "STAGE_TRANSFER") (on-stage st (sk/vs msg "xid") (j/jget-int req "n" 0) (sk/vs msg "op")))
+        ((equal type "IPC_DISCARD") (done st (sk/ok1 "xid" (sk/vs msg "xid"))))
         ((equal type "GET_PACK") (done st (sk/ok1 "pack_b64" (j/jget-str st "aPack" ""))))
         ((and (equal type "CHECK_CONFIG") (fx= pc 0)) (call-text "ml_check_config" (sk/vs msg "modelSrc") 65536 1))
         ((equal type "CHECK_CONFIG") (done st (data-reply res -1)))
@@ -238,4 +266,158 @@
         ((equal type "INIT_PACK") (on-init-pack st msg pc res r))
         ((equal type "TRAIN_STEP") (on-train st msg pc res r))
         ((or (equal type "EVAL_SPLIT") (equal type "SCORE_ONLINE")) (on-read st msg pc res (j/jget-int req "now" 0)))
-        (t (fail st (cat "Unknown ML message: " type) t))))))
+        (t (fail st (cat "Unknown ML message: " type) t)))))
+
+  ;; ---- Mini-GPT LLM worker (llmw-step) ----
+
+  ;; Request one LLM Wasm call fn (JSON request req, or the host-held ALNM1 pack bytes when req is nil).
+  (def- llm-call ((fn str) (req any) (cap i64)) -> (map str any)
+    (let ((c (put (put (map) "fn" fn) "cap" cap)))
+      (put (sk/ok1 "call" (if (null req) c (put c "req" req))) "k" (map))))
+
+  ;; Finish an LLM worker message with reply fields r.
+  (def- llm-done ((r (map str any))) -> (map str any) (sk/ok1 "reply" r))
+
+  ;; GENERATE request: trimmed prompt clamped to 200 UTF-8 bytes in the "U: ...\nA: " frame, 1..48 new tokens.
+  (def- gen-req ((msg (map str any))) -> (map str any)
+    (let* ((p0 (osc/clamp-utf8 (s/trim (let ((p (or-d msg "prompt" ""))) (if (stringp p) p (j/encode p)))) 200))
+           (mx (sk/as-i64 (or-d msg "maxNewTokens" 32) 32))
+           (t0 (get-or msg "temperature" nil)))
+      (put (put (put (put (put (map) "prompt" (if (s/starts-with p0 "U: ") p0 (cat "U: " p0 "\nA: ")))
+                          "max_new_tokens" (sk/clamp-i mx 1 48))
+                     "temperature" (if (or (null t0) (j/json-null-p t0)) 0.0 t0))
+                "seed" (or-d msg "seed" 7))
+           "json_grammar" (j/json-bool (truthy (get-or msg "jsonGrammar" nil))))))
+
+  ;; Strict tool call parsed from completed generation text: a JSON object with a string "tool", else null.
+  (def- gen-tool ((res (map str any))) -> any
+    (let ((d (j/decode (s/trim (j/jget-str res "text" "")))))
+      (if (and (equal (j/jget-str res "status" "") "complete") (eq (car d) 'ok) (mapp (cdr d))
+               (stringp (get-or (cdr d) "tool" nil)))
+        (cdr d)
+        (j/json-null))))
+
+  ;; GENERATE reply for llm_generate result res measured at ms (tok_per_sec over the whole call).
+  (def- gen-reply ((msg (map str any)) (res any) (ms f64)) -> (map str any)
+    (let ((base (put (put (map) "llmGenId" (sk/to-i32 (sk/as-i64 (get-or msg "llmGenId" nil) 0))) "ms" ms)))
+      (if (not (sk/r-ok res))
+        (llm-done (put (put (put base "ok" (j/json-false)) "status" "error")
+                       "error" (sk/r-err res "generation failed")))
+        (let* ((r res)
+               (gt (or-d r "gen_tokens" 0))
+               (g (cond ((fixnump gt) (f64 gt)) ((f64p gt) gt) (t 0.0))))
+          (llm-done (put (put (put (put (put (put (put base "ok" (j/json-true)) "status" (or-d r "status" "truncated"))
+                                             "text" (or-d r "text" "")) "parsedTool" (gen-tool r))
+                                   "prompt_tokens" (or-d r "prompt_tokens" 0)) "gen_tokens" gt)
+                         "tok_per_sec" (if (f64> ms 0.0) (f64/ g (f64/ ms 1000.0)) 0.0)))))))
+
+  ;; Advance one LLM worker message: {msg, meta, k?, res?, ms?} -> {ok, call, k} | {ok, reply, adopt?}.
+  (def llmw-step ((req (map str any))) -> (map str any)
+    (let* ((msg (j/jget-map req "msg" (map)))
+           (type (sk/vs msg "type"))
+           (k (has req "k"))
+           (res (get-or req "res" nil)))
+      (cond
+        ((equal type "INIT")
+         (cond
+           ((not (j/jget-bool msg "hasPack" nil)) (llm-done (sk/ok1 "data" (get-or req "meta" (j/json-null)))))
+           ((not k) (llm-call "llm_validate_pack" nil 65536))
+           ((sk/r-ok res) (put (llm-done (sk/ok1 "data" res)) "adopt" (j/json-true)))
+           (t (llm-done (sk/err-map (sk/r-err res "Invalid LLM ALNM1 pack"))))))
+        ((equal type "GENERATE")
+         (if k (gen-reply msg res (j/jget-f64 req "ms" 0.0)) (llm-call "llm_generate" (gen-req msg) 131072)))
+        ((equal type "EVAL_LOGITS")
+         (if k
+           (llm-done (data-reply res -1))
+           (llm-call "llm_eval_logits" (put (map) "token_ids" (or-d msg "tokenIds" (vec 85 58 32 115 104 111 119)))
+                     262144)))
+        (t (llm-done (put (sk/err-map (cat "Unknown LLM message: " type)) "ms" 0))))))
+
+  ;; ---- AlienDW worker (whw-step) ----
+
+  ;; The five AlienDW catalog stripe fields (the host keeps the base64 stripes; Pure Alien names them).
+  (def- wh-fields () -> (vec any)
+    (vec "users_dim_b64" "account_events_b64" "engagement_events_b64" "account_delta_b64" "engagement_delta_b64"))
+
+  ;; True iff f is one of the five catalog stripe fields (O(1): a fixed 5-entry scan).
+  (def- wh-field-p ((f str) (i i64)) -> bool
+    (and (fx< i 5) (or (equal f (str (at (wh-fields) i))) (wh-field-p f (fx+ i 1)))))
+
+  ;; JS `Number(x || 0)` for a fence value (non-numbers count as 0).
+  (def- num0 ((x any)) -> any (if (and (or (fixnump x) (f64p x)) (truthy x)) x 0))
+
+  ;; Plan one allowlisted AlienDW Wasm call [fn, src, cat, args, cap, field] (input: "bytes" / "staged" raw bytes,
+  ;; "msg" / "table" candidate catalog with stripe field, else JSON of catalog fields cat merged with args).
+  (def- wh-call ((st (map str any)) (rep (map str any)) (plan (vec any))) -> (map str any)
+    (put (done st rep) "call" plan))
+
+  ;; Plan a JSON-input AlienDW query call fn over catalog fields cat merged with args.
+  (def- wh-q ((st (map str any)) (fn str) (cat (vec any)) (args (map str any)) (cap i64)) -> (map str any)
+    (wh-call st (map) (vec fn "" cat args cap "")))
+
+  ;; Check candidate catalog src (stripe field for "table") with wh_summary_fast; the host adopts it with the
+  ;; next epoch ep / revision rev only when the summary passes.
+  (def- wh-adopt ((st (map str any)) (rep (map str any)) (src str) (field str) (ep any) (rev any)) -> (map str any)
+    (put (put (wh-call st rep (vec "wh_summary_fast" src (wh-fields) (map) 524288 field))
+              "adopt" (put (put (map) "resetEpoch" (num0 ep)) "catalogRev" (num0 rev)))
+         "dflt" "LOAD_CATALOG rejected"))
+
+  ;; Fence value key: the staged meta's non-null key, else the worker's current one (JS `meta?.key ?? cur`).
+  (def- meta-or ((meta (map str any)) (st (map str any)) (key str)) -> any
+    (if (given-p meta key) (get meta key) (get-or st key 0)))
+
+  ;; IPC_RELEASE: consume staged transfer sg (validate an import, or check + adopt one catalog stripe).
+  (def- wh-release ((st (map str any)) (xid str) (sg any)) -> (map str any)
+    (let* ((op (if (mapp sg) (j/jget-str sg "op" "") ""))
+           (meta (if (mapp sg) (j/jget-map sg "meta" (map)) (map)))
+           (fv (get-or meta "field" nil))
+           (field (if (stringp fv) fv "")))
+      (put (cond
+             ((not (mapp sg)) (refuse st xid (cat "Unknown staged transfer " xid)))
+             ((equal op "VALIDATE_IMPORT")
+              (wh-call st (put (map) "xid" xid) (vec "wh_validate_import" "staged" (vec) (map) 65536 "")))
+             ((not (or (equal op "STAGE_TABLE") (equal op "BOOTSTRAP_STARTER_TABLE")))
+              (refuse st xid (cat "Unsupported staged op " op)))
+             ((not (wh-field-p field 0)) (refuse st xid (cat "Invalid catalog field " field)))
+             (t (wh-adopt st (put (map) "xid" xid) "table" field (meta-or meta st "resetEpoch")
+                          (meta-or meta st "catalogRev"))))
+           "drop" (j/json-true))))
+
+  ;; INIT fences adopted from msg (JS `Number(msg.x || 0)` for workerGen, resetEpoch, catalogRev).
+  (def- wh-fences ((msg (map str any))) -> (map str any)
+    (put (put (put (map) "workerGen" (num0 (get-or msg "workerGen" nil)))
+              "resetEpoch" (num0 (get-or msg "resetEpoch" nil)))
+         "catalogRev" (num0 (get-or msg "catalogRev" nil))))
+
+  ;; ENCODE_DELTA request: rows (default []) plus table when given (JS `{ table: msg.table, rows: msg.rows || [] }`).
+  (def- wh-delta-args ((msg (map str any))) -> (map str any)
+    (let ((a (put (map) "rows" (or-d msg "rows" (vec)))))
+      (if (has msg "table") (put a "table" (get msg "table")) a)))
+
+  ;; Advance one AlienDW worker message: {S, msg, staged} -> {ok, S, reply, init?, stage?, drop?, call?, adopt?}
+  ;; (stage carries the normalized staged-transfer info {op, meta} the host keeps beside the bytes).
+  (def whw-step ((req (map str any))) -> (map str any)
+    (let* ((st (j/jget-map req "S" (map)))
+           (msg (j/jget-map req "msg" (map)))
+           (type (sk/vs msg "type"))
+           (xid (sk/vs msg "xid"))
+           (aql (get-or msg "aql" nil)))
+      (cond
+        ((equal type "INIT") (put (done (wh-fences msg) (sk/ok-map)) "init" (j/json-true)))
+        ((and (equal type "STAGE_TRANSFER") (fx= (len xid) 0)) (refuse st "" "Missing transfer xid"))
+        ((equal type "STAGE_TRANSFER")
+         (put (done st (put (sk/ok1 "xid" xid) "byteLength" (sk/vi msg "n")))
+              "stage" (put (put (map) "op" (sk/vs msg "op")) "meta" (j/jget-map msg "meta" (map)))))
+        ((equal type "IPC_DISCARD") (put (done st (sk/ok1 "xid" xid)) "drop" (j/json-true)))
+        ((equal type "IPC_RELEASE") (wh-release st xid (get-or req "staged" nil)))
+        ((or (equal type "LOAD_CATALOG") (equal type "BOOTSTRAP_STARTER"))
+         (wh-adopt st (map) "msg" "" (get-or msg "resetEpoch" nil) (get-or msg "catalogRev" nil)))
+        ((equal type "VALIDATE_IMPORT") (wh-call st (map) (vec "wh_validate_import" "bytes" (vec) (map) 65536 "")))
+        ((equal type "QUERY_AQL")
+         (wh-q st "wh_query_aql" (wh-fields) (put (map) "aql" (if (stringp aql) aql "")) 524288))
+        ((equal type "SUMMARY_FAST") (wh-q st "wh_summary_fast" (wh-fields) (map) 65536))
+        ((equal type "EXTRACT_ML_SPLIT")
+         (wh-q st "wh_extract_ml_split" (vec "engagement_events_b64" "engagement_delta_b64")
+               (put (put (map) "max_train" (or-d msg "maxTrain" 240)) "max_val" (or-d msg "maxVal" 140)) 524288))
+        ((equal type "ENCODE_DELTA") (wh-q st "wh_encode_delta" (vec) (wh-delta-args msg) 262144))
+        (t (refuse st "" (cat "Unknown WH message: " type)))))))

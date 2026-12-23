@@ -459,10 +459,7 @@ export function createEditorAndTabs(ctx) {
     const next = ctx.applyChain.then(async () => {
       if (ctx.tabRev[tab] !== scheduledRev) return;
       ctx.diagSnap = mapSnap;
-      const tm = pgCoreCall("app_tab_meta", { tab, framedReadOnly: framed });
-      if (tm.roBlocked) { ui.setStatus("err", "Framed read-only preview: code edits and live reloads are disabled inside an iframe."); return; }
-      ctx.files[tab] = source;
-      if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien pg_app_script "apply_tab"
+      if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien framed lockout, then save + "apply_tab"
         status: (k, m, x) => ui.setStatus(k, m, x ?? undefined), insp: switchInsp,
         push: () => ctx.host?.pushFeedToVm?.(), ui: () => applyUiSource(source, mapSnap),
         vfs: (p) => (p ? ctx.osHost.vfsWrite("workbench", p, source) : { ok: true }), // "": framed / no path
@@ -472,12 +469,13 @@ export function createEditorAndTabs(ctx) {
         aql: () => ctx.engine.request({ method: "POST", path: "/api/aql", // reply parsed in Pure Alien
           body: JSON.stringify({ aql: source.trim() }) }),
         wh: () => settle(async () => ({ res: await ctx.whClient.queryAql(source.trim()) })), // table step renders it
-        gate: (k, l) => ctx.osHost.checkMlRead(l),
+        gate: (k, l) => ctx.osHost.checkMlRead(l), save: () => { ctx.files[tab] = source; },
         mlCheck: () => ctx.mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source }),
         log: (t) => { $("pg-ml-log").textContent = t; },
       }, () => ({ whReady: ctx.whReady, mlReady: Boolean(ctx.mlReady && ctx.mlRpc),
         rank: ctx.mlRankMode }))).scriptFailed) {
-        ui.setStatus("err", `${tm.label} apply failed (fail-closed Pure-Alien flow error).`);
+        const { label } = pgCoreCall("app_tab_meta", { tab }); // the tab's file label (ui.aln, backend.aln, ...)
+        ui.setStatus("err", `${label} apply failed (fail-closed Pure-Alien flow error).`);
       }
     });
     ctx.applyChain = next.catch(() => {}); return next;

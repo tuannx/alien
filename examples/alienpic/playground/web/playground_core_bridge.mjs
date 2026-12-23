@@ -49,7 +49,7 @@ export function pgCoreCall(op, params = {}, initCap = 65536) {
  *  {k, res, live} with each yielded host step's result. Every response must be exactly one of a well-formed step
  *  {ok, step: [name, ...args], k} or a terminal {ok, done, result: object}; anything else fails closed with
  *  {ok: false, scriptFailed: true, error}. */
-const plain = (o) => Boolean(o) && typeof o === "object" && !Array.isArray(o);
+export const plain = (o) => Boolean(o) && typeof o === "object" && !Array.isArray(o);
 const isStep = (s) => s?.ok === true && Array.isArray(s.step) && s.step.length > 0 && typeof s.step[0] === "string"
   && plain(s.k) && s.done === undefined && s.result === undefined;
 const isDone = (s) => s?.ok === true && s.done === true && s.step === undefined && s.k === undefined && plain(s.result);

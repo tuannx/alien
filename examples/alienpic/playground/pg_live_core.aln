@@ -7,17 +7,12 @@
           parse-effect4-cmd build-feed-sync-events
           live-nebula-spec live-world-card-model
           live-sync-status-model live-icon-svg-path live-icon-tree live-upload-worlds live-view-tree
-          live-comment-trees svg-spec-tree)
+          live-comment-trees svg-spec-tree live-upload-reply)
   (import sjson :as j)
   (import pg_step_kit :as sk)
   (import str :as s)
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
-
-  ;; Simulate JS 32-bit signed bitwise truncation (v | 0).
-  (def- to-i32 ((v i64)) -> i64
-    (let ((u (fxand v 4294967295)))
-      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
   ;; Keep only [A-Za-z0-9_-] ASCII bytes for safe photo asset IDs.
   (def- clean-photo-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -59,15 +54,15 @@
            (caption (osc/clamp-utf8 (clean-caption-lp raw-cap 0 (len raw-cap) (strbuf-new (len raw-cap))) 3500))
            (plen (len photo))
            (alen (len author))
-           (w32 (to-i32 (j/jget-int post "world_idx" 0)))
+           (w32 (sk/to-i32 (j/jget-int post "world_idx" 0)))
            (w (fxmod (if (fx< w32 0) (fx- 0 w32) w32) 6))
            (sv (let ((v (get-or post "saved" nil)))
                  (if (or (eq v '__sjson_true) (and (integerp v) (not (= (int v) 0)))) 1 0)))
-           (cmts (sk/clamp-i (to-i32 (j/jget-int post "comments" 0)) 0 63))
-           (pid (sk/clamp-i (to-i32 (j/jget-int post "id" 0)) 0 2097151))
+           (cmts (sk/clamp-i (sk/to-i32 (j/jget-int post "comments" 0)) 0 63))
+           (pid (sk/clamp-i (sk/to-i32 (j/jget-int post "id" 0)) 0 2097151))
            (a0 (fx+ 2000000 (fx+ (fx* plen 1000) alen)))
            (a1 (fx+ (fx* pid 1024) (fx+ (fx* cmts 16) (fx+ (fx* sv 8) w))))
-           (a2 (sk/clamp-i (to-i32 (j/jget-int post "likes" 0)) -2147483648 2147483647)))
+           (a2 (sk/clamp-i (sk/to-i32 (j/jget-int post "likes" 0)) -2147483648 2147483647)))
       (put (put (put (put (map) "a0" a0) "a1" a1) "a2" a2) "str" (cat photo author caption))))
 
   ;; Pick the first candidate boundary not occurring in world, caption, or photo-bytes.
@@ -250,16 +245,16 @@
              (cnt1 (fx+ cnt 1)))
         (if (and has-sc (has scores pid-k))
           (feed-ev-loop posts (fx+ i 1) n scores has-sc
-            (cons (vec 6000000 i (to-i32 (j/jget-int scores pid-k 0)) "") acc1)
+            (cons (vec 6000000 i (sk/to-i32 (j/jget-int scores pid-k 0)) "") acc1)
             (fx+ cnt1 1))
           (feed-ev-loop posts (fx+ i 1) n scores has-sc acc1 cnt1)))))
 
   ;; Build complete VM sync event sequence (header, packed posts, optional ML scores, footer).
   (def build-feed-sync-events ((posts (vec any)) (total i64) (tx-id i64) (scores (map str any)) (has-sc bool)) -> (map str any)
-    (let* ((hdr (vec 1000000 (to-i32 total) (to-i32 tx-id) ""))
+    (let* ((hdr (vec 1000000 (sk/to-i32 total) (sk/to-i32 tx-id) ""))
            (mid (feed-ev-loop posts 0 (len posts) scores has-sc (list hdr) 1))
            (lbl (cat (if has-sc "ML Ranked " "Synced ") (str (len posts)) " posts (tx=#" (str tx-id) ")"))
-           (ftr (vec 3000000 (len posts) (to-i32 tx-id) lbl))
+           (ftr (vec 3000000 (len posts) (sk/to-i32 tx-id) lbl))
            (all (cons ftr (car mid)))
            (cnt (fx+ (cdr mid) 1)))
       (sk/ok1 "events" (sk/rev-vec all cnt))))
@@ -291,7 +286,7 @@
            (mid (star-ops-lp stars 0 (cons (vec "fillStyle" "rgba(255,255,255,0.85)") nil)))
            (sky (list (vec "fillRect" 0 0 480 360)
                       (vec "gradient" (vec 0 (at stops 0)) (vec 0.55 (at stops 1)) (vec 1 (at stops 2))))))
-      (sk/list-vec (reverse (append (append head mid) sky)))))
+      (sk/list-vec (sk/rev-onto sky (sk/rev-onto mid (sk/rev-onto head nil))))))
 
   ;; Build the stroked 24x24 SVG icon view tree (svg > path) for icon name (tree omitted when unknown), plus raw path d.
   (def live-icon-tree ((name str)) -> (map str any)
@@ -453,4 +448,17 @@
              (attrs (j/jget-map spec "attrs" (map)))
              (kids (svg-kids-lp elems 0 (vec-make (len elems) nil))))
         (put spec "tree" (put (put (vt/tnode "svg" (j/jget-str attrs "class" "") nil kids) "ns" "http://www.w3.org/2000/svg")
-                              "attrs" (del attrs "class")))))))
+                              "attrs" (del attrs "class"))))))
+
+  ;; Upload composer status for a POST /api/posts reply: a 201 must carry integer id and tx_id (then the VM sync event
+  ;; [5000000, id, tx, label] is emitted); any other or malformed reply reports a failure (never a host throw).
+  (def live-upload-reply ((status i64) (body str)) -> (map str any)
+    (let* ((d (j/decode body))
+           (m (if (and (eq (car d) 'ok) (mapp (cdr d))) (cdr d) (map)))
+           (id (get-or m "id" nil))
+           (tx (get-or m "tx_id" nil)))
+      (if (and (fx= status 201) (fixnump id) (fixnump tx))
+        (put (sk/ok1 "text" (cat "Committed post #" (str id) " at AlienDB tx=#" (str tx) "!"))
+             "ev" (vec 5000000 id tx (cat "Uploaded #" (str id) " (tx=#" (str tx) ")")))
+        (sk/ok1 "text" (cat (if (fx= status 201) "Upload reply malformed (" "Upload failed (") (str status) "): "
+                            body))))))

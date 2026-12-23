@@ -1,37 +1,29 @@
 // examples/alienpic/playground/web/playground_llm_worker.mjs
-// Thin unloadable ES-module Web Worker hosting alienpic_llm.wasm (KV-cached Mini-GPT).
+// Thin unloadable ES-module Web Worker hosting alienpic_llm.wasm (KV-cached Mini-GPT); routing, prompt framing,
+// clamps, strict tool-call parsing & replies run in the Pure-Alien llmw_step (pg_ml_worker_core.aln).
 
 import { attachWorkerLoop, initWorkerWasmCaller, rawTransferBytes } from "./playground_wasm_rt.mjs";
+import { pgCoreCall, plain } from "./playground_core_bridge.mjs";
 
-const TE = new TextEncoder();
+const TE = new TextEncoder(), LLM_EXPORTS = new Set(["llm_validate_pack", "llm_generate", "llm_eval_logits"]);
 let wasmCaller = null, packB64 = "", packMeta = null;
 const callWasm = (fn, bytes, initCap = 262144) => { if (!wasmCaller) throw new Error("LLM Wasm not initialized"); return wasmCaller.callJson(fn, bytes, { initCap }); };
 
 attachWorkerLoop(async (msg) => {
-  const t0 = performance.now(), { id, type } = msg;
+  const t0 = performance.now(), { id, type, packBytes, packB64: pk, wasmBytes: _b, wasmModule: _m, ...m } = msg;
   if (type === "INIT") {
     wasmCaller = await initWorkerWasmCaller(msg, "./alienpic_llm.wasm", { maxLinearBytes: 64 << 20, largePayloadThreshold: 48 << 20, label: "llm" });
-    if (msg.packBytes) {
-      const v = callWasm("llm_validate_pack", rawTransferBytes({ bytes: msg.packBytes }), 65536);
-      if (!v.ok) return { id, type, ok: false, error: v.error || "Invalid LLM ALNM1 pack", ms: performance.now() - t0 };
-      packMeta = v; packB64 = msg.packB64;
-    }
-    return { id, type, ok: true, data: packMeta, ms: performance.now() - t0 };
   }
-  if (type === "GENERATE") {
-    const llmGenId = msg.llmGenId | 0, rawPrompt = String(msg.prompt || "").trim().slice(0, 200);
-    const req = { pack_b64: msg.packB64 || packB64, prompt: rawPrompt.startsWith("U: ") ? rawPrompt : `U: ${rawPrompt}\nA: `, max_new_tokens: Math.min(48, Math.max(1, msg.maxNewTokens || 32)), temperature: msg.temperature ?? 0.0, seed: msg.seed || 7, json_grammar: !!msg.jsonGrammar };
-    const res = callWasm("llm_generate", TE.encode(JSON.stringify(req)), 131072), dt = performance.now() - t0;
-    if (!res.ok) return { id, type, llmGenId, ok: false, status: "error", error: res.error || "generation failed", ms: dt };
-    let parsedTool = null;
-    if (res.status === "complete") {
-      try { const obj = JSON.parse(String(res.text || "").trim()); if (obj && typeof obj === "object" && !Array.isArray(obj) && typeof obj.tool === "string") parsedTool = obj; } catch {}
-    }
-    return { id, type, llmGenId, ok: true, status: res.status || "truncated", text: res.text || "", parsedTool, prompt_tokens: res.prompt_tokens || 0, gen_tokens: res.gen_tokens || 0, tok_per_sec: dt > 0 ? (res.gen_tokens || 0) / (dt / 1000) : 0, ms: dt };
+  const base = { msg: { ...m, type, hasPack: Boolean(packBytes) }, meta: packMeta };
+  let s = pgCoreCall("llmw_step", base);
+  if (s?.call !== undefined) { // exactly one allowlisted LLM Wasm call; the (large) ALNM1 pack never enters Alien
+    const { fn, req, cap } = plain(s.call) && LLM_EXPORTS.has(s.call.fn) && plain(s.k) ? s.call : {};
+    if (!fn) throw new Error("llmw_step: unexpected LLM Wasm call (fail-closed)");
+    const input = req ? TE.encode(JSON.stringify({ ...req, pack_b64: pk || packB64 }))
+      : rawTransferBytes({ bytes: packBytes });
+    s = pgCoreCall("llmw_step", { ...base, k: s.k, res: callWasm(fn, input, cap), ms: performance.now() - t0 });
   }
-  if (type === "EVAL_LOGITS") {
-    const res = callWasm("llm_eval_logits", TE.encode(JSON.stringify({ pack_b64: msg.packB64 || packB64, token_ids: msg.tokenIds || [85, 58, 32, 115, 104, 111, 119] })), 262144);
-    return { id, type, ok: !!res.ok, data: res, error: res.error || "", ms: performance.now() - t0 };
-  }
-  return { id, type, ok: false, error: `Unknown LLM message: ${type}`, ms: 0 };
+  if (s?.ok !== true || s.call !== undefined || !plain(s.reply)) throw new Error(s?.error || "llmw_step: bad reply");
+  if (s.adopt === true) { packMeta = s.reply.data; packB64 = pk; }
+  return { id, type, ms: performance.now() - t0, ...s.reply };
 }, (m) => ({ llmGenId: m.llmGenId | 0, status: "error" }));
