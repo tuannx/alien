@@ -27,6 +27,8 @@
 ;;;      -O2); a loop whose back edge passes the constant its header dispatches on keeps that edge on the header
 ;;;      (`--emit-air-l -O2`); two chains of 75 joins after a dispatched join agree across x86-64 -O1, -O2 with
 ;;;      `--verify-ir`, AArch64 -O2 and wasm32-wasi -O2.
+;;;   8. Return-spec worklist Big-O: an -O2 compile of a 2000-hop tail-call forwarder chain
+;;;      costs <= 6x the 500-hop one (perf instructions:u, wall-clock fallback); it prints 301.
 ;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [EVAL=...] \
 ;;;   ./tests/compiler/p11_ipa_ret_sroa_test.aln [work-dir]
 
@@ -734,6 +736,71 @@
                 (check-mode "chain75: wasm32-wasi -O2 (node)"
                             (if (fx= (at w 0) 0) (s/split-lines (s/rstrip-nl (at w 1))) (at w 2)) want))))))
 
+;; `n` tail-calling `def-` forwarder hops `fc0`..`fc<n-1>` (each adds 3 until `i` reaches 100).
+(def- fwd-chain-hops ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (fwd-chain-hops (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "(def- fc" (str i) " ((i i64) (acc i64)) -> i64 (if (fx>= i 100) acc "
+             (if (fx< (fx+ i 1) n) (cat "(fc" (str (fx+ i 1)) " (fx+ i 1) (fx+ acc 3))") "acc")
+             "))\n")))))
+
+;; Forwarder-chain program of `n` hops whose driver `call`s the chain head (prints 301).
+(def- fwd-chain-src ((n i64)) -> str
+  (cat (fwd-chain-hops 0 n (strbuf-new (fx* n 96)))
+       "(def- fwd-drive ((x i64)) -> i64 (fx+ 1 (fc0 x 0)))\n(print (fwd-drive 0))\n"))
+
+;; First line of `ls` containing `key`, or "".
+(def- line-with ((ls (list str)) (key str)) -> str
+  (cond ((null ls) "") ((s/contains (car ls) key) (car ls)) (t (line-with (cdr ls) key))))
+
+;; Retired user instructions of an `-O2 --check-only` compile of `p` (perf stat), or -1.
+(def- chain-insns ((perf str) (alien str) (p str) (out str)) -> i64 (!fs !exec)
+  (let ((r (sh/exec-cmd (list "timeout" "300" perf "stat" "-x," "-e" "instructions:u" "-o" out
+                              alien "-O2" "--check-only" "--file" p) "")))
+    (if (not (fx= (at r 0) 0))
+      -1
+      (let* ((ln (line-with (s/split-lines (read-file out)) "instructions"))
+             (f (if (equal ln "") "" (car (s/split-char ln ",")))))
+        (if (s/digits-p f) (int f) -1)))))
+
+;; Minimum wall-clock ms over `k` `-O2 --check-only` compiles of `p` (-1 on a failed compile).
+(def- chain-ms ((alien str) (p str) (k i64) (best i64)) -> i64 (!io !exec)
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (r (sh/exec-cmd (list "timeout" "300" alien "-O2" "--check-only" "--file" p) ""))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (if (not (fx= (at r 0) 0))
+        -1
+        (chain-ms alien p (fx- k 1) (if (or (fx< best 0) (fx< ms best)) ms best))))))
+
+;; Return-spec worklist Big-O: an -O2 compile of a 2000-hop tail-call forwarder chain costs at
+;; most 6x the 500-hop one (the round-based spec fixpoint was O(N^2), ~7.7x); it prints 301.
+(def- check-fwd-chain ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((p1 (join-path work "fwd500.aln"))
+         (p4 (join-path work "fwd2000.aln"))
+         (_w1 (write-file p1 (fwd-chain-src 500)))
+         (_w4 (write-file p4 (fwd-chain-src 2000)))
+         (perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (i1 (if (equal perf "") -1
+               (chain-insns perf alien p1 (join-path work "fwd500.perf"))))
+         (i4 (if (fx<= i1 0) -1 (chain-insns perf alien p4 (join-path work "fwd2000.perf"))))
+         (f1 (if (and (fx> i1 0) (fx> i4 0))
+               (report (fx<= (fx* i4 10) (fx* i1 60))
+                       (cat "bigo: -O2 forwarder chain N=500 -> " (str i1) "i, N=2000 -> "
+                            (str i4) "i (<= 6x)")
+                       (cat "i500=" (str i1) " i2000=" (str i4)))
+               (let ((m1 (chain-ms alien p1 3 -1)) (m4 (chain-ms alien p4 3 -1)))
+                 (report (and (fx>= m1 0) (fx>= m4 0) (fx<= m4 (fx* (if (fx> m1 50) m1 50) 6)))
+                         (cat "bigo: -O2 forwarder chain N=500 -> " (str m1) "ms, N=2000 -> "
+                              (str m4) "ms (<= 6x)")
+                         (cat "m500=" (str m1) " m2000=" (str m4)))))))
+    (fx+ f1 (check-mode "bigo: -O2 forwarder chain N=500 prints 301"
+                        (run-mode alien (list "-O2") nil nil p1 (join-path work "fwd500-x2"))
+                        (list "301")))))
+
 ;; Entry point: runs every check and exits non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
@@ -773,7 +840,8 @@
          (ff (fx+ (fx+ (check-f64-runs alien ev qemu node fsrc work) (check-ttconst alien qemu tsrc work))
                   (fx+ (fx+ (check-f64-alloc alien qemu fasrc xsrc work) (check-f64-ir alien irv fsrc work))
                        (fx+ (check-loop-header alien isrc work) (check-chain alien qemu node csrc work)))))
-         (fails (fx+ (fx+ (fx+ f0 ff) (check-runs alien qemu node src wcorp work))
+         (fb (check-fwd-chain alien work))
+         (fails (fx+ (fx+ (fx+ f0 (fx+ ff fb)) (check-runs alien qemu node src wcorp work))
                      (fx+ (fx+ (check-alloc alien qemu asrc work) (check-ir alien irv src work))
                           (fx+ (check-backtraces alien work) (check-bench alien qemu node wsrc work))))))
     (print (if (fx= fails 0) "p11_ipa_ret_sroa_test: PASS" (cat "p11_ipa_ret_sroa_test: FAIL (" (cat (str fails) " check(s))"))))
