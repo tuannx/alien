@@ -1,0 +1,828 @@
+;;; tests/ml/llm/alien_serve_host_core.aln -- Pure-Alien AlienServe public-ABI host validation suite, linked against the
+;;; production libalien_serve_cuda.so (built with CUDA_LIBS=) and the strict mock libcuda.so.1
+;;; (tests/ml/llm/alien_serve_mock_libcuda.aln) by tests/ml/llm/alien_serve_host_test.aln and run natively and under Valgrind
+;;; Memcheck. Covers create-argument validation (early rejects allocate nothing), FFI 64-bit bounds, slot_bad (-16),
+;;; launch-descriptor invariants and direct descriptor-mutation pins (public as_engine_get_desc_buf), diagnostics bounds,
+;;; config.json / safetensors regressions, real-shaped Llama-3.1 / Qwen3 geometry + KV sizing, and tokenizer-aware AlienFSM /
+;;; speculative-verify validation, all through the public alien_serve_cuda.h C ABI only.
+
+(import str :as s)
+(import alien_serve_host_helpers :as hh)
+
+;; A slot / index value that only fits in 64 bits (1 << 32): every as_ffi_* helper must reject it.
+(def- k-hi-slot () -> i64 4294967296)
+;; AS_MAX_BATCH (alien_serve_cuda.h).
+(def- k-max-batch () -> i64 256)
+;; AS_MAX_TOKENS (alien_serve_cuda.h).
+(def- k-max-tokens () -> i64 4096)
+;; AS_MAX_BLOCKS_PER_SEQ (alien_serve_cuda.h).
+(def- k-max-blk-seq () -> i64 2560)
+;; INT32_MAX.
+(def- k-i32-max () -> i64 2147483647)
+;; INT32_MIN.
+(def- k-i32-min () -> i64 -2147483648)
+;; +Inf as an f64 (f32 bits 0x7F800000).
+(def- k-pos-inf () -> f64 (f32-bits->f64 2139095040))
+;; -Inf as an f64 (f32 bits 0xFF800000).
+(def- k-neg-inf () -> f64 (f32-bits->f64 4286578688))
+;; A quiet NaN as an f64 (f32 bits 0x7FC00000).
+(def- k-nan () -> f64 (f32-bits->f64 2143289344))
+
+;; Section 1 & 2: FFI create/util bounds + 64-to-32 truncation across all as_ffi_* helpers.
+(def- test-bad-utils ((m-ok str) (us (list f64)) (ib int)) -> i64 (!io !ffi)
+  (if (null us) 0
+    (let ((e (hh/as-engine-create m-ok (car us) 64 0 ib)))
+      (hh/chk! (and (= e 0) (hh/mock-leak-free?)) "invalid gpu_mem_util early reject (nothing allocated or retained)")
+      (test-bad-utils m-ok (cdr us) ib))))
+
+;; Every as_ffi_* helper rejects 64-bit values that would truncate to a valid 32-bit slot / index / count.
+(def- test-ffi-64bit-trunc ((h int)) -> i64 (!io !ffi)
+  (let ((hi (k-hi-slot)))
+    (hh/as-ffi-reset-step h hi 0) (hh/as-ffi-reset-step h -1 0)
+    (hh/chk! (and (fx= (hh/as-ffi-get-sampled h hi 0) -1) (fx= (hh/as-ffi-get-sampled h 0 hi) -1)
+                  (fx< (hh/as-ffi-add-block-delta h hi 0 0 0) 0) (fx< (hh/as-ffi-add-block-delta h 0 hi 0 0) 0)
+                  (fx< (hh/as-ffi-add-block-delta h 0 0 hi 0) 0) (fx< (hh/as-ffi-add-block-delta h 0 0 0 hi) 0)
+                  (fx< (hh/as-ffi-add-token h hi 1 0 0 -1) 0) (fx< (hh/as-ffi-add-token h 0 (fx+ hi 1) 0 0 -1) 0)
+                  (fx< (hh/as-ffi-add-token h 0 1 hi 0 -1) 0) (fx< (hh/as-ffi-add-token h 0 1 -1 0 -1) 0)
+                  (fx< (hh/as-ffi-add-token h 0 1 0 hi -1) 0) (fx< (hh/as-ffi-add-token h 0 1 0 0 (fx+ hi 5)) 0)
+                  (fx< (hh/as-ffi-add-token h 0 1 0 0 -2) 0) (fx< (hh/as-ffi-add-decode-row h hi 0 1) 0)
+                  (fx< (hh/as-ffi-add-decode-row h 0 hi 1) 0) (fx< (hh/as-ffi-add-decode-row h 0 0 0) 0)
+                  (fx< (hh/as-ffi-add-decode-row h 0 0 (fx+ hi 1)) 0) (fx< (hh/as-ffi-add-prefill-seq h hi 0 0 1 1) 0)
+                  (fx< (hh/as-ffi-add-prefill-seq h 0 hi 0 1 1) 0) (fx< (hh/as-ffi-add-prefill-seq h 0 0 hi 1 1) 0)
+                  (fx< (hh/as-ffi-add-prefill-seq h 0 0 -1 1 1) 0) (fx< (hh/as-ffi-add-prefill-seq h 0 0 0 (fx+ hi 1) 1) 0)
+                  (fx< (hh/as-ffi-add-prefill-seq h 0 0 0 0 1) 0) (fx< (hh/as-ffi-add-prefill-seq h 0 0 0 1 0) 0)
+                  (fx< (hh/as-ffi-add-prefill-seq h 0 0 0 1 (fx+ hi 1)) 0)
+                  (fx< (hh/as-ffi-add-logits-row h hi 0 0 1000 0 1 0) 0) (fx< (hh/as-ffi-add-logits-row h 0 hi 0 1000 0 1 0) 0)
+                  (fx< (hh/as-ffi-add-logits-row h 0 0 0 0 0 1 0) 0) (fx< (hh/as-ffi-add-logits-row h 0 0 0 1001 0 1 0) 0)
+                  (fx< (hh/as-ffi-add-logits-row h 0 0 1000001 1000 0 1 0) 0) (fx< (hh/as-ffi-add-logits-row h 0 0 -1 1000 0 1 0) 0)
+                  (fx< (hh/as-ffi-add-logits-row h 0 0 1000 1000 -1 1 0) 0)
+                  (fx< (hh/as-ffi-add-logits-row h 0 0 1000 1000 (fx+ hi 1) 1 0) 0)
+                  (fx< (hh/as-ffi-add-logits-row h 0 0 1000 1000 0 1 -1) 0)
+                  (fx< (hh/as-ffi-add-logits-row h 0 0 1000 1000 0 1 hi) 0)) "64-to-32 truncation guards")
+    (hh/as-ffi-reset-step h 0 1) (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 0 -1) 0) "tok0 launch64")
+    (hh/chk! (fx= (hh/as-ffi-add-decode-row h 0 0 1) 0) "dec0 launch64")
+    (hh/chk! (and (fx< (hh/as-ffi-launch h hi) 0) (fx< (hh/as-ffi-wait h hi) 0)) "launch/wait(1<<32)") 0))
+
+;; Section 2b: Cross-request desync witness + slot_bad (-16) on all 5 add_* (-2 bounds and -1 capacity).
+;; A valid 1-token decode step of seq 0 in slot 0 (its logical KV block 0 mapped to physical block 0: the Pure-Alien engine
+;; rejects any step that touches an unmapped KV page).
+(def- seed-valid! ((h int)) -> i64 (!io !ffi)
+  (hh/as-ffi-reset-step h 0 1) (hh/chk! (fx= (hh/as-ffi-add-block-delta h 0 0 0 0) 0) "seed bd0")
+  (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 0 -1) 0) "seed t0")
+  (hh/chk! (fx= (hh/as-ffi-add-decode-row h 0 0 1) 0) "seed d0")
+  (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 0 0 1000 0 1 0) 0) "seed l0") 0)
+
+;; Fills the remaining 8191 block-delta slots of slot 0 (seed-valid! already staged one of AS_MAX_BLOCK_DELTAS = 8192).
+(def- fill-bdeltas ((h int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 8191) 0 (progn (hh/chk! (fx= (hh/as-ffi-add-block-delta h 0 0 0 0) 0) "fill bd") (fill-bdeltas h (fx+ i 1)))))
+
+;; Adds tokens from i up to AS_MAX_TOKENS.
+(def- fill-toks-cap ((h int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 4096) 0 (progn (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 0 -1) i) "fill tok") (fill-toks-cap h (fx+ i 1)))))
+
+;; Adds decode rows from i up to the descriptor capacity.
+(def- fill-decs-cap ((h int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 256) 0
+    (progn (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 i -1) i) "fill dt")
+           (hh/chk! (fx= (hh/as-ffi-add-decode-row h 0 i 1) 0) "fill dr") (fill-decs-cap h (fx+ i 1)))))
+
+;; Adds prefill sequences from i up to the descriptor capacity.
+(def- fill-prefs-cap ((h int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 256) 0
+    (progn (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 i -1) i) "fill pt")
+           (hh/chk! (fx= (hh/as-ffi-add-prefill-seq h 0 i i 1 1) 0) "fill pr") (fill-prefs-cap h (fx+ i 1)))))
+
+;; Adds logits rows from i up to AS_MAX_BATCH (the capacity edge of as_ffi_add_logits_row).
+(def- fill-logits-cap ((h int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 256) 0
+    (progn (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 0 0 1000 0 1 0) 0) "fill lr") (fill-logits-cap h (fx+ i 1)))))
+
+;; A rejected add_* poisons only its step slot (slot_bad: the launch fails -16) and never desyncs the descriptor.
+(def- test-slot-bad-witness ((h int)) -> i64 (!io !ffi)
+  ;; Cross-request desync witness
+  (hh/as-ffi-reset-step h 0 0)
+  (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 0 -1) 0) "w0") (hh/chk! (fx= (hh/as-ffi-add-decode-row h 0 0 1) 0) "w1")
+  (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 0 0 1000 0 1 0) 0) "w2")
+  (hh/chk! (fx= (hh/as-ffi-add-token h 0 2 0 1 -1) 1) "w3") (hh/chk! (fx= (hh/as-ffi-add-token h 0 999 1 1 -1) -2) "w4")
+  (hh/chk! (fx= (hh/as-ffi-add-token h 0 3 2 1 -1) 2) "w5") (hh/chk! (fx= (hh/as-ffi-add-prefill-seq h 0 1 1 3 3) 0) "w6")
+  (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 3 0 1000 0 1 2) 0) "w7")
+  (hh/chk! (fx= (hh/as-ffi-add-token h 0 4 0 2 -1) 3) "w8") (hh/chk! (fx= (hh/as-ffi-add-token h 0 5 1 2 -1) 4) "w9")
+  (hh/chk! (fx= (hh/as-ffi-add-token h 0 6 2 2 -1) 5) "w10") (hh/chk! (fx= (hh/as-ffi-add-token h 0 7 3 2 -1) 6) "w11")
+  (hh/chk! (fx= (hh/as-ffi-add-prefill-seq h 0 2 3 4 4) 0) "w12") (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 6 0 1000 0 1 3) 0) "w13")
+  (hh/chk! (fx= (hh/as-ffi-launch h 0) -16) "desync witness -> -16")
+  ;; -2 bounds rejections -> -16
+  (seed-valid! h) (hh/chk! (and (fx= (hh/as-ffi-add-block-delta h 0 0 0 999999) -2) (fx= (hh/as-ffi-launch h 0) -16)) "bd -2")
+  (seed-valid! h) (hh/chk! (and (fx= (hh/as-ffi-add-token h 0 999 1 0 -1) -2) (fx= (hh/as-ffi-launch h 0) -16)) "tok -2")
+  (seed-valid! h) (hh/chk! (and (fx= (hh/as-ffi-add-decode-row h 0 0 0) -2) (fx= (hh/as-ffi-launch h 0) -16)) "dec -2")
+  (seed-valid! h) (hh/chk! (and (fx= (hh/as-ffi-add-prefill-seq h 0 0 0 0 1) -2) (fx= (hh/as-ffi-launch h 0) -16)) "pref -2")
+  (seed-valid! h) (hh/chk! (and (fx= (hh/as-ffi-add-logits-row h 0 0 0 0 0 1 0) -2) (fx= (hh/as-ffi-launch h 0) -16)) "log -2")
+  ;; -1 capacity rejections -> -16
+  (seed-valid! h) (fill-bdeltas h 0) (hh/chk! (and (fx= (hh/as-ffi-add-block-delta h 0 0 0 0) -1) (fx= (hh/as-ffi-launch h 0) -16)) "bd cap")
+  (hh/as-ffi-reset-step h 0 1) (fill-toks-cap h 0) (hh/chk! (and (fx= (hh/as-ffi-add-token h 0 1 0 0 -1) -1) (fx= (hh/as-ffi-launch h 0) -16)) "tok cap")
+  (hh/as-ffi-reset-step h 0 1) (fill-decs-cap h 0) (hh/chk! (and (fx= (hh/as-ffi-add-decode-row h 0 0 1) -1) (fx= (hh/as-ffi-launch h 0) -16)) "dec cap")
+  (hh/as-ffi-reset-step h 0 0) (fill-prefs-cap h 0) (hh/chk! (and (fx= (hh/as-ffi-add-prefill-seq h 0 0 0 1 1) -1) (fx= (hh/as-ffi-launch h 0) -16)) "pref cap")
+  (hh/as-ffi-reset-step h 0 1) (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 0 -1) 0) "log cap t0")
+  (hh/chk! (fx= (hh/as-ffi-add-decode-row h 0 0 1) 0) "log cap d0") (fill-logits-cap h 0)
+  (hh/chk! (and (fx= (hh/as-ffi-add-logits-row h 0 0 0 1000 0 1 0) -1) (fx= (hh/as-ffi-launch h 0) -16)) "log cap")
+  (seed-valid! h) (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "reset clears slot_bad") 0)
+
+;; Exact FFI boundary tests on an active handle h.
+(def- check-pd-cases ((h int) (cs (list (pair i64 i64)))) -> i64 (!io !ffi)
+  (if (null cs) 0
+    (let ((in (car (car cs))) (w (cdr (car cs))))
+      (hh/as-ffi-reset-step h 1 in)
+      (hh/chk! (fx= (hh/desc-pure-decode h 1) w) "reset_step pure_decode norm")
+      (hh/as-ffi-reset-step h 1 0)
+      (hh/as-ffi-set-pure-decode h 1 in)
+      (hh/chk! (fx= (hh/desc-pure-decode h 1) w) "set_pure_decode norm")
+      (check-pd-cases h (cdr cs)))))
+
+;; Exact accept / reject boundaries of every as_ffi_* step builder.
+(def- run-exact-ffi-boundary-tests ((h int)) -> i64 (!io !ffi)
+  (let* ((nkvb (hh/as-ffi-get-info h 2)) (voc (hh/as-ffi-get-info h 4)))
+    (check-pd-cases h (list (cons 0 0) (cons 1 1) (cons 2 2) (cons 3 1) (cons -1 1)
+                            (cons 4294967296 1) (cons 4294967298 1)))
+    (hh/as-ffi-reset-step 0 0 1) (hh/as-ffi-set-pure-decode 0 0 1)
+    ;; get_sampled
+    (hh/res-set-sampled h 0 0 42) (hh/res-set-sampled h 1 255 77)
+    (hh/chk! (and (fx= (hh/as-ffi-get-sampled h 0 0) 42) (fx= (hh/as-ffi-get-sampled h 1 255) 77)
+                  (fx= (hh/as-ffi-get-sampled h 2 0) -1) (fx= (hh/as-ffi-get-sampled h -1 0) -1)
+                  (fx= (hh/as-ffi-get-sampled h 0 256) -1) (fx= (hh/as-ffi-get-sampled h 0 -1) -1)
+                  (fx= (hh/as-ffi-get-sampled 0 0 0) -1)) "get_sampled bounds")
+    ;; add_block_delta
+    (hh/as-ffi-reset-step h 1 0)
+    (hh/chk! (and (fx= (hh/as-ffi-add-block-delta h 1 0 0 0) 0)
+                  (fx= (hh/as-ffi-add-block-delta h 1 255 (fx- (k-max-blk-seq) 1) (fx- nkvb 1)) 0)
+                  (fx= (hh/as-ffi-add-block-delta 0 1 0 0 0) -1) (fx= (hh/as-ffi-add-block-delta h 2 0 0 0) -1)
+                  (fx= (hh/as-ffi-add-block-delta h -1 0 0 0) -1) (fx= (hh/as-ffi-add-block-delta h 1 256 0 0) -2)
+                  (fx= (hh/as-ffi-add-block-delta h 1 -1 0 0) -2) (fx= (hh/as-ffi-add-block-delta h 1 0 (k-max-blk-seq) 0) -2)
+                  (fx= (hh/as-ffi-add-block-delta h 1 0 -1 0) -2) (fx= (hh/as-ffi-add-block-delta h 1 0 0 nkvb) -2)
+                  (fx= (hh/as-ffi-add-block-delta h 1 0 0 -1) -2)) "add_block_delta bounds")
+    ;; add_token
+    (hh/as-ffi-reset-step h 1 0)
+    (hh/chk! (and (fx= (hh/as-ffi-add-token h 1 0 0 0 -1) 0)
+                  (fx= (hh/as-ffi-add-token h 1 (fx- voc 1) (k-i32-max) 255 -1) 1)
+                  (fx= (hh/desc-tok-id h 1 1) (fx- voc 1))
+                  (fx= (hh/as-ffi-add-token h 1 (fx+ voc 5) 1 0 0) 2) (fx= (hh/desc-tok-id h 1 2) 0)
+                  (fx= (hh/as-ffi-add-token h 1 999 2 0 255) 3) (fx= (hh/desc-tok-id h 1 3) 0)
+                  (fx= (hh/as-ffi-add-token 0 1 0 0 0 -1) -1) (fx= (hh/as-ffi-add-token h 2 0 0 0 -1) -1)
+                  (fx= (hh/as-ffi-add-token h 1 -1 0 0 -1) -2) (fx= (hh/as-ffi-add-token h 1 voc 0 0 -1) -2)
+                  (fx= (hh/as-ffi-add-token h 1 0 -1 0 -1) -2) (fx= (hh/as-ffi-add-token h 1 0 (fx+ (k-i32-max) 1) 0 -1) -2)
+                  (fx= (hh/as-ffi-add-token h 1 0 0 256 -1) -2) (fx= (hh/as-ffi-add-token h 1 0 0 -1 -1) -2)
+                  (fx= (hh/as-ffi-add-token h 1 0 0 0 -2) -2) (fx= (hh/as-ffi-add-token h 1 0 0 0 256) -2)) "add_token bounds")
+    ;; add_decode_row
+    (hh/as-ffi-reset-step h 1 1)
+    (hh/chk! (and (fx= (hh/as-ffi-add-decode-row h 1 0 1) 0)
+                  (fx= (hh/as-ffi-add-decode-row h 1 255 (k-i32-max)) 0)
+                  (fx= (hh/as-ffi-add-decode-row 0 1 0 1) -1) (fx= (hh/as-ffi-add-decode-row h 2 0 1) -1)
+                  (fx= (hh/as-ffi-add-decode-row h 1 256 1) -2) (fx= (hh/as-ffi-add-decode-row h 1 -1 1) -2)
+                  (fx= (hh/as-ffi-add-decode-row h 1 0 0) -2) (fx= (hh/as-ffi-add-decode-row h 1 0 (fx+ (k-i32-max) 1)) -2)) "add_decode_row bounds")
+    ;; add_prefill_seq
+    (hh/as-ffi-reset-step h 1 0)
+    (hh/chk! (and (fx= (hh/as-ffi-add-prefill-seq h 1 0 0 1 1) 0)
+                  (fx= (hh/as-ffi-add-prefill-seq h 1 255 (k-max-tokens) (k-max-tokens) (k-i32-max)) 0)
+                  (fx= (hh/as-ffi-add-prefill-seq 0 1 0 0 1 1) -1) (fx= (hh/as-ffi-add-prefill-seq h 2 0 0 1 1) -1)
+                  (fx= (hh/as-ffi-add-prefill-seq h 1 256 0 1 1) -2) (fx= (hh/as-ffi-add-prefill-seq h 1 -1 0 1 1) -2)
+                  (fx= (hh/as-ffi-add-prefill-seq h 1 0 -1 1 1) -2) (fx= (hh/as-ffi-add-prefill-seq h 1 0 (fx+ (k-max-tokens) 1) 1 1) -2)
+                  (fx= (hh/as-ffi-add-prefill-seq h 1 0 0 0 1) -2) (fx= (hh/as-ffi-add-prefill-seq h 1 0 0 (fx+ (k-max-tokens) 1) 1) -2)
+                  (fx= (hh/as-ffi-add-prefill-seq h 1 0 0 1 0) -2) (fx= (hh/as-ffi-add-prefill-seq h 1 0 0 1 (fx+ (k-i32-max) 1)) -2)) "add_prefill_seq bounds")
+    ;; add_logits_row
+    (hh/as-ffi-reset-step h 1 0)
+    (hh/chk! (and (fx= (hh/as-ffi-add-logits-row h 1 0 0 1 0 0 0) 0)
+                  (fx= (hh/as-ffi-add-logits-row h 1 (fx- (k-max-tokens) 1) 1000000 1000 (k-i32-max) 99 (k-i32-max)) 0)
+                  (fx= (hh/as-ffi-add-logits-row 0 1 0 0 1000 0 1 0) -1) (fx= (hh/as-ffi-add-logits-row h 2 0 0 1000 0 1 0) -1)
+                  (fx= (hh/as-ffi-add-logits-row h 1 -1 0 1000 0 1 0) -2) (fx= (hh/as-ffi-add-logits-row h 1 (k-max-tokens) 0 1000 0 1 0) -2)
+                  (fx= (hh/as-ffi-add-logits-row h 1 0 -1 1000 0 1 0) -2) (fx= (hh/as-ffi-add-logits-row h 1 0 1000001 1000 0 1 0) -2)
+                  (fx= (hh/as-ffi-add-logits-row h 1 0 0 0 0 1 0) -2) (fx= (hh/as-ffi-add-logits-row h 1 0 0 1001 0 1 0) -2)
+                  (fx= (hh/as-ffi-add-logits-row h 1 0 0 1000 -1 1 0) -2) (fx= (hh/as-ffi-add-logits-row h 1 0 0 1000 (fx+ (k-i32-max) 1) 1 0) -2)
+                  (fx= (hh/as-ffi-add-logits-row h 1 0 0 1000 0 1 -1) -2) (fx= (hh/as-ffi-add-logits-row h 1 0 0 1000 0 1 (fx+ (k-i32-max) 1)) -2)) "add_logits_row bounds")
+    ;; slot 1 valid launch + OOB launch/wait
+    (hh/as-ffi-reset-step h 1 1)
+    (hh/chk! (and (fx= (hh/as-ffi-add-token h 1 1 0 0 -1) 0) (fx= (hh/as-ffi-add-decode-row h 1 0 1) 0)
+                  (fx= (hh/as-ffi-launch h 1) 0) (fx= (hh/as-ffi-wait h 1) 0)
+                  (fx= (hh/as-ffi-launch h 2) -1) (fx= (hh/as-ffi-launch h -1) -1) (fx= (hh/as-ffi-launch 0 0) -1)
+                  (fx= (hh/as-ffi-wait h 2) -1) (fx= (hh/as-ffi-wait h -1) -1) (fx= (hh/as-ffi-wait 0 0) -1)) "launch/wait bounds")
+    0))
+
+
+;; Section 3 & 4: Diagnostic C-ABI + launch descriptor invariants (4a..4f + boundary pins). The Pure-Alien step validator
+;; (as_leaf_validate_step_desc in ext/ml/serve/as_plan_leaves.aln) reports a finer code per violated rule than the legacy
+;; engine's -8 / -9 / -10 / -11: -11 token position, -14 decode-row ownership, -15 decode position / kv_len, -16 prefill seq
+;; slot, -17 prefill token range or overlap, -18 prefill kv_len / orphan tokens, -19 logits token index, -20 temperature,
+;; -21 top_p.
+;; Strict NaN-rejecting non-negative float check (IEEE-754 NaN fails both > and =).
+(def- f64-nonneg? ((x f64)) -> bool (or (f64> x 0.0) (f64= x 0.0)))
+
+;; Maps logical KV blocks [lb0, lb0 + n) of seq ss to physical blocks pb0.. in slot 0 (each delta must be accepted).
+(def- map-blocks! ((h int) (ss i64) (lb0 i64) (n i64) (pb0 i64) (msg str)) -> i64 (!io !ffi)
+  (if (fx<= n 0) 0
+    (progn (hh/chk! (fx= (hh/as-ffi-add-block-delta h 0 ss lb0 pb0) 0) msg)
+           (map-blocks! h ss (fx+ lb0 1) (fx- n 1) (fx+ pb0 1) msg))))
+
+;; Checked step-descriptor setup helpers asserting exact FFI return values.
+(def- tok! ((h int) (tid i64) (pos i64) (ss i64) (want i64) (msg str)) -> i64 (!io !ffi)
+  (hh/chk! (fx= (hh/as-ffi-add-token h 0 tid pos ss -1) want) msg))
+;; Adds one decode row and checks it is accepted.
+(def- dec! ((h int) (ss i64) (kv i64) (msg str)) -> i64 (!io !ffi)
+  (hh/chk! (fx= (hh/as-ffi-add-decode-row h 0 ss kv) 0) msg))
+;; Adds one prefill sequence and checks it is accepted.
+(def- pref! ((h int) (ss i64) (to i64) (tl i64) (kv i64) (msg str)) -> i64 (!io !ffi)
+  (hh/chk! (fx= (hh/as-ffi-add-prefill-seq h 0 ss to tl kv) 0) msg))
+;; Adds one logits row (token index ti, absolute position ap) and checks it is accepted.
+(def- lgt! ((h int) (ti i64) (ap i64) (msg str)) -> i64 (!io !ffi)
+  (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 ti 0 1000 0 1 ap) 0) msg))
+
+;; Diagnostics bounds and the launch-time descriptor invariants (KV mapping, logits rows, positions).
+(def- test-diag-and-launch-invariants ((base str) (h int)) -> i64 (!io !ffi)
+  (run-exact-ffi-boundary-tests h)
+  ;; The boundary tests ended on a step with no logits row: complete one with exactly 1 row so copy_logits has a source.
+  (seed-valid! h) (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "1-row logits step")
+  (let ((lb (hh/c-calloc 16 4)))
+    (hh/chk! (and (fx= (hh/as-engine-copy-logits-fp32 0 0 lb 16) -1) (fx= (hh/as-engine-copy-logits-fp32 h 0 0 16) -1)
+                  (fx= (hh/as-engine-copy-logits-fp32 h -1 lb 16) -1) (fx= (hh/as-engine-copy-logits-fp32 h 256 lb 16) -1)
+                  (fx= (hh/as-engine-copy-logits-fp32 h 0 lb -1) -1) (fx= (hh/as-engine-copy-logits-fp32 h 0 lb 0) -1)
+                  (fx= (hh/as-engine-copy-logits-fp32 h 0 lb 17) -1) (fx= (hh/as-engine-copy-logits-fp32 h 0 lb 1) 0)
+                  ;; Pure-Alien contract: only the rows of the LAST waited step (1 logits row here) are readable.
+                  (fx= (hh/as-engine-copy-logits-fp32 h 0 lb 16) 0) (fx= (hh/as-engine-copy-logits-fp32 h 1 lb 16) -1)
+                  (fx= (hh/as-engine-copy-logits-fp32 h 255 lb 16) -1)
+                  (f64= (hh/as-engine-verify-awq-dequant 0 0 lb 1 128) -1.0)
+                  (f64= (hh/as-engine-verify-awq-dequant h 0 lb 1 128) -1.0)) "copy_logits + non-awq verify")
+    (hh/c-free lb))
+  (let* ((ma (cat base "/m_awq")) (_w (hh/write-awq-model ma)) (ha (hh/as-ffi-create ma 800 64 0)) (rw (hh/c-calloc (fx* 384 128) 4)))
+    (hh/chk! (not (= ha 0)) "valid AWQ create")
+    (hh/chk! (and (f64= (hh/as-engine-verify-awq-dequant ha 0 0 128 128) -1.0)
+                  (f64= (hh/as-engine-verify-awq-dequant ha -1 rw 128 128) -1.0)
+                  (f64= (hh/as-engine-verify-awq-dequant ha 1 rw 128 128) -1.0)
+                  ;; Shape violations (rows outside [1, N = 384], cols != K = 128) are -1.0 in the Pure-Alien engine (the
+                  ;; legacy engine used a separate -2.0 for them).
+                  (f64= (hh/as-engine-verify-awq-dequant ha 0 rw -1 128) -1.0)
+                  (f64= (hh/as-engine-verify-awq-dequant ha 0 rw 0 128) -1.0)
+                  (f64= (hh/as-engine-verify-awq-dequant ha 0 rw 385 128) -1.0)
+                  (f64= (hh/as-engine-verify-awq-dequant ha 0 rw 128 127) -1.0)
+                  (f64= (hh/as-engine-verify-awq-dequant ha 0 rw 128 129) -1.0)
+                  (f64-nonneg? (hh/as-engine-verify-awq-dequant ha 0 rw 1 128))
+                  (f64-nonneg? (hh/as-engine-verify-awq-dequant ha 0 rw 384 128))) "verify_awq bounds")
+    (hh/c-free rw) (hh/as-ffi-destroy ha))
+  ;; 4a..4d valid launches (every setup return value checked)
+  (hh/as-ffi-reset-step h 0 0) (map-blocks! h 2 0 1 2 "4a bd") (tok! h 1 0 2 0 "4a t0") (tok! h 2 1 2 1 "4a t1") (tok! h 3 2 2 2 "4a t2")
+  (pref! h 2 0 3 3 "4a pref") (lgt! h 2 2 "4a lgt")
+  (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "4a pure prefill")
+  (hh/as-ffi-reset-step h 0 0) (map-blocks! h 1 0 1 1 "4b bd") (tok! h 1 4 0 0 "4b t0") (dec! h 0 5 "4b dec")
+  (tok! h 2 0 1 1 "4b t1") (tok! h 3 1 1 2 "4b t2") (pref! h 1 1 2 2 "4b pref")
+  (lgt! h 0 4 "4b lgt0") (lgt! h 2 1 "4b lgt1")
+  (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "4b mixed")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 4 3 1 0 "4c t0") (tok! h 5 4 1 1 "4c t1")
+  (pref! h 1 0 2 5 "4c pref") (lgt! h 1 4 "4c lgt")
+  (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "4c chunked prefill")
+  (hh/as-ffi-reset-step h 0 1) (tok! h 1 0 0 0 "4d t0") (tok! h 2 3 1 1 "4d t1")
+  (dec! h 0 1 "4d dec0") (dec! h 1 4 "4d dec1") (lgt! h 0 0 "4d lgt0") (lgt! h 1 3 "4d lgt1")
+  (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "4d 2-row dec")
+  ;; 4d bad ownership, 4e orphans, 4f pos/kv_len/overlap/ownership mismatches
+  (hh/as-ffi-reset-step h 0 1) (tok! h 1 0 0 0 "4d-o t0") (tok! h 2 3 0 1 "4d-o t1")
+  (dec! h 0 1 "4d-o d0") (dec! h 1 4 "4d-o d1") (hh/chk! (fx= (hh/as-ffi-launch h 0) -14) "4d bad own")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 1 0 0 0 "4e1 t0") (tok! h 2 0 1 1 "4e1 t1") (tok! h 3 7 3 2 "4e1 t2")
+  (dec! h 0 1 "4e1 d0") (pref! h 1 1 1 1 "4e1 p0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -18) "4e orphan1")
+  (hh/as-ffi-reset-step h 0 1) (tok! h 1 0 0 0 "4e2 t0") (tok! h 2 1 1 1 "4e2 t1")
+  (dec! h 0 1 "4e2 d0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -18) "4e orphan2")
+  (hh/as-ffi-reset-step h 0 1) (tok! h 1 0 0 0 "4f1 t0") (dec! h 0 2 "4f1 d0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -15) "4f dec pos")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 1 0 1 0 "4f2 t0") (tok! h 2 5 1 1 "4f2 t1")
+  (pref! h 1 0 2 2 "4f2 p0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -18) "4f pref pos")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 1 0 0 0 "4f3 t0") (tok! h 2 1 0 1 "4f3 t1")
+  (dec! h 0 1 "4f3 d0") (pref! h 0 0 1 1 "4f3 p0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -17) "4f off<dec")
+  (hh/as-ffi-reset-step h 0 1) (tok! h 1 0 2 0 "4f4 t0") (dec! h 0 1 "4f4 d0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -14) "4f dec own")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 1 0 0 0 "4f5 t0") (tok! h 2 1 0 1 "4f5 t1") (tok! h 3 2 0 2 "4f5 t2")
+  (pref! h 0 0 2 2 "4f5 p0") (pref! h 0 1 1 2 "4f5 p1") (hh/chk! (fx= (hh/as-ffi-launch h 0) -17) "4f overlap")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 1 0 1 0 "4f6 t0") (tok! h 2 1 2 1 "4f6 t1")
+  (pref! h 1 0 2 2 "4f6 p0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -18) "4f pref own")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 1 0 0 0 "4f7 t0") (tok! h 2 1 0 1 "4f7 t1")
+  (pref! h 0 0 2 1 "4f7 p0") (hh/chk! (fx= (hh/as-ffi-launch h 0) -18) "4f kv<tok")
+  ;; Direct descriptor mutation boundary pins
+  (test-desc-mutation-pins h) 0)
+
+;; Direct AsStepDesc mutations (public as_engine_get_desc_buf) that the launch validator must reject.
+(def- test-desc-mutation-pins ((h int)) -> i64 (!io !ffi)
+  (hh/as-ffi-reset-step h 0 1) (map-blocks! h 0 1 127 8 "dm bd") (tok! h 1 2047 0 0 "dm t0") (dec! h 0 2048 "dm d0")
+  (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "dec kv==max_pos")
+  (hh/desc-set-i32 h 0 0 0 2047) (hh/desc-set-i32 h 0 1 0 2049) (hh/chk! (fx= (hh/as-ffi-launch h 0) -15) "dec kv>max")
+  (hh/desc-set-i32 h 0 1 0 0) (hh/desc-set-i32 h 0 0 0 -1) (hh/chk! (fx= (hh/as-ffi-launch h 0) -11) "dec pos=-1")
+  (hh/desc-set-i32 h 0 0 0 0) (hh/desc-set-i32 h 0 1 0 0) (hh/chk! (fx= (hh/as-ffi-launch h 0) -15) "dec kv=0")
+  (hh/desc-set-i32 h 0 1 0 1) (hh/desc-set-i32 h 0 2 0 256) (hh/desc-set-i32 h 0 3 0 0)
+  (hh/chk! (fx= (hh/as-ffi-launch h 0) -14) "dec seq==MAX")
+  (hh/as-ffi-reset-step h 0 0) (tok! h 1 2047 0 0 "dm2 t0") (pref! h 0 0 1 2048 "dm2 p0")
+  (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "pref kv==max_pos")
+  (hh/desc-set-i32 h 0 4 0 2049) (hh/chk! (fx= (hh/as-ffi-launch h 0) -18) "pref kv>max")
+  (hh/desc-set-i32 h 0 4 0 1) (hh/desc-set-i32 h 0 5 0 256) (hh/chk! (fx= (hh/as-ffi-launch h 0) -16) "pref seq==MAX")
+  (hh/desc-set-i32 h 0 5 0 0) (hh/desc-set-i32 h 0 6 0 0) (hh/chk! (fx= (hh/as-ffi-launch h 0) -17) "pref tl=0")
+  (hh/desc-set-i32 h 0 6 0 1) (hh/desc-set-i32 h 0 7 0 1) (hh/chk! (fx= (hh/as-ffi-launch h 0) -17) "pref to==nt")
+  (hh/desc-set-i32 h 0 7 0 0) (hh/desc-set-i32 h 0 6 0 2) (hh/chk! (fx= (hh/as-ffi-launch h 0) -17) "pref tl>nt")
+  (hh/as-ffi-reset-step h 0 1) (tok! h 1 0 0 0 "dm3 t0") (dec! h 0 1 "dm3 d0")
+  (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 0 1000 1000 0 1 0) 0) "dm3 lgt")
+  (hh/desc-set-i32 h 0 8 0 1) (hh/chk! (fx= (hh/as-ffi-launch h 0) -19) "logits idx==nt")
+  (hh/desc-set-i32 h 0 8 0 0)
+  (hh/desc-set-f32 h 0 0 0 0.0) (hh/chk! (fx= (hh/as-ffi-launch h 0) -21) "top_p=0")
+  (hh/desc-set-f32 h 0 0 0 -0.1) (hh/chk! (fx= (hh/as-ffi-launch h 0) -21) "top_p<0")
+  (hh/desc-set-f32 h 0 0 0 1.5) (hh/chk! (fx= (hh/as-ffi-launch h 0) -21) "top_p>1")
+  (hh/desc-set-f32 h 0 0 0 (k-pos-inf)) (hh/chk! (fx= (hh/as-ffi-launch h 0) -21) "top_p=+Inf")
+  (hh/desc-set-f32 h 0 0 0 (k-nan)) (hh/chk! (fx= (hh/as-ffi-launch h 0) -21) "top_p=NaN")
+  (hh/desc-set-f32 h 0 0 0 1.0)
+  (hh/desc-set-f32 h 0 1 0 -0.5) (hh/chk! (fx= (hh/as-ffi-launch h 0) -20) "temp<0")
+  (hh/desc-set-f32 h 0 1 0 (k-pos-inf)) (hh/chk! (fx= (hh/as-ffi-launch h 0) -20) "temp=+Inf")
+  (hh/desc-set-f32 h 0 1 0 (k-nan)) (hh/chk! (fx= (hh/as-ffi-launch h 0) -20) "temp=NaN")
+  (hh/desc-set-f32 h 0 1 0 0.0)
+  (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "valid step ok") 0)
+
+;; Section 5: Malformed config.json, geometry overflow, 64-bit EOS, rope_scaling, safetensors metadata.
+(def- check-fail-cfg ((base str) (nm str) (cfg str) (ex (? str)) (early bool) (msg str)) -> i64 (!io !ffi)
+  (let ((d (cat base "/" nm)))
+    (hh/write-model d cfg ex)
+    (hh/chk! (= (hh/as-ffi-create d 800 64 0) 0) msg)
+    (hh/chk! (hh/mock-leak-free?) (cat msg ": a rejected create leaves nothing allocated or retained"))
+    (if early 0 0)))
+
+;; Malformed config.json, geometry overflow, 64-bit EOS, rope_scaling and safetensors entry regressions.
+(def- test-config-and-st-regressions ((base str) (ok-cfg str)) -> i64 (!io !ffi)
+  (check-fail-cfg base "m_mp0" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":0}" nil nil "mp=0")
+  (check-fail-cfg base "m_eps0" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rms_norm_eps\":0.0}" nil nil "eps=0")
+  (check-fail-cfg base "m_eps_inf" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rms_norm_eps\":1e300}" nil t "eps=1e300")
+  (check-fail-cfg base "m_th0" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rope_theta\":0.0}" nil nil "th=0")
+  (check-fail-cfg base "m_th_inf" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rope_theta\":1e300}" nil t "th=1e300")
+  (check-fail-cfg base "m_trunc" "{\"model_type\":\"llama\",\"hidden_size\":4294967424,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" nil nil "h trunc")
+  (check-fail-cfg base "m_qov1" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":16777217,\"num_key_value_heads\":16777217,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" nil t "qov1")
+  (check-fail-cfg base "m_qov_gqa8" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":13600000,\"num_key_value_heads\":1700000,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" nil t "qov_gqa8")
+  (check-fail-cfg base "m_qov2" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":33554433,\"num_key_value_heads\":33554433,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" nil t "qov2")
+  (check-fail-cfg base "m_ffnov" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":1073741952,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" nil t "ffnov")
+  (check-fail-cfg base "m_hov" "{\"model_type\":\"llama\",\"hidden_size\":1073741952,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" nil t "hov")
+  ;; 64-bit EOS
+  (let ((d1 (cat base "/m_eos1")) (d2 (cat base "/m_eos_eq")) (d3 (cat base "/m_eos2")))
+    (hh/write-model d1 "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"eos_token_id\":4294967297}" nil)
+    (let ((h1 (hh/as-ffi-create d1 800 64 0))) (hh/chk! (and (not (= h1 0)) (fx= (hh/as-ffi-get-info h1 6) 0)) "eos 4294967297") (hh/as-ffi-destroy h1))
+    (hh/write-model d2 "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"eos_token_id\":16}" nil)
+    (let ((h2 (hh/as-ffi-create d2 800 64 0))) (hh/chk! (and (not (= h2 0)) (fx= (hh/as-ffi-get-info h2 6) 0)) "eos==vocab") (hh/as-ffi-destroy h2))
+    (hh/write-model d3 "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"eos_token_id\":[-4294967295,2147483648,1000000000,3.5,16,15]}" nil)
+    (let ((h3 (hh/as-ffi-create d3 800 64 0))) (hh/chk! (and (not (= h3 0)) (fx= (hh/as-ffi-get-info h3 6) 1) (fx= (hh/as-ffi-get-info h3 7) 15)) "eos array") (hh/as-ffi-destroy h3)))
+  ;; Deep nested JSON + trailing garbage + llama3 rope_scaling guards + safetensors metadata + \uXXXX escape
+  (check-fail-cfg base "m_deep" (cat (s/repeat "[" 40000) (s/repeat "]" 40000)) nil nil "deep json")
+  (check-fail-cfg base "m_trail" (cat ok-cfg " trailing_garbage") nil nil "trailing json")
+  (check-fail-cfg base "m_rope_f" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":0.0,\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}}" nil nil "rope factor")
+  (check-fail-cfg base "m_rope_lo" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\"low_freq_factor\":0.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}}" nil nil "rope lo")
+  (check-fail-cfg base "m_rope_hl" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\"low_freq_factor\":4.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}}" nil nil "rope hl")
+  (check-fail-cfg base "m_rope_orig" "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":0.0}}" nil nil "rope orig")
+  (check-fail-cfg base "m_st_nonobj" ok-cfg "\"unused_extra\":123" nil "st nonobj")
+  (check-fail-cfg base "m_st_dtype" ok-cfg "\"unused_extra\":{\"dtype\":123,\"shape\":[1],\"data_offsets\":[0,0]}" nil "st dtype")
+  (check-fail-cfg base "m_st_shape" ok-cfg "\"unused_extra\":{\"dtype\":\"BF16\",\"shape\":\"bad\",\"data_offsets\":[0,0]}" nil "st shape")
+  (check-fail-cfg base "m_st_off" ok-cfg "\"unused_extra\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":42}" nil "st off")
+  (let ((du (cat base "/m_u")))
+    (hh/write-model du "{\"model_type\":\"\\u006c\\u006cama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" nil)
+    (let ((hu (hh/as-ffi-create du 800 64 0))) (hh/chk! (not (= hu 0)) "\\uXXXX in config.json") (hh/as-ffi-destroy hu)))
+  0)
+
+;; Data-region size in bytes of the safetensors file at path: file size - 8 - the little-endian header length.
+(def- st-data-bytes ((path str)) -> i64 (!io !fs-ro)
+  (let* ((s (read-file path))
+         (hl (fx+ (byte s 0) (fx+ (fx* (byte s 1) 256) (fx+ (fx* (byte s 2) 65536) (fx* (byte s 3) 16777216))))))
+    (fx- (len s) (fx+ 8 hl))))
+
+;; One extra safetensors header entry "x_extra" of dtype dt, shape text shp and data_offsets [s, e].
+(def- st-extra ((dt str) (shp str) (s i64) (e i64)) -> str
+  (cat "\"x_extra\":{\"dtype\":\"" dt "\",\"shape\":" shp ",\"data_offsets\":[" (str s) "," (str e) "]}"))
+
+;; The header JSON text of the safetensors file at path (its 8-byte length prefix decoded as in st-data-bytes).
+(def- st-header-text ((path str)) -> str (!io !fs-ro)
+  (let* ((s (read-file path))
+         (hl (fx+ (byte s 0) (fx+ (fx* (byte s 1) 256) (fx+ (fx* (byte s 2) 65536) (fx* (byte s 3) 16777216))))))
+    (s/trim (sub s 8 (fx+ 8 hl)))))
+
+;; Every legal safetensors v0.7.0 dtype (all 20 of Dtype) as extra tensors laid out contiguously from data offset off, each
+;; with its exact shape-derived byte size (bitsize * prod(shape) / 8): the 8 / 16 / 32 / 64-bit dtypes over 8 bytes, F4
+;; [16] (8 bytes) and [2,4] (4 bytes), F6_E2M3 [8] and F6_E3M2 [4,2] (6 bytes each); returns (text . end offset).
+(def- st-all-dtypes ((off i64)) -> (pair str i64)
+  (st-dtype-entries (list (list "F64" "[1]" 8) (list "I64" "[1]" 8) (list "U64" "[1]" 8) (list "C64" "[1]" 8)
+                          (list "F32" "[2]" 8) (list "I32" "[2]" 8) (list "U32" "[2]" 8) (list "F16" "[4]" 8)
+                          (list "BF16" "[4]" 8) (list "I16" "[4]" 8) (list "U16" "[4]" 8) (list "F8_E4M3" "[8]" 8)
+                          (list "F8_E5M2" "[8]" 8) (list "F8_E8M0" "[8]" 8) (list "I8" "[8]" 8) (list "U8" "[8]" 8)
+                          (list "BOOL" "[8]" 8) (list "F4" "[16]" 8) (list "F4" "[2,4]" 4) (list "F6_E2M3" "[8]" 6)
+                          (list "F6_E3M2" "[4,2]" 6))
+                    off 0 nil))
+
+;; Comma-joined "x_<k>_<dtype>" entries of ds = (dtype shape-text bytes) laid out contiguously from data offset off; returns
+;; (text . end offset).
+(def- st-dtype-entries ((ds (list any)) (off i64) (k i64) (acc (list str))) -> (pair str i64)
+  (if (null ds)
+    (cons (s/join-nonempty (reverse acc) ",") off)
+    (let ((dt (nth 0 (car ds))) (nb (nth 2 (car ds))))
+      (st-dtype-entries (cdr ds) (fx+ off nb) (fx+ k 1)
+        (cons (cat "\"x_" (str k) "_" dt "\":{\"dtype\":\"" dt "\",\"shape\":" (nth 1 (car ds))
+                   ",\"data_offsets\":[" (str off) "," (str (fx+ off nb)) "]}")
+              acc)))))
+
+;; Writes a model whose data region is the reference one (dsz bytes, header ref-hdr) extended by xbytes, with the extra
+;; header entries ex, and returns its directory.
+(def- write-st-extended ((base str) (nm str) (cfg str) (ref-hdr str) (dsz i64) (ex str) (xbytes i64)) -> str (!io !ffi)
+  (let ((d (cat base "/" nm)))
+    (hh/write-model d cfg nil)
+    (hh/write-st-header-zeros (cat d "/model.safetensors") (cat (sub ref-hdr 0 (fx- (len ref-hdr) 1)) "," ex "}") (fx+ dsz xbytes))
+    d))
+
+;; Writes a model whose safetensors header carries the extra entry ex and asserts that as_ffi_create ACCEPTS it.
+(def- check-ok-st ((base str) (nm str) (cfg str) (ex str) (msg str)) -> i64 (!io !ffi)
+  (let ((d (cat base "/" nm)))
+    (hh/write-model d cfg ex)
+    (let ((h (hh/as-ffi-create d 800 64 0)))
+      (hh/chk! (not (= h 0)) msg)
+      (hh/as-ffi-destroy h)
+      0)))
+
+(def- st-norm-bf16 () -> str "\"model.norm.weight\":{\"dtype\":\"BF16\"")
+
+;; A model whose final-norm weight has dtype dt (a 2-byte dtype keeps every offset), extended by the extra entries ex over
+;; xbytes data bytes past the reference data region of dsz bytes; returns its directory.
+(def- write-st-norm-dtype ((base str) (nm str) (cfg str) (ref-hdr str) (dsz i64) (dt str) (ex str) (xbytes i64)) -> str (!io !ffi)
+  (write-st-extended base nm cfg (s/replace-all ref-hdr (st-norm-bf16) (cat "\"model.norm.weight\":{\"dtype\":\"" dt "\""))
+                     dsz ex xbytes))
+
+;; Header-legal vs engine-loadable dtypes (Sol R2 M2): a shard with an F16 model weight (loaded through F16 -> BF16) plus
+;; unused F8_E8M0, C64, F4 and F6_E3M2 tensors opens, a model weight of a legal but unloadable dtype (I16) is refused at load
+;; time, and the 4 TiB shard bound holds at its edge (sparse files).
+(def- test-st-engine-dtypes ((base str) (ok-cfg str) (ref-hdr str) (dsz i64)) -> i64 (!io !ffi)
+  (let* ((ex (cat "\"u_e8m0\":{\"dtype\":\"F8_E8M0\",\"shape\":[4],\"data_offsets\":[" (str dsz) "," (str (fx+ dsz 4)) "]},"
+                  "\"u_c64\":{\"dtype\":\"C64\",\"shape\":[1],\"data_offsets\":[" (str (fx+ dsz 4)) "," (str (fx+ dsz 12)) "]},"
+                  "\"u_f4\":{\"dtype\":\"F4\",\"shape\":[6],\"data_offsets\":[" (str (fx+ dsz 12)) "," (str (fx+ dsz 15)) "]},"
+                  "\"u_f6\":{\"dtype\":\"F6_E3M2\",\"shape\":[4],\"data_offsets\":[" (str (fx+ dsz 15)) "," (str (fx+ dsz 18)) "]}"))
+         (d16 (write-st-norm-dtype base "m_st_f16_weight" ok-cfg ref-hdr dsz "F16" ex 18))
+         (h16 (hh/as-ffi-create d16 800 64 0))
+         (dfoo (write-st-norm-dtype base "m_st_f16_foo" ok-cfg ref-hdr dsz "F16" (st-extra "FOO" "[0]" dsz dsz) 0))
+         (di16 (write-st-norm-dtype base "m_st_i16_weight" ok-cfg ref-hdr dsz "I16" ex 18))
+         (dbig (write-st-norm-dtype base "m_st_max_shard" ok-cfg ref-hdr dsz "F16" ex 18))
+         (fbig (cat dbig "/model.safetensors")))
+    (hh/chk! (not (= h16 0)) "st: F16 model weight + unused F8_E8M0 / C64 / F4 / F6_E3M2 tensors are accepted")
+    (hh/as-ffi-destroy h16)
+    (hh/chk! (= (hh/as-ffi-create dfoo 800 64 0) 0) "st: an unknown dtype FOO beside an F16 model weight is rejected")
+    (hh/chk! (= (hh/as-ffi-create di16 800 64 0) 0) "st: a legal I16 header dtype cannot be loaded as a model weight")
+    (hh/chk! (hh/mock-leak-free?) "st: a dtype-rejected create leaves nothing allocated or retained")
+    (hh/chk! (fx= (hh/truncate-file fbig 4398046511104) 0) "st: sparse 4 TiB shard")
+    (let ((hb (hh/as-ffi-create dbig 800 64 0)))
+      (hh/chk! (not (= hb 0)) "st: a shard of exactly 4 TiB (ST_MAX_SHARD_BYTES) is accepted")
+      (hh/as-ffi-destroy hb))
+    (hh/chk! (fx= (hh/truncate-file fbig 4398046511105) 0) "st: sparse 4 TiB + 1 B shard")
+    (hh/chk! (= (hh/as-ffi-create dbig 800 64 0) 0) "st: a shard over 4 TiB is rejected")
+    (hh/chk! (fx= (hh/truncate-file fbig 0) 0) "st: release the sparse shard")
+    (hh/chk! (hh/mock-leak-free?) "st: a rejected oversized shard leaves nothing allocated or retained")))
+
+;; Section 5b: the safetensors header contract of as_st.aln. Every negative is valid except for the ONE bound it breaks (the
+;; tensors of the model cover the data region [0, dsz) exactly, so the extra entries sit at its end or overlap its start),
+;; and the positives pin the accepted edges, so dropping or weakening any single check flips one create.
+(def- test-st-header-contract ((base str) (ok-cfg str)) -> i64 (!io !ffi !fs-ro)
+  (let* ((d0 (cat base "/m_st_ref"))
+         (_w (hh/write-model d0 ok-cfg nil))
+         (dsz (st-data-bytes (cat d0 "/model.safetensors"))))
+    (check-ok-st base "m_st_end_ok" ok-cfg (st-extra "U8" "[0]" dsz dsz) "st: an empty tensor ending exactly at the data end (e == dsz) is valid")
+    (check-ok-st base "m_st_zero_dims_ok" ok-cfg (st-extra "BOOL" "[4294967296,0]" dsz dsz) "st: a 0 dim makes an empty tensor even after a huge dim")
+    (check-ok-st base "m_st_meta_ok" ok-cfg "\"__metadata__\":{\"format\":\"pt\"}" "st: Hugging Face __metadata__ {\"format\":\"pt\"} is valid")
+    ;; Every legal dtype with its exact bit-derived byte size (contiguous after the model's tensors) is accepted, and one
+    ;; byte too many for F64 [1] is rejected.
+    (let* ((ref-hdr (st-header-text (cat d0 "/model.safetensors")))
+           (all (st-all-dtypes dsz))
+           (dok (write-st-extended base "m_st_dtypes_ok" ok-cfg ref-hdr dsz (car all) (fx- (cdr all) dsz)))
+           (h (hh/as-ffi-create dok 800 64 0))
+           (dbad (write-st-extended base "m_st_dtype_size_bad" ok-cfg ref-hdr dsz
+                                    (st-extra "F64" "[1]" dsz (fx+ dsz 9)) 9)))
+      (hh/chk! (fx= (fx- (cdr all) dsz) 160) "st: the 21 dtype fixtures cover 160 data bytes")
+      (hh/chk! (not (= h 0)) "st: all 20 legal safetensors v0.7.0 dtypes with exact bit-derived byte sizes are valid")
+      (hh/as-ffi-destroy h)
+      (hh/chk! (= (hh/as-ffi-create dbad 800 64 0) 0) "st: F64 [1] over 9 bytes is a byte-size mismatch")
+      (hh/chk! (hh/mock-leak-free?) "st: a rejected create leaves nothing allocated or retained")
+      (test-st-engine-dtypes base ok-cfg ref-hdr dsz))
+    (check-fail-cfg base "m_st_neg_start" ok-cfg (st-extra "U8" "[1]" -1 0) nil "st: data_offsets start < 0")
+    (check-fail-cfg base "m_st_start_gt_end" ok-cfg (st-extra "U8" "[0]" dsz (fx- dsz 1)) nil "st: data_offsets start > end")
+    (check-fail-cfg base "m_st_past_end" ok-cfg (st-extra "U8" "[1]" dsz (fx+ dsz 1)) nil "st: data_offsets end > data size")
+    (check-fail-cfg base "m_st_neg_dim" ok-cfg (st-extra "U8" "[0,-1]" dsz dsz) nil "st: negative shape dim")
+    (check-fail-cfg base "m_st_float_dim" ok-cfg (st-extra "U8" "[0.0]" dsz dsz) nil "st: float shape dim")
+    (check-fail-cfg base "m_st_unknown_dtype" ok-cfg (st-extra "Q4" "[0]" dsz dsz) nil "st: unknown dtype")
+    (check-fail-cfg base "m_st_size_mismatch" ok-cfg (st-extra "BF16" "[1]" dsz (fx+ dsz 1)) nil "st: shape * dtype size != byte size")
+    (check-fail-cfg base "m_st_overflow" ok-cfg (st-extra "U8" "[4294967296,4294967296,4294967296]" dsz dsz) nil
+                    "st: shape product overflow")
+    (check-fail-cfg base "m_st_overlap" ok-cfg (st-extra "U8" "[1]" 0 1) nil "st: overlapping tensor data ranges")
+    (check-fail-cfg base "m_st_overlap_tail" ok-cfg (st-extra "U8" "[1]" (fx- dsz 1) dsz) nil "st: a range overlapping the LAST tensor")
+    (check-fail-cfg base "m_st_offs3" ok-cfg
+                    (cat "\"x_extra\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[" (str dsz) "," (str dsz) ",0]}") nil
+                    "st: data_offsets with 3 entries")
+    ;; Inverted data_offsets (start > end) inside the data region, whose negative byte size the saturating count used to
+    ;; match (Neon R2 repros): rejected by the unconditional s <= e bound.
+    (check-fail-cfg base "m_st_inv_bf16" ok-cfg
+                    (cat "\"bad_inv\":{\"dtype\":\"BF16\",\"shape\":[1,2],\"data_offsets\":[" (str dsz) "," (str (fx- dsz 4)) "]}")
+                    nil "st: BF16 [1,2] over data_offsets [off, off-4]")
+    (check-fail-cfg base "m_st_inv_u8" ok-cfg
+                    (cat "\"bad_inv\":{\"dtype\":\"U8\",\"shape\":[999,2],\"data_offsets\":[" (str dsz) "," (str (fx- dsz 2)) "]}")
+                    nil "st: U8 [999,2] over data_offsets [off, off-2]")
+    ;; Sub-byte dtypes follow safetensors exactly: prod(shape) * bits must be a whole number of bytes equal to e - s.
+    (check-fail-cfg base "m_st_f4_misaligned" ok-cfg (st-extra "F4" "[3]" (fx- dsz 2) dsz) nil "st: F4 [3] (12 bits) is misaligned")
+    (check-fail-cfg base "m_st_f4_size" ok-cfg (st-extra "F4" "[2]" (fx- dsz 2) dsz) nil "st: F4 [2] is 1 byte, not 2")
+    (check-fail-cfg base "m_st_f6_misaligned" ok-cfg (st-extra "F6_E2M3" "[5]" (fx- dsz 4) dsz) nil
+                    "st: F6_E2M3 [5] (30 bits) is misaligned")
+    (check-fail-cfg base "m_st_foo_dtype" ok-cfg (st-extra "FOO" "[1]" dsz (fx+ dsz 1)) nil "st: bogus dtype FOO")
+    (check-fail-cfg base "m_st_meta_str" ok-cfg "\"__metadata__\":\"pt\"" nil "st: scalar __metadata__")
+    (check-fail-cfg base "m_st_meta_arr" ok-cfg "\"__metadata__\":[1]" nil "st: array __metadata__")
+    0))
+
+;; Section 8: real-shaped Llama-3.1 / Qwen3 configs, EOS dedupe, KV auto-sizing and max_position_embeddings bounds, read
+;; through the public AsModelInfo (as_engine_create out_info) and as_ffi_get_info. AsModelInfo byte offsets: 0 arch,
+;; 16 num_hidden_layers, 24 num_kv_heads, 28 head_dim, 36 max_position_emb, 40 num_kv_blocks, 48 has_qk_norm,
+;; 52..64 eos_ids, 68 num_eos_ids, 76 rope_theta (f32), 80 weight_bytes, 88 kv_cache_bytes, 96 scratch_bytes.
+(def- mi-i32 ((ib int) (off i64)) -> i64 !ffi (ffi-read-i32 ib off))
+;; i64 field at byte offset off of the AsModelInfo buffer ib.
+(def- mi-i64 ((ib int) (off i64)) -> i64 !ffi (ffi-read-i64 ib off))
+
+;; Llama-3.1 shaped 3-layer GQA-2 config with llama3 rope_scaling and a duplicated EOS list.
+(def- test-real-llama31 ((base str)) -> i64 (!io !ffi)
+  (let* ((d (cat base "/m_llama31_pos"))
+         (cfg (cat "{\"model_type\":\"llama\",\"hidden_size\":512,\"intermediate_size\":512,"
+                   "\"num_hidden_layers\":3,\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+                   "\"vocab_size\":16,\"max_position_embeddings\":4096,\"rope_theta\":500000,"
+                   "\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\"low_freq_factor\":1.0,"
+                   "\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192},"
+                   "\"eos_token_id\":[2,5,2,9,12]}\n"))
+         (_w (hh/write-model-ex d cfg 3 4 2 nil 16 nil "    "))
+         (ib (hh/c-calloc 1 512))
+         (eg1 (hh/as-engine-create d 1.0 64 1 ib))
+         (_g (hh/chk! (and (= eg1 0) (hh/mock-leak-free?)) "enable_graphs=1 fails closed before any resource is touched"))
+         (eng (hh/as-engine-create d 1.0 64 0 ib))
+         (bpb 49152))
+    (hh/chk! (not (= eng 0)) "Llama-3.1 shaped config must load")
+    (hh/chk! (and (fx= (mi-i32 ib 28) 128) (fx= (mi-i32 ib 24) 2) (fx= (mi-i32 ib 16) 3)
+                  (f64= (ffi-read-f32 ib 76) 500000.0)) "llama31 geom")
+    (hh/chk! (and (fx= (mi-i32 ib 68) 4) (fx= (mi-i32 ib 52) 2) (fx= (mi-i32 ib 56) 5)
+                  (fx= (mi-i32 ib 60) 9) (fx= (mi-i32 ib 64) 12)) "llama31 eos dedupe")
+    (hh/chk! (and (fx= (mi-i32 ib 40) 64) (fx= (mi-i64 ib 88) (fx* 64 bpb))) "llama31 kv_cache_bytes")
+    (hh/chk! (= (hh/mock-mem-used) (fx+ (fx+ (mi-i64 ib 80) (mi-i64 ib 88)) (mi-i64 ib 96)))
+             "device bytes == weight_bytes + kv_cache_bytes + scratch_bytes")
+    (hh/as-ffi-reset-step eng 0 0) (hh/as-ffi-reset-step eng 1 1)
+    (hh/as-ffi-reset-step eng 2 2) (hh/as-ffi-set-pure-decode eng 2 2)
+    (hh/chk! (and (fx= (hh/desc-pure-decode eng 0) 0) (fx= (hh/desc-pure-decode eng 1) 1))
+             "reset_step / set_pure_decode on slot 2 clobber neither pipeline slot")
+    (hh/c-free ib)
+    (hh/as-engine-destroy eng)
+    (hh/chk! (hh/mock-leak-free?) "Llama-3.1 engine destroy leaks nothing")))
+
+;; Qwen3 shaped config: arch, QK-Norm, rope_theta and the 4-entry EOS cap.
+(def- test-real-qwen3 ((base str)) -> i64 (!io !ffi)
+  (let* ((d (cat base "/m_qwen3_pos"))
+         (cfg "{\"model_type\":\"qwen3\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"vocab_size\":16,\"max_position_embeddings\":2048,\"rope_theta\":1000000,\"eos_token_id\":[0,1,2,3,15]}\n")
+         (_w (hh/write-model-ex d cfg 1 1 1 t 16 nil "  "))
+         (ib (hh/c-calloc 1 512)) (eng (hh/as-engine-create d 0.8 64 0 ib)))
+    (hh/chk! (not (= eng 0)) "Qwen3 config must load")
+    (hh/chk! (and (fx= (mi-i32 ib 0) 1) (fx= (mi-i32 ib 48) 1) (f64= (ffi-read-f32 ib 76) 1000000.0) (fx= (mi-i32 ib 68) 4))
+             "Qwen3 fields")
+    (hh/chk! (and (fx= (mi-i32 ib 52) 0) (fx= (mi-i32 ib 64) 3)) "Qwen3 eos cap 4")
+    (hh/c-free ib)
+    (hh/as-engine-destroy eng)
+    0))
+
+;; KV auto-sizing (max_kv_blocks=0) from cuMemGetInfo_v2 under a 1 GiB mock budget, max_kv_blocks / util_milli bounds and
+;; enable_graphs != 0 fail-closed rejection, then max_position_embeddings = 1 / INT32_MAX.
+(def- test-real-kv-bounds ((base str)) -> i64 (!io !ffi)
+  (let ((d (cat base "/m_auto_kv")))
+    (hh/write-model-ex d "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}" 1 1 1 nil 16 nil "")
+    (hh/mock-set-mem-total 1073741824)
+    (let ((h0 (hh/as-ffi-create d 800 0 0)))
+      (hh/chk! (not (= h0 0)) "auto-size max_kv_blocks=0")
+      (hh/chk! (and (fx> (hh/as-ffi-get-info h0 2) 64) (fx< (hh/as-ffi-get-info h0 2) 120000)
+                    (fx= (hh/as-ffi-get-info h0 11) (fx* (hh/as-ffi-get-info h0 2) 8192))) "auto-size kv exact")
+      (hh/as-ffi-destroy h0))
+    (hh/chk! (and (= (hh/as-ffi-create d 800 0 3) 0) (= (hh/as-ffi-create d 800 64 (+ 4294967296 2)) 0)
+                  (= (hh/as-ffi-create d 800 64 -1) 0) (hh/mock-leak-free?)) "enable_graphs != 0 fails closed")
+    (hh/chk! (= (hh/as-ffi-create d 800 (+ (k-i32-max) 1) 0) 0) "max_kv_blocks=INT32_MAX+1 fail")
+    (hh/mock-set-mem-total 1099511627776)
+    (let ((h1 (hh/as-ffi-create d 1 64 0)))
+      (hh/chk! (not (= h1 0)) "util_milli=1")
+      (hh/as-ffi-destroy h1))
+    (hh/mock-set-mem-total 68719476736)
+    (let ((d1 (cat base "/m_mp_min1")) (d2 (cat base "/m_mp_max32")) (ib (hh/c-calloc 1 512)))
+      (hh/write-model-ex d1 "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":1,\"eos_token_id\":3.5}" 1 1 1 nil 16 nil "")
+      (let ((e1 (hh/as-engine-create d1 0.8 64 0 ib)))
+        (hh/chk! (and (not (= e1 0)) (fx= (mi-i32 ib 36) 1) (fx= (mi-i32 ib 68) 0)) "max_pos=1 eos=3.5")
+        (hh/as-engine-destroy e1))
+      (hh/write-model-ex d2 "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2147483647}" 1 1 1 nil 16 nil "")
+      (let ((e2 (hh/as-engine-create d2 0.8 64 0 ib)))
+        (hh/chk! (and (not (= e2 0)) (fx= (mi-i32 ib 36) (k-i32-max))) "max_pos=INT32_MAX")
+        (hh/as-engine-destroy e2))
+      (hh/c-free ib))
+    (hh/chk! (hh/mock-leak-free?) "real-model / KV-bound engines leak nothing")))
+
+;; Section 7: AlienFSM + speculative-decode public-ABI regressions (the legacy as_fsm.h / sampler-emulator internals are
+;; gone; the Pure-Alien FSM compiler is reached ONLY through as_ffi_compile_fsm / fsm_start_state / fsm_advance_host).
+(def- encode-cp ((cp i64)) -> str
+  (cond
+    ((fx< cp 128) (bytes-byte cp))
+    ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+    (t (cat (bytes-byte (fxor 224 (fxshr cp 12)))
+            (cat (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fxor 128 (fxand cp 63))))))))
+
+(def- json-esc ((u8 str)) -> str
+  (let ((n (len u8)))
+    (cat "\"" (json-esc-loop u8 0 n nil) "\"")))
+
+;; Lowercase hex digit of d (0..15).
+(def- hex-ch ((d i64)) -> str (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+;; JSON-escapes the UTF-8 bytes u8[i..n) into acc (reversed pieces).
+(def- json-esc-loop ((u8 str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let ((c (byte u8 i)))
+      (cond
+        ((fx= c 34) (json-esc-loop u8 (fx+ i 1) n (cons "\\\"" acc)))
+        ((fx= c 92) (json-esc-loop u8 (fx+ i 1) n (cons "\\\\" acc)))
+        ((fx< c 32) (json-esc-loop u8 (fx+ i 1) n (cons (cat "\\u00" (cat (hex-ch (fxshr c 4)) (hex-ch (fxand c 15)))) acc)))
+        (t (json-esc-loop u8 (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+
+
+;; GPT-2 ByteLevel byte -> code point (printable Latin-1 bytes map to themselves, the other 68 bytes to 256 + n in order).
+(def- b2u-cp ((b i64)) -> i64
+  (if (or (and (fx>= b 33) (fx<= b 126)) (and (fx>= b 161) (fx<= b 172)) (fx>= b 174)) b
+    (fx+ 256 (b2u-rank b 0 0))))
+
+;; Rank of byte b among the non-printable bytes below it (counted from c with acc so far).
+(def- b2u-rank ((b i64) (c i64) (acc i64)) -> i64
+  (cond ((fx>= c b) acc)
+        ((or (and (fx>= c 33) (fx<= c 126)) (and (fx>= c 161) (fx<= c 172)) (fx>= c 174)) (b2u-rank b (fx+ c 1) acc))
+        (t (b2u-rank b (fx+ c 1) (fx+ acc 1)))))
+
+;; Comma-joined `"<GPT-2 byte spelling>":<id>` vocab entries for the 128 single-byte tokens 0..127.
+(def- build-tok-entries ((b i64) (acc (list str))) -> str
+  (if (fx>= b 128) (string-join (reverse acc) ",")
+    (build-tok-entries (fx+ b 1) (cons (cat (json-esc (encode-cp (b2u-cp b))) ":" (str b)) acc))))
+
+;; Writes a HuggingFace tokenizer.json with the 128 single-byte tokens (plus <|endoftext|> = 128 and </s> = 129 when inc-eos)
+;; and, when noise, decoy `vocab` / `model` keys outside model.vocab.
+(def- write-tok-json ((path str) (inc-eos bool) (noise bool)) -> i64 (!io !ffi)
+  (hh/write-zeros-file path
+    (cat "{"
+         (if noise "\"added_tokens\":[{\"id\":128,\"content\":\"model\"},{\"id\":129,\"content\":\"vocab\"}],\"noise\":[\"vocab\",{\"bad\":0}],\"meta\":{\"vocab\":[\"not_obj\"]}," "")
+         "\"model\":{\"type\":\"BPE\",\"note\":[\"vocab\",{\"bad\":1}],\"alt\":{\"vocab\":[\"not_obj\"]},\"vocab\":{"
+         (build-tok-entries 0 nil)
+         (if inc-eos ",\"<|endoftext|>\":128,\"</s>\":129" "")
+         "}}}")))
+
+;; Advances schema sid from state st over the bytes s-v[i..n) (one token per byte); returns the final state.
+(def- advance-str ((hf int) (sid i64) (st i64) (s-v str) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) st
+    (let ((ns (hh/as-ffi-fsm-advance-host hf sid st (byte s-v i))))
+      (hh/chk! (fx>= ns 0) "valid JSON prefix advances")
+      (advance-str hf sid ns s-v (fx+ i 1) n))))
+
+;; Compiles k distinct const schemas on hf (filling schema slots); returns 0.
+(def- fill-lru-schemas ((hf int) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= k 64) 0
+    (let ((ks (hh/as-ffi-compile-fsm hf (cat "{\"const\":\"v" (str k) "\"}"))))
+      (hh/chk! (fx>= ks 0) "LRU schema compile")
+      (hh/as-ffi-fsm-release hf ks)
+      (fill-lru-schemas hf (fx+ k 1)))))
+
+
+;; `{"anyOf":[{"type":"number"}, ...]}` with k alternatives.
+(def- anyof-numbers ((k i64)) -> str
+  (cat "{\"anyOf\":[" (string-join (anyof-items k nil) ",") "]}"))
+
+;; k copies of the `{"type":"number"}` alternative.
+(def- anyof-items ((k i64) (acc (list str))) -> (list str)
+  (if (fx<= k 0) acc (anyof-items (fx- k 1) (cons "{\"type\":\"number\"}" acc))))
+
+;; 7b / 7c: tokenizer-aware FSM compile (numbers, minLength cap), EOS DEAD mid-string / DONE at accept, out-of-range states,
+;; and 64 compile + release cycles that reuse released schema slots.
+(def- test-fsm-compile ((hf int)) -> i64 (!io !ffi)
+  (let ((sf1 (hh/as-ffi-compile-fsm hf "{\"const\":1e30}")))
+    (hh/chk! (fx>= sf1 0) "const 1e30 compile") (hh/as-ffi-fsm-release hf sf1))
+  (hh/chk! (fx< (hh/as-ffi-compile-fsm hf "{\"type\":\"string\",\"minLength\":1e50}") 0) "minLength 1e50 fail")
+  ;; The legacy C++ compiler accepted anyOf up to a 472-alternative DFA work cap; the Pure-Alien compiler rejects every
+  ;; anyOf fail-closed (no unconstrained / unbounded union DFA), with 1 and 473 alternatives alike.
+  (hh/chk! (and (fx< (hh/as-ffi-compile-fsm hf (anyof-numbers 1)) 0) (fx< (hh/as-ffi-compile-fsm hf (anyof-numbers 473)) 0))
+           "anyOf schemas rejected fail-closed")
+  (let* ((sid (hh/as-ffi-compile-fsm hf "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"))
+         (_c (hh/chk! (fx>= sid 0) "7b object schema compile"))
+         (st0 (hh/as-ffi-fsm-start-state hf sid))
+         (_s (hh/chk! (fx>= st0 0) "start_state"))
+         (st1 (advance-str hf sid st0 "{\"name\":\"" 0 9)))
+    (hh/chk! (fx= (hh/as-ffi-fsm-advance-host hf sid st1 128) -1) "EOS 128 DEAD mid-str")
+    (hh/chk! (fx= (hh/as-ffi-fsm-advance-host hf sid st1 129) -1) "EOS 129 DEAD mid-str")
+    (let ((st2 (advance-str hf sid st1 "\"}" 0 2)))
+      (hh/chk! (and (fx= (hh/as-ffi-fsm-advance-host hf sid st2 128) -2)
+                    (fx= (hh/as-ffi-fsm-advance-host hf sid st2 129) -2)) "EOS DONE at accept"))
+    (hh/chk! (and (fx= (hh/as-ffi-fsm-advance-host hf sid -2 65) -2)
+                  (fx= (hh/as-ffi-fsm-advance-host hf sid -1 65) -1)
+                  (fx= (hh/as-ffi-fsm-advance-host hf sid -99 65) -1)
+                  (fx= (hh/as-ffi-fsm-advance-host hf sid 999999 65) -1)) "OOB states")
+    (hh/as-ffi-fsm-release hf sid)
+    ;; C-ABI parity of the OpenAI json_object sentinel: `__json_object__` compiles to the generic JSON object grammar
+    ;; (`{"type":"object"}`): an object is accepted (EOS DONE after the closing brace), an array start is dead.
+    (let* ((jo (hh/as-ffi-compile-fsm hf "__json_object__"))
+           (_j (hh/chk! (fx>= jo 0) "__json_object__ compiles (generic JSON object grammar)"))
+           (j0 (hh/as-ffi-fsm-start-state hf jo))
+           (j1 (advance-str hf jo j0 "{\"a\":[1,\"x\"]}" 0 13)))
+      (hh/chk! (fx= (hh/as-ffi-fsm-advance-host hf jo j1 128) -2) "__json_object__ accepts a JSON object (EOS DONE)")
+      (hh/chk! (fx= (hh/as-ffi-fsm-advance-host hf jo j0 91) -1) "__json_object__ rejects a top-level array")
+      (hh/chk! (fx< (hh/as-ffi-compile-fsm hf "__json_object_") 0) "a near-miss sentinel is not a JSON schema")
+      (hh/as-ffi-fsm-release hf jo))
+    (fill-lru-schemas hf 0)
+    (let ((sid-ev (hh/as-ffi-compile-fsm hf "{\"const\":\"trigger_evict\"}")))
+      (hh/chk! (fx>= sid-ev 0) "7c compile after 64 compile + release cycles")
+      sid-ev)))
+
+;; 7e: speculative-verify launch validation through direct host-descriptor writes (spec_k = 1 over a 2-token prefill):
+;; an INT32_MAX position overflows (-33) and a temperature above the 1e-5 greedy epsilon is rejected (-34; the legacy
+;; engine reported both as -6).
+(def- test-spec-validation ((hf int)) -> i64 (!io !ffi)
+  ;; 7e: Speculative launch validation
+  (hh/as-ffi-reset-step hf 0 0) (hh/chk! (fx= (hh/as-ffi-bind-fsm hf 0 0 -1 -1) 0) "7e unbind")
+  (hh/chk! (fx= (hh/as-ffi-add-block-delta hf 0 0 0 0) 0) "7e bd0")
+  (hh/desc-set-i32 hf 0 9 0 1) (hh/desc-set-i32 hf 0 10 0 2) (hh/desc-set-i32 hf 0 11 0 2)
+  (hh/desc-set-i32 hf 0 12 0 0) (hh/desc-set-i32 hf 0 13 0 1)
+  (hh/desc-set-i32 hf 0 5 0 0) (hh/desc-set-i32 hf 0 7 0 0)
+  (hh/desc-set-i32 hf 0 6 0 2) (hh/desc-set-i32 hf 0 4 0 2)
+  (hh/desc-set-i32 hf 0 3 0 0) (hh/desc-set-i32 hf 0 3 1 0)
+  (hh/desc-set-i32 hf 0 8 0 0) (hh/desc-set-i32 hf 0 8 1 1)
+  (hh/desc-set-i32 hf 0 14 0 -1) (hh/desc-set-i32 hf 0 14 1 -1)
+  (hh/desc-set-i32 hf 0 15 0 1) (hh/desc-set-i32 hf 0 15 1 2)
+  (hh/desc-set-i32 hf 0 16 0 2) (hh/desc-set-f32 hf 0 2 0 1.0)
+  (hh/desc-set-f32 hf 0 1 0 0.0) (hh/desc-set-f32 hf 0 1 1 0.0)
+  (hh/desc-set-f32 hf 0 0 0 1.0) (hh/desc-set-f32 hf 0 0 1 1.0)
+  (hh/desc-set-i32 hf 0 0 0 (k-i32-max)) (hh/desc-set-i32 hf 0 0 1 (k-i32-min))
+  (hh/chk! (fx= (hh/as-engine-launch-step hf 0) -33) "7e INT32_MAX pos overflow (-33)")
+  (hh/desc-set-i32 hf 0 0 0 0) (hh/desc-set-i32 hf 0 0 1 1)
+  (hh/desc-set-f32 hf 0 1 0 5e-6) (hh/desc-set-f32 hf 0 1 1 5e-6)
+  (hh/desc-set-i32 hf 0 17 0 4) (hh/desc-set-f32 hf 0 0 0 0.5)
+  (hh/chk! (and (fx= (hh/as-engine-launch-step hf 0) 0) (fx= (hh/as-engine-wait-step hf 0) 0)) "7e temp=5e-6 greedy")
+  (hh/desc-set-f32 hf 0 1 0 1e-5) (hh/desc-set-f32 hf 0 1 1 1e-5)
+  (hh/chk! (and (fx= (hh/as-engine-launch-step hf 0) 0) (fx= (hh/as-engine-wait-step hf 0) 0)) "7e temp=1e-5 greedy")
+  (hh/desc-set-f32 hf 0 1 0 2e-5)
+  (hh/chk! (fx= (hh/as-engine-launch-step hf 0) -34) "7e temp=2e-5 rejected (-34)")
+  0)
+
+;; FSM model (vocab 136, EOS 128 / 129) + tokenizer with decoy keys; runs 7b / 7c / 7e.
+(def- test-wave3-fsm-and-spec ((base str)) -> i64 (!io !ffi)
+  (let* ((mf (cat base "/m_fsm_eos"))
+         (_w (hh/write-model-ex mf "{\"model_type\":\"qwen3\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":136,\"max_position_embeddings\":2048,\"eos_token_id\":[128,129]}" 1 1 1 t 136 nil ""))
+         (_t (write-tok-json (cat mf "/tokenizer.json") t t))
+         (hf (hh/as-ffi-create mf 800 64 0)))
+    (hh/chk! (not (= hf 0)) "7b FSM model + tokenizer create")
+    (let ((sid-ev (test-fsm-compile hf)))
+      (test-spec-validation hf)
+      (hh/as-ffi-fsm-release hf sid-ev))
+    (hh/as-ffi-destroy hf)
+    (hh/chk! (hh/mock-leak-free?) "FSM engine destroy leaks nothing")))
+
+;; Create-argument validation: invalid gpu_mem_util / util_milli / max_kv_blocks reject before any device, pinned or
+;; context resource is touched.
+(def- test-create-args ((m-ok str)) -> i64 (!io !ffi)
+  (let ((ib (hh/c-calloc 1 512)))
+    (hh/chk! (and (= (hh/as-ffi-create m-ok 0 64 0) 0) (= (hh/as-ffi-create m-ok -100 64 0) 0)
+                  (= (hh/as-ffi-create m-ok 1001 64 0) 0) (= (hh/as-ffi-create m-ok 1500 64 0) 0)
+                  (= (hh/as-ffi-create m-ok 800 -1 0) 0) (= (hh/as-ffi-create m-ok 800 (+ (k-hi-slot) 64) 0) 0)
+                  (hh/mock-leak-free?)) "ffi create bad args")
+    (test-bad-utils m-ok (list 1.5 1.001 0.0 -0.5 -1e30 (k-nan) (k-pos-inf) (k-neg-inf)) ib)
+    (hh/chk! (and (= (hh/as-engine-create m-ok 0.8 -5 0 ib) 0) (hh/mock-leak-free?)) "direct neg max_kv_blocks")
+    (hh/c-free ib)
+    0))
+
+;; Pure-decode mode normalization, 64-bit truncation guards, slot_bad witness and launch invariants on one live engine.
+(def- test-live-engine ((base str) (m-ok str)) -> i64 (!io !ffi)
+  (let ((h (hh/as-ffi-create m-ok 800 256 0)))
+    (hh/chk! (not (= h 0)) "valid model create (256 KV blocks: one 2048-token sequence maps 128)")
+    (hh/chk! (fx>= (hh/as-ffi-unix-time-sec) 1700000000) "unix_time_sec")
+    (hh/as-ffi-reset-step h 0 2) (hh/chk! (fx= (hh/desc-pure-decode h 0) 2) "cascade 2")
+    (hh/as-ffi-set-pure-decode h 0 1) (hh/chk! (fx= (hh/desc-pure-decode h 0) 1) "mode 1")
+    (hh/as-ffi-set-pure-decode h 0 2) (hh/chk! (fx= (hh/desc-pure-decode h 0) 2) "mode 2")
+    (hh/as-ffi-set-pure-decode h (k-hi-slot) 0) (hh/chk! (fx= (hh/desc-pure-decode h 0) 2) "hi_slot no clobber")
+    (test-ffi-64bit-trunc h)
+    (test-slot-bad-witness h)
+    (test-diag-and-launch-invariants base h)
+    (hh/as-ffi-destroy h)
+    (hh/chk! (hh/mock-leak-free?) "live engine destroy leaks nothing")))
+
+;; Pins every hh/desc-field-off against `<field-id> <offsetof>` lines the driver printed from the real alien_serve_cuda.h.
+(def- check-desc-offsets ((lines (list str)) (n i64)) -> i64 (!io !ffi)
+  (if (null lines) n
+    (let ((ws (s/split-ws (s/trim (car lines)))))
+      (if (fx< (len ws) 2) (check-desc-offsets (cdr lines) n)
+        (let ((fd (int (nth 0 ws))) (off (int (nth 1 ws))))
+          (hh/chk! (fx= (hh/desc-field-off fd) off) (cat "AsStepDesc field " (str fd) " offset " (str off)))
+          (check-desc-offsets (cdr lines) (fx+ n 1)))))))
+
+;; Entrypoint: alien_serve_host_core <tmp-base-dir> <desc-offsets-file>
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let* ((av (sys-argv))
+         (base (if (fx> (len av) 1) (nth 1 av) "/tmp/as_host_aln"))
+         (_o (hh/chk! (and (fx> (len av) 2) (fx= (check-desc-offsets (s/split-lines (read-file (nth 2 av))) 0) 21))
+                      "all 21 AsStepDesc field offsets pinned against offsetof()"))
+         (ok-cfg "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048}")
+         (m-ok (cat base "/m_ok")))
+    (hh/c-mkdir base 493)
+    (hh/write-model m-ok ok-cfg nil)
+    (test-create-args m-ok)
+    (test-live-engine base m-ok)
+    (test-config-and-st-regressions base ok-cfg)
+    (test-st-header-contract base ok-cfg)
+    (test-real-llama31 base)
+    (test-real-qwen3 base)
+    (test-real-kv-bounds base)
+    (test-wave3-fsm-and-spec base)
+    (print "[PASS] alien_serve_host_test: public-ABI host validation against libalien_serve_cuda.so (create args, FFI 64-bit bounds, slot_bad (-16), launch / descriptor invariants, diagnostics, config.json + safetensors, Llama-3.1 / Qwen3 geometry + KV sizing, AlienFSM + spec validation) passed!")
+    0))

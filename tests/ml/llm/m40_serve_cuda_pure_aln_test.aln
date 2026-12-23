@@ -11,9 +11,9 @@
 ;;;    (0 `GLOBAL DEFAULT`), and no emitted Serve PTX touches memory (ld.*, atom, red, cp.async, st) through a nullable
 ;;;    `desc` / `d_shared_blks` pointer without a predicate proving it non-null (CFG fixed-point taint / proof check
 ;;;    over all 11 modules, with 22 negative and 6 positive self-test fixtures and an O(V+E) scaling check).
-;;; 5. libalien_serve_pure.so links cleanly (+0 C LOC, real as_cu_drv.o) with exact 48 as_* exports,
+;;; 5. libalien_serve_cuda.so links cleanly (+0 C LOC, real as_cu_drv.o) with exact 48 as_* exports,
 ;;;    DF_1_NODELETE, and zero libcudart/libcublas.
-;;; 6. Strict mock libcuda.so.1 E2E execution through REAL production libalien_serve_pure.so
+;;; 6. Strict mock libcuda.so.1 E2E execution through REAL production libalien_serve_cuda.so
 ;;;    (including REAL h100_cu_driver.c!) enforces: caller CUDA context preserved identically (foreign and
 ;;;    NULL contexts) across create/launch/wait/poll/diagnostics/FSM/destroy and every failure path,
 ;;;    buffer-extent checks, pinned host buffers, cuMemGetInfo_v2 gpu_mem_util KV sizing + OOM fail-closed,
@@ -53,9 +53,13 @@
 ;;;    races); exactly ONE k_detect_shared_prefix launch for a 64-layer forced-cascade step; the dg-begin restore-failure pin
 ;;;    (cuStreamCreate injection); 400-cycle FSM compile / release heap flatness; and 8 ptxas-valid non-canonical PTX spellings
 ;;;    (bracket whitespace, comments, two statements per line, `L: insn`) that the CFG gate flags.
+;;; 12. Round 12 (Phase 2 cutover): the CFG gate checks every kernel line against a strict whitelist of canonical shapes, with 5
+;;;    more ptxas-valid negatives (`L:insn`, `@ %p`, a split instruction, `{ insn`, a guard alone on its line) assembled under
+;;;    both ptxas 12.9 and 13.5; a TP=1 engine configured with P2P reports requested P2P, active AUTO and last-step AUTO.
 
 (import sh :as sh)
 (import str :as s)
+(import alien_serve_mock_libcuda :as mlc)
 
 ;; Counts non-overlapping occurrences of sub in s starting at pos.
 (def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
@@ -342,10 +346,12 @@
       ((pred-op? op) (do-pred st g op dst srcs))
       (t (do-flow st g op dst srcs)))))
 
-;; Parses one trimmed PTX instruction line into (list guard opcode operands); guard is "%p" / "!%p" or "".
+;; Parses one trimmed PTX instruction line into (list guard opcode operands); guard is "%p" / "!%p" or "". A guard is taken
+;; ONLY from a canonical first token (`@%p` / `@!%p`, see guard-token?): `@ %p insn`, a guard alone on its line or any other
+;; spelling is parsed as an unguarded statement (and odd-line? counts the line as a violation anyway).
 (def- parse-ins ((line str)) -> any
-  (let* ((gd (s/starts-with line "@"))
-         (sp0 (string-find line " " 0))
+  (let* ((sp0 (string-find line " " 0))
+         (gd (and (fx> sp0 0) (guard-token? (sub line 0 sp0))))
          (g (if gd (sub line 1 sp0) ""))
          (body (if gd (s/trim (sub line (fx+ sp0 1) (len line))) line))
          (sp (string-find body " " 0)))
@@ -466,45 +472,152 @@
        (final-pass (cdr blocks) ins (fx+ i 1) nm (fx+ viol (nth 4 st)) (fx+ nl (nth 5 st)))))
     (t (final-pass (cdr blocks) ins (fx+ i 1) nm viol nl))))
 
-;; Round 11 (Sol L1 / Opus L1): the gate parses ONE canonical statement per line, so a line it cannot parse soundly fails
-;; CLOSED (one violation each, wherever it sits): a comment inside or after a statement (`//`, `/*`, `*/`; a line that IS a
-;; `//` comment is skipped), a second statement (a `;` before the end of the line) and a label in front of an instruction
-;; (`L: insn`). A label in front of a directive (`$Ltab: .branchtargets ...`) declares a branch table, not code.
-(def- odd-line? ((l str)) -> bool
-  (let ((semi (string-find l ";" 0))
-        (sp (string-find l " " 0)))
-    (and (not (s/starts-with l "//"))
-         (or (has? l "//") (has? l "/*") (has? l "*/")
-             (and (fx>= semi 0) (fx< semi (fx- (len l) 1)))
-             (and (fx> sp 0) (s/ends-with (sub l 0 sp) ":") (not (s/starts-with (s/trim (sub l sp (len l))) ".")))))))
+;; Round 12 (Opus R11 L1 + Sol R11 L1): the gate parses ONE canonical statement per line, so every line is checked against a
+;; strict WHITELIST of the shapes the emitter writes and any other line fails CLOSED (one violation each, wherever it sits):
+;;   - blank, a whole-line `//` comment, `{`, `}` or `)` alone;
+;;   - a directive: `.` + text with no comment, brace or `@`, whose only `;` (if any) is its last byte;
+;;   - a label alone (IDENT `:`, IDENT = [A-Za-z_$%][A-Za-z0-9_$]*) or a label in front of a directive (a branch table
+;;     `$Ltab: .branchtargets ...;` declares data, not code);
+;;   - an instruction: [`@%p` | `@!%p` SP] opcode [SP operands] `;`, the `;` being its last byte, the opcode a known PTX
+;;     mnemonic root plus `.`-modifiers of [a-z0-9_] (a `::` state-space qualifier may join two of them), the operands only
+;;     register / address / immediate / vector bytes with balanced `[]` and `{}`.
+;; Rejected by construction: a comment inside or after a statement, two statements on a line, `L: insn`, a label fused to its
+;; instruction (`L_x:ld...`), a space between `@` and the predicate, a guard alone on its line, an instruction split across
+;; lines, and an instruction sharing a line with `{` or `}`.
+
+;; True iff byte c is an ASCII digit.
+(def- digit-byte? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+;; True iff byte c is an ASCII lower-case letter.
+(def- lower-byte? ((c i64)) -> bool (and (fx>= c 97) (fx<= c 122)))
+
+;; True iff byte c may start a PTX identifier ([A-Za-z_$%]).
+(def- id-head-byte? ((c i64)) -> bool
+  (or (lower-byte? c) (and (fx>= c 65) (fx<= c 90)) (fx= c 95) (fx= c 36) (fx= c 37)))
+
+;; True iff byte c may continue a PTX identifier ([A-Za-z0-9_$]).
+(def- id-byte? ((c i64)) -> bool (and (not (fx= c 37)) (or (id-head-byte? c) (digit-byte? c))))
+
+;; True iff every byte of s in [i, n) is an identifier byte.
+(def- id-tail? ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((id-byte? (byte s i)) (id-tail? s (fx+ i 1) n)) (t nil)))
+
+;; True iff s is one PTX identifier [A-Za-z_$%][A-Za-z0-9_$]*.
+(def- ptx-ident? ((s str)) -> bool
+  (and (fx> (len s) 0) (id-head-byte? (byte s 0)) (id-tail? s 1 (len s))))
+
+;; True iff g is a canonical guard token: `@%p` or `@!%p` with p an identifier and no space inside.
+(def- guard-token? ((g str)) -> bool
+  (let ((r (cond ((s/starts-with g "@!") (sub g 2 (len g))) ((s/starts-with g "@") (sub g 1 (len g))) (t ""))))
+    (and (s/starts-with r "%") (ptx-ident? r))))
+
+;; The PTX instruction mnemonic roots (the opcode text before its first `.`) admitted on an instruction line, as a set.
+(def- ptx-root-set () -> any
+  (put-names (map)
+    (s/split-str (cat "abs activemask add addc and atom bar barrier bfe bfi bfind bmsk bra brev brkpt brx call clz cnot copysign "
+                      "cos cp cvt cvta discard div dp2a dp4a elect ex2 exit fence fma fns getctarank griddepcontrol isspacep "
+                      "istypep ld ldmatrix ldu lg2 lop3 mad mad24 madc mapa match max mbarrier membar min mma mov mul mul24 "
+                      "nanosleep neg not or popc prefetch prefetchu prmt rcp red redux rem ret rsqrt sad selp set setmaxnreg "
+                      "setp shf shfl shl shr sin slct sqrt st stackrestore stacksave stmatrix sub subc szext tanh tensormap "
+                      "testp trap vote wgmma wmma xor") " ")
+    1))
+
+;; True iff the opcode text s[i, n) uses only [a-z0-9_.] bytes, a `:` appearing only as part of a `::` qualifier.
+(def- op-tail? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (byte s i)))
+      (cond ((or (lower-byte? c) (digit-byte? c) (fx= c 95) (fx= c 46)) (op-tail? s (fx+ i 1) n))
+            ((and (fx= c 58) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 58)) (op-tail? s (fx+ i 2) n))
+            (t nil)))))
+
+;; True iff op is a canonical opcode: a known mnemonic root (roots) followed by lower-case `.`-modifiers.
+(def- opcode? ((op str) (roots any)) -> bool
+  (let ((dot (string-find op "." 0)))
+    (and (fx> (len op) 0) (has roots (if (fx< dot 0) op (sub op 0 dot))) (op-tail? op 0 (len op)))))
+
+;; True iff byte c may appear in instruction operand text: identifier and register bytes, `.`, `,`, `+`, `-`, address
+;; brackets, vector braces, `|` (dual destination), `!` (negated predicate operand) and spaces.
+(def- operand-byte? ((c i64)) -> bool
+  (or (id-head-byte? c) (digit-byte? c) (fx= c 46) (fx= c 44) (fx= c 43) (fx= c 45) (fx= c 32)
+      (fx= c 91) (fx= c 93) (fx= c 123) (fx= c 125) (fx= c 124) (fx= c 33)))
+
+;; True iff the operand text s[i, n) uses only operand bytes and its `[]` (depth sq) and `{}` (depth br) pairs balance.
+(def- operands-ok? ((s str) (i i64) (n i64) (sq i64) (br i64)) -> bool
+  (if (fx>= i n) (and (fx= sq 0) (fx= br 0))
+    (let* ((c (byte s i))
+           (sq2 (cond ((fx= c 91) (fx+ sq 1)) ((fx= c 93) (fx- sq 1)) (t sq)))
+           (br2 (cond ((fx= c 123) (fx+ br 1)) ((fx= c 125) (fx- br 1)) (t br))))
+      (if (and (operand-byte? c) (fx>= sq2 0) (fx>= br2 0)) (operands-ok? s (fx+ i 1) n sq2 br2) nil))))
+
+;; True iff l is exactly one canonical instruction: [guard SP] opcode [SP operands] `;` with that `;` the last byte.
+(def- insn-line? ((l str) (roots any)) -> bool
+  (let ((n (len l)))
+    (and (fx> n 1) (fx= (string-find l ";" 0) (fx- n 1))
+         (let* ((body (sub l 0 (fx- n 1)))
+                (sp0 (string-find body " " 0))
+                (gd (s/starts-with body "@"))
+                (rest (if (and gd (fx> sp0 0)) (s/trim (sub body (fx+ sp0 1) (len body))) body))
+                (sp (string-find rest " " 0))
+                (ops (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+           (and (or (not gd) (and (fx> sp0 0) (guard-token? (sub body 0 sp0))))
+                (opcode? (if (fx< sp 0) rest (sub rest 0 sp)) roots)
+                (operands-ok? ops 0 (len ops) 0 0))))))
+
+;; True iff l is a canonical directive line: `.` + text with no comment, brace or `@`, its only `;` (if any) the last byte.
+(def- directive-line? ((l str)) -> bool
+  (let ((semi (string-find l ";" 0)))
+    (and (s/starts-with l ".") (or (fx< semi 0) (fx= semi (fx- (len l) 1)))
+         (not (has? l "/")) (not (has? l "{")) (not (has? l "}")) (not (has? l "@")))))
+
+;; True iff l is a label alone (`L_3:`, `$L__BB0_1:`) or a label in front of a directive (`$Ltab: .branchtargets ...;`).
+(def- label-ok? ((l str)) -> bool
+  (let ((c (string-find l ":" 0)))
+    (and (fx> c 0) (ptx-ident? (sub l 0 c))
+         (or (fx= c (fx- (len l) 1))
+             (and (s/starts-with (sub l (fx+ c 1) (len l)) " ") (directive-line? (s/trim (sub l (fx+ c 1) (len l)))))))))
+
+;; True iff the trimmed, tab-normalized line l is one of the whitelisted canonical shapes (see the Round 12 note above).
+(def- canon-line? ((l str) (roots any)) -> bool
+  (or (equal l "") (equal l "{") (equal l "}") (equal l ")") (s/starts-with l "//")
+      (directive-line? l) (label-ok? l) (insn-line? l roots)))
+
+;; True iff the trimmed line l is NOT a whitelisted canonical line, i.e. one fail-closed violation.
+(def- odd-line? ((l str) (roots any)) -> bool (not (canon-line? l roots)))
+
+;; True iff the first line of a kernel chunk is its canonical entry header `NAME(` (or `NAME()` for no parameters).
+(def- entry-head? ((l str)) -> bool
+  (let ((p (string-find l "(" 0)))
+    (and (fx> p 0) (ptx-ident? (sub l 0 p)) (or (fx= p (fx- (len l) 1)) (equal (sub l p (len l)) "()")))))
 
 ;; Number of odd lines (see odd-line?) among the kernel lines, after the same tab normalization and trimming as build-blocks.
-(def- odd-count ((lines (list str)) (acc i64)) -> i64
+(def- odd-count ((lines (list str)) (roots any) (acc i64)) -> i64
   (if (null lines) acc
-    (odd-count (cdr lines) (if (odd-line? (s/trim (s/replace-all (car lines) "\t" " "))) (fx+ acc 1) acc))))
+    (odd-count (cdr lines) roots (if (odd-line? (s/trim (s/replace-all (car lines) "\t" " ")) roots) (fx+ acc 1) acc))))
 
 ;; (unproven accesses . checked accesses) of one kernel entry whose nullable roots are nm; every odd line is one more violation.
-(def- scan-kernel ((e str) (nm i64)) -> any
+(def- scan-kernel ((e str) (nm i64) (roots any)) -> any
   (let* ((lines (s/split-lines e))
          (blocks (build-blocks lines "" nil nil))
          (nb (len blocks))
          (succs (succ-map blocks 0 nb (label-index blocks 0 (map)) (map)))
          (ins (solve (apply vec blocks) succs (put (map) 0 (st-new)) (list 0) (fx* 200 (fx+ nb 1)) nm))
          (r (final-pass blocks ins 0 nm 0 0)))
-    (cons (fx+ (fx+ (car r) (if (has ins -1) 1 0)) (odd-count lines 0)) (cdr r))))
+    (cons (fx+ (fx+ (car r) (if (has ins -1) 1 0))
+               (fx+ (if (and (pairp lines) (entry-head? (s/trim (car lines)))) 0 1) (odd-count (cdr lines) roots 0)))
+          (cdr r))))
 
 ;; Scans every nullable-contract kernel entry; returns (unproven-access-count . kernels-with-a-checked-access).
-(def- scan-entries ((entries (list str)) (viol i64) (nk i64)) -> any
+(def- scan-entries ((entries (list str)) (roots any) (viol i64) (nk i64)) -> any
   (if (null entries) (cons viol nk)
     (let* ((e (car entries))
            (nm (nullable-mask (sub e 0 (string-find e "(" 0)))))
-      (if (fx= nm 0) (scan-entries (cdr entries) viol nk)
-        (let ((r (scan-kernel e nm)))
-          (scan-entries (cdr entries) (fx+ viol (car r)) (fx+ nk (if (fx> (cdr r) 0) 1 0))))))))
+      (if (fx= nm 0) (scan-entries (cdr entries) roots viol nk)
+        (let ((r (scan-kernel e nm roots)))
+          (scan-entries (cdr entries) roots (fx+ viol (car r)) (fx+ nk (if (fx> (cdr r) 0) 1 0))))))))
 
 ;; (unproven nullable accesses . nullable kernels carrying a checked access) of a whole PTX module string.
 (def- null-load-report ((ptx str)) -> any
-  (scan-entries (cdr (s/split-str ptx ".visible .entry ")) 0 0))
+  (scan-entries (cdr (s/split-str ptx ".visible .entry ")) (ptx-root-set) 0 0))
 
 ;; Wraps body in a nullable-contract kernel: %vrdu0 = p_desc, %tp0 = (M > 0), %trdu0 = desc + 8 (a DERIVED pointer).
 (def- ptx-fixture ((body str)) -> str
@@ -645,10 +758,34 @@
 (def- r11-comment-addr-body () -> str
   (cat "mov.u64 %vrdu2, p_desc; // param address\ncvta.param.u64 %vrdu2, %vrdu2; // generic\n"
        "ld.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n"))
+;; Round 11: a `/* */` comment inside the operands.
 (def- r11-block-comment-body () -> str
   (cat "ld.param.u64 %trdu0, /* nullable */ [p_desc];\nld.global.s32 %vr4, [%trdu0];\n"))
+;; Round 11: two statements on one line.
 (def- r11-two-insn-body () -> str (cat "ld.param.u64 %trdu0, [p_desc]; ld.global.s32 %vr4, [%trdu0];\n"))
+;; Round 11: a label sharing its line with the dereferencing instruction.
 (def- r11-label-insn-body () -> str (cat "L_r11: ld.global.s32 %vr4, [%trdu0];\n"))
+
+;; Round 12 (Opus R11 L1 + Sol R11 L1): five more ptxas-valid (12.9.86 and 13.5.79, sm_80 + sm_90a) non-canonical spellings that
+;; the Round 11 blacklist missed, each one violation per non-canonical line under the whitelist: a label fused to its instruction
+;; (`L_r12:ld...`, no space), a space between `@` and its predicate (here the UNRELATED %tp0 = M > 0), an instruction split across
+;; two lines, an instruction sharing its line with an opening `{`, and a guard alone on its line (its instruction, on the next line,
+;; is then an unguarded load of desc + 8). The first four gave 0 violations before Round 12; the last one crashed parse-ins.
+(def- r12-label-fused-body () -> str "L_r12:ld.global.s32 %vr4, [%trdu0];\n")
+;; Round 12: a space between `@` and its (unrelated) predicate.
+(def- r12-guard-space-body () -> str "@ %tp0 ld.global.s32 %vr4, [%trdu0];\n")
+;; Round 12: an instruction split across two lines.
+(def- r12-split-body () -> str "ld.global.s32 %vr4,\n[%trdu0];\n")
+;; Round 12: an instruction sharing its line with an opening `{`.
+(def- r12-brace-body () -> str "{ ld.global.s32 %vr4, [%trdu0];\n}\n")
+;; Round 12: a guard alone on its line (the load on the next line is unguarded).
+(def- r12-guard-split-body () -> str "@!%tp0\nld.global.s32 %vr4, [%trdu0];\n")
+
+;; The Round 12 rows (label body violations checked-accesses).
+(def- r12-rows () -> (list any)
+  (list (list "r12_label_fused_bad" (r12-label-fused-body) 1 0) (list "r12_guard_space_bad" (r12-guard-space-body) 1 0)
+        (list "r12_split_bad" (r12-split-body) 2 0) (list "r12_brace_open_bad" (r12-brace-body) 1 0)
+        (list "r12_guard_split_bad" (r12-guard-split-body) 2 1)))
 
 ;; The Round 11 rows (label body violations checked-accesses).
 (def- r11-rows () -> (list any)
@@ -739,8 +876,13 @@
         (print "[PASS] predicated ld.param.u64 fixtures assemble under ptxas (sm_80 + sm_90a) and the CFG gate flags both negatives")))
     (check-param-rows! px td (param-rows))
     (check-param-rows! px td (r11-rows))
-    (print "[PASS] Round 11: spaces / tabs inside the brackets of the nullable parameter and of the dereferenced register, a trailing `//` comment on ld.param / deref / mov.u64 / cvta.param.u64, a `/* */` comment inside the operands, two statements on one line and `L: insn` on one line all assemble under ptxas (sm_80 + sm_90a) and are flagged (8 negatives, fail closed)")
-    (print "[PASS] ld.param.b64 / ld.param.s64 / ld.param.u64 [p_desc+8] / ld.param.v2.u32 of a nullable parameter, the compact `ld.param.b64 %r,[p_desc]` (no space after the comma) and its tab-separated form, mov.u64 / cvta.param.u64 of the parameter ADDRESS (bare p_desc operand) and mov + cvta.param + ld.u64 are flagged (9 negatives), exact b64 / s64 and compact copies still prove desc != 0 (3 positives), all assemble under ptxas (sm_80 PTX 7.8 + sm_90a PTX 8.0)")
+    (check-param-rows! px td (r12-rows))
+    ;; The ptxas assembly claims are printed ONLY when the fixtures were really assembled (ptxas present).
+    (let ((asm (if (null px) "" " and all assemble under ptxas (sm_80 PTX 7.8 + sm_90a PTX 8.0)")))
+      (if (null px) (print "[SKIP] ptxas not found: the Round 11 / 12 and ld.param form fixtures were not assembled") nil)
+      (print (cat "[PASS] Round 12: the line gate is a strict whitelist; a label fused to its instruction (`L_r12:ld...`), a space after `@`, an instruction split across two lines, an instruction sharing its line with `{` and a guard alone on its line are flagged (5 negatives, fail closed)" asm))
+      (print (cat "[PASS] Round 11: spaces / tabs inside the brackets of the nullable parameter and of the dereferenced register, a trailing `//` comment on ld.param / deref / mov.u64 / cvta.param.u64, a `/* */` comment inside the operands, two statements on one line and `L: insn` on one line are flagged (8 negatives, fail closed)" asm))
+      (print (cat "[PASS] ld.param.b64 / ld.param.s64 / ld.param.u64 [p_desc+8] / ld.param.v2.u32 of a nullable parameter, the compact `ld.param.b64 %r,[p_desc]` (no space after the comma) and its tab-separated form, mov.u64 / cvta.param.u64 of the parameter ADDRESS (bare p_desc operand) and mov + cvta.param + ld.u64 are flagged (9 negatives), exact b64 / s64 and compact copies still prove desc != 0 (3 positives)" asm)))
     0))
 
 ;; Checks one emitted module: zero unproven nullable-pointer accesses; returns the nullable kernels that carry a checked access.
@@ -779,584 +921,6 @@
             (fx<= big (fx+ (fx* 32 small) 150)))
     (check! (cat "a 48,000-block kernel must converge in well under 2.5 s, took " (str big) " ms") (fx< big 2500))
     0))
-
-;; Strict mock libcuda.so.1 C source: context stack, extent-checked allocations + memory budget, pinned host memory, real fused-epilogue/sampler/AWQ emulators, fopen interposer (part 1 of 6).
-(def- mock-libcuda-1 () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdint.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include <stdio.h>\n"
-    "#include <math.h>\n"
-    "#include <pthread.h>\n"
-    "#include <stdatomic.h>\n"
-    "#include <dlfcn.h>\n"
-    "#define MAX_ALLOCS 8192\n"
-    "#define MAX_KERNS 256\n"
-    "#define MAX_LIBS 16\n"
-    "typedef struct { uint64_t ptr; size_t sz; int live; void *ctx; } MAlloc;\n"
-    "typedef struct { char name[80]; uint32_t static_smem; uint32_t optin_smem; int lib_id; int np; unsigned char u64p[64]; } MKern;\n"
-    "static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;\n"
-    "static MAlloc g_allocs[MAX_ALLOCS]; static MKern g_kerns[MAX_KERNS]; static int g_nkerns = 0, g_nlibs = 0;\n"
-    "static _Thread_local void *t_ctx = NULL; static _Thread_local void *t_stk[16]; static _Thread_local int t_sp = 0;\n"
-    "#define MAX_DEVS 1024\n"
-    "static int g_ctx_ref[MAX_DEVS] = {0};\n"
-    "static atomic_ullong g_mem_total = 68719476736ULL, g_mem_used = 0;\n"
-    "static atomic_int g_live_host = 0, g_fsm_mask = 0, g_fsm_mask_act = 0, g_fused_live = 0, g_corrupt_fused = 0;\n"
-    "static atomic_int g_st_opens = 0, g_dotdot = 0, g_cap_n = 0, g_cap_done = 0, g_watch_on = 0;\n"
-    "static atomic_ullong g_watch_hits = 0;\n"
-    "static unsigned g_watch_v = 0;\n"
-    "static unsigned char g_cap_buf[4096];\n"
-    "static unsigned long long g_htod_ring[16]; static atomic_int g_htod_n = 0;\n"
-    "static atomic_int g_sm_maj = 8, g_sm_min = 0, g_dev_cnt = 2, g_fail_ev = 0, g_fail_dtoh = 0;\n"
-    "static atomic_int g_live_dev = 0, g_launches = 0, g_tma_enc = 0, g_hop_launches = 0;\n"
-    "static atomic_int g_awq_launches = 0, g_bf16_f16 = 0, g_sk_reduce = 0, g_attn_launches = 0;\n"
-    "static atomic_int g_casc_launches = 0, g_pref_max_gy = 0, g_rope_launches = 0, g_silu_launches = 0;\n"
-    "static atomic_int g_fsm_launches = 0, g_spec_launches = 0, g_tp_launches = 0, g_libs_loaded = 0;\n"
-    "static atomic_int g_live_streams = 0, g_live_events = 0, g_pfx_launches = 0;\n"
-    "int as_mock_live_streams(void){return atomic_load(&g_live_streams);}\n"
-    "int as_mock_live_events(void){return atomic_load(&g_live_events);}\n"
-    "int as_mock_pfx_launches(void){return atomic_load(&g_pfx_launches);}\n"
-    "void as_mock_set_sm(int maj,int min){atomic_store(&g_sm_maj,maj);atomic_store(&g_sm_min,min);}\n"
-    "void as_mock_set_dev_cnt(int n){atomic_store(&g_dev_cnt,n);}\n"
-    "void as_mock_set_fail_ev(int v){atomic_store(&g_fail_ev,v);}\n"
-    "void as_mock_set_fail_dtoh(int v){atomic_store(&g_fail_dtoh,v);}\n"
-    "void as_mock_reset_counts(void){\n"
-    "  atomic_store(&g_launches,0);atomic_store(&g_tma_enc,0);atomic_store(&g_hop_launches,0);\n"
-    "  atomic_store(&g_awq_launches,0);atomic_store(&g_bf16_f16,0);atomic_store(&g_sk_reduce,0);\n"
-    "  atomic_store(&g_attn_launches,0);atomic_store(&g_casc_launches,0);atomic_store(&g_pref_max_gy,0);\n"
-    "  atomic_store(&g_rope_launches,0);atomic_store(&g_silu_launches,0);atomic_store(&g_fsm_launches,0);\n"
-    "  atomic_store(&g_spec_launches,0);atomic_store(&g_tp_launches,0);atomic_store(&g_pfx_launches,0);\n"
-    "  atomic_store(&g_fsm_mask,0);atomic_store(&g_fsm_mask_act,0);atomic_store(&g_fused_live,0);\n"
-    "  atomic_store(&g_st_opens,0);atomic_store(&g_dotdot,0);\n"
-    "}\n"
-    "int as_mock_live_dev(void){return atomic_load(&g_live_dev);}\n"
-    "void as_mock_set_mem_total(unsigned long long v){atomic_store(&g_mem_total,v);}\n"
-    "unsigned long long as_mock_mem_total(void){return atomic_load(&g_mem_total);}\n"
-    "unsigned long long as_mock_mem_used(void){return atomic_load(&g_mem_used);}\n"
-    "int as_mock_live_host(void){return atomic_load(&g_live_host);}\n"
-    "int as_mock_fsm_mask(void){return atomic_load(&g_fsm_mask);}\n"
-    "int as_mock_fsm_mask_act(void){return atomic_load(&g_fsm_mask_act);}\n"
-    "int as_mock_fused_live(void){return atomic_load(&g_fused_live);}\n"
-    "void as_mock_set_corrupt_fused(int v){atomic_store(&g_corrupt_fused,v);}\n"
-    "int as_mock_st_opens(void){return atomic_load(&g_st_opens);}\n"
-    "int as_mock_dotdot(void){return atomic_load(&g_dotdot);}\n"
-    "void as_mock_capture(int n){atomic_store(&g_cap_done,0);atomic_store(&g_cap_n,n);}\n"
-    "int as_mock_capture_get(void *out,int n){if(!atomic_load(&g_cap_done)||n>4096)return 0;memcpy(out,g_cap_buf,(size_t)n);return 1;}\n"
-    "void as_mock_watch(unsigned v){g_watch_v=v;atomic_store(&g_watch_hits,0);atomic_store(&g_watch_on,1);}\n"
-    "unsigned long long as_mock_watch_hits(void){return atomic_load(&g_watch_hits);}\n"
-    "unsigned long long as_mock_htod_hash(int back){int n=atomic_load(&g_htod_n);return (back<n&&back<16)?g_htod_ring[(n-1-back)&15]:0ULL;}\n"
-    "int as_mock_ctx_ref(int d){return (d>=0&&d<MAX_DEVS)?g_ctx_ref[d]:-1;}\n"
-    "int as_mock_launches(void){return atomic_load(&g_launches);}\n"
-    "int as_mock_tma_enc(void){return atomic_load(&g_tma_enc);}\n"
-    "int as_mock_hop_launches(void){return atomic_load(&g_hop_launches);}\n"
-    "int as_mock_awq_launches(void){return atomic_load(&g_awq_launches);}\n"
-    "int as_mock_bf16_f16(void){return atomic_load(&g_bf16_f16);}\n"
-    "int as_mock_sk_reduce(void){return atomic_load(&g_sk_reduce);}\n"
-    "int as_mock_attn_launches(void){return atomic_load(&g_attn_launches);}\n"
-    "int as_mock_casc_launches(void){return atomic_load(&g_casc_launches);}\n"
-    "int as_mock_pref_max_gy(void){return atomic_load(&g_pref_max_gy);}\n"
-    "int as_mock_rope_launches(void){return atomic_load(&g_rope_launches);}\n"
-    "int as_mock_silu_launches(void){return atomic_load(&g_silu_launches);}\n"
-    "int as_mock_fsm_launches(void){return atomic_load(&g_fsm_launches);}\n"
-    "int as_mock_spec_launches(void){return atomic_load(&g_spec_launches);}\n"
-    "int as_mock_tp_launches(void){return atomic_load(&g_tp_launches);}\n"
-    "int as_mock_libs_loaded(void){return atomic_load(&g_libs_loaded);}\n"
-    "static int check_range(uint64_t p, size_t n){\n"
-    "  if(!p || !n) return 0;\n"
-    "  pthread_mutex_lock(&g_mu);\n"
-    "  int ok=0;\n"
-    "  for(int i=0;i<MAX_ALLOCS;++i) if(g_allocs[i].live && p>=g_allocs[i].ptr && p-g_allocs[i].ptr<=g_allocs[i].sz && n<=g_allocs[i].sz-(p-g_allocs[i].ptr)){ok=1;break;}\n"
-    "  pthread_mutex_unlock(&g_mu); return ok;\n"))
-;; Strict mock libcuda.so.1 C source: context stack, extent-checked allocations + memory budget, pinned host memory, real fused-epilogue/sampler/AWQ emulators, fopen interposer (part 2 of 6).
-(def- mock-libcuda-2 () -> str
-  (cat
-    "}\n"
-    "#define MAX_PEND 256\n"
-    "#define MAX_PIN 64\n"
-    "enum { INJ_RESTORE=0, INJ_SYNC=1, INJ_MEMSET_BT=2, INJ_ENQ=3, INJ_LAUNCH=4, INJ_MEMSET_FSM=5, INJ_ENTER=6, INJ_NSYNC=7, INJ_FREE=8, INJ_HTOD=9, INJ_ALLOC=10, INJ_RETAIN=11, INJ_RELEASE=12, INJ_RANGE=13, INJ_STREAM=14, INJ_HFREE=15, INJ_SDEL=16, INJ_EDEL=17 };\n"
-    "typedef struct { void *dst; const void *src; size_t n; int d2h; } MPend;\n"
-    "typedef struct { void *p; size_t sz; int live; } MPin;\n"
-    "static MPend g_pq[MAX_PEND]; static int g_pq_n = 0; static MPin g_pin[MAX_PIN];\n"
-    "static atomic_int g_inj[32], g_viol_dev = 0, g_viol_host = 0, g_viol_unpinned = 0, g_gen = 0, g_nulprobe = 0;\n"
-    "/* Independently injectable failures: fails the next n calls of kind k (RESTORE: restoring the caller's context; ENTER: setting a primary context current; NSYNC: cuStreamSynchronize(NULL) only; FREE: cuMemFree_v2, the allocation stays live; HTOD: the synchronous cuMemcpyHtoD_v2, nothing copied; ALLOC: cuMemAlloc_v2, nothing allocated; RETAIN / RELEASE: cuDevicePrimaryCtxRetain / Release_v2 return an error and change nothing; RANGE: cuMemGetAddressRange_v2 fails with a transient error; Round 11: STREAM: cuStreamCreate fails, nothing created; HFREE / SDEL / EDEL: cuMemFreeHost / cuStreamDestroy_v2 / cuEventDestroy_v2 fail and the buffer / handle stays live), after skipping the first `skip` qualifying calls. */\n"
-    "static atomic_int g_skip[32];\n"
-    "void as_mock_inject(int k,int n){atomic_store(&g_skip[k&31],0);atomic_store(&g_inj[k&31],n);}\n"
-    "void as_mock_inject_skip(int k,int skip,int n){atomic_store(&g_skip[k&31],skip);atomic_store(&g_inj[k&31],n);}\n"
-    "static int inj_take(int k){int sk=atomic_load(&g_skip[k]);while(sk>0){if(atomic_compare_exchange_weak(&g_skip[k],&sk,sk-1))return 0;}\n"
-    "  int v=atomic_load(&g_inj[k]);while(v>0){if(atomic_compare_exchange_weak(&g_inj[k],&v,v-1))return 1;}return 0;}\n"
-    "/* Round-5/6 violation channels: freed while an enqueued kernel still reads the buffer or while legacy-stream DMA into it is still PENDING (counted in freed_while_busy), kernel launch on a non-blocking stream touching a buffer with PENDING legacy-stream DMA, last primary-context reference dropped while that context is current. */\n"
-    "static atomic_int g_viol_busy = 0, g_viol_ldma = 0, g_viol_ctx = 0, g_ldma_drop = 0, g_awq_arm = 0;\n"
-    "int as_mock_violations(void){return atomic_load(&g_viol_dev)+atomic_load(&g_viol_host)+atomic_load(&g_viol_unpinned)+atomic_load(&g_viol_busy)+atomic_load(&g_viol_ldma)+atomic_load(&g_viol_ctx);}\n"
-    "void as_mock_clear_violations(void){atomic_store(&g_viol_dev,0);atomic_store(&g_viol_host,0);atomic_store(&g_viol_unpinned,0);atomic_store(&g_viol_busy,0);atomic_store(&g_viol_ldma,0);atomic_store(&g_viol_ctx,0);}\n"
-    "int as_mock_freed_busy(void){return atomic_load(&g_viol_busy);}\n"
-    "int as_mock_viol_ldma(void){return atomic_load(&g_viol_ldma);}\n"
-    "int as_mock_viol_ctx(void){return atomic_load(&g_viol_ctx);}\n"
-    "/* Mutation control: makes cuStreamSynchronize(NULL) a no-op that drains nothing (== deleting the NULL-stream drain from cu-htod-sync). */\n"
-    "void as_mock_null_sync_drop(int v){atomic_store(&g_ldma_drop,v);}\n"
-    "/* Arms the AWQ-repack drain-failure scenario: the first accepted k_awq_repack marks its 3 inputs busy and the next n cuStreamSynchronize calls fail. */\n"
-    "void as_mock_arm_awq_busy(int n){atomic_store(&g_awq_arm,n);}\n"
-    "#define MAX_LDMA 8192\n"
-    "#define MAX_KBUSY 8\n"
-    "typedef struct { uint64_t base; size_t sz; } MRange;\n"
-    "static MRange g_ldma[MAX_LDMA]; static int g_ldma_n = 0;\n"
-    "static MRange g_kbusy[MAX_KBUSY]; static int g_kbusy_n = 0;\n"
-    "/* Marks the WHOLE device allocation containing [d,d+n) as holding pending legacy-stream DMA (a pageable synchronous HtoD returns at staging). */\n"
-    "static void m_ldma_mark(uint64_t d,size_t n){pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<MAX_ALLOCS;++i)if(g_allocs[i].live&&d>=g_allocs[i].ptr&&d-g_allocs[i].ptr<g_allocs[i].sz&&n<=g_allocs[i].sz-(d-g_allocs[i].ptr)){\n"
-    "    if(g_ldma_n<MAX_LDMA){g_ldma[g_ldma_n].base=g_allocs[i].ptr;g_ldma[g_ldma_n].sz=g_allocs[i].sz;++g_ldma_n;}break;}\n"
-    "  pthread_mutex_unlock(&g_mu);}\n"
-    "static int m_ldma_hit(uint64_t v){int h=0;pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<g_ldma_n;++i)if(v>=g_ldma[i].base&&v-g_ldma[i].base<g_ldma[i].sz){h=1;break;}\n"
-    "  pthread_mutex_unlock(&g_mu);return h;}\n"
-    "static void m_ldma_clear(void){pthread_mutex_lock(&g_mu);g_ldma_n=0;pthread_mutex_unlock(&g_mu);}\n"
-    "static void m_kbusy_add(uint64_t p){pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<MAX_ALLOCS;++i)if(g_allocs[i].live&&g_allocs[i].ptr==p){if(g_kbusy_n<MAX_KBUSY){g_kbusy[g_kbusy_n].base=p;g_kbusy[g_kbusy_n].sz=g_allocs[i].sz;++g_kbusy_n;}break;}\n"
-    "  pthread_mutex_unlock(&g_mu);}\n"
-    "static int m_kbusy(uint64_t p){int b=0;pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<g_kbusy_n;++i)if(p>=g_kbusy[i].base&&p-g_kbusy[i].base<g_kbusy[i].sz){b=1;break;}\n"
-    "  pthread_mutex_unlock(&g_mu);return b;}\n"
-    "static void m_kbusy_clear(void){pthread_mutex_lock(&g_mu);g_kbusy_n=0;pthread_mutex_unlock(&g_mu);}\n"
-    "static int m_is_prim(void *c){uintptr_t u=(uintptr_t)c;return u>=0x3000u&&u<0x3000u+(uintptr_t)MAX_DEVS*0x100u&&(u&0xFFu)==0;}\n"
-    "int as_mock_gen(void){return atomic_load(&g_gen);}\n"
-    "int as_mock_nulprobe(void){return atomic_load(&g_nulprobe);}\n"
-    "int as_mock_pending(void){pthread_mutex_lock(&g_mu);int n=g_pq_n;pthread_mutex_unlock(&g_mu);return n;}\n"
-    "/* Async copies may only touch PINNED host memory (cuMemAllocHost_v2): anything freeable could be released under a DMA. */\n"
-    "static int m_is_pinned(const void *p,size_t n){int ok=0;pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<MAX_PIN;++i)if(g_pin[i].live&&(const char*)p>=(const char*)g_pin[i].p&&(size_t)((const char*)p-(const char*)g_pin[i].p)+n<=g_pin[i].sz){ok=1;break;}\n"
-    "  pthread_mutex_unlock(&g_mu);return ok;}\n"
-    "/* Deferred transfer model: an async copy is only QUEUED; it completes at stream/event synchronization or before the next kernel. */\n"
-    "static void m_enq(void *dst,const void *src,size_t n,int d2h){pthread_mutex_lock(&g_mu);\n"
-    "  if(g_pq_n<MAX_PEND){g_pq[g_pq_n].dst=dst;g_pq[g_pq_n].src=src;g_pq[g_pq_n].n=n;g_pq[g_pq_n].d2h=d2h;++g_pq_n;}\n"
-    "  pthread_mutex_unlock(&g_mu);}\n"
-    "static int m_htod_now(uint64_t d,const void *s,size_t n);\n"
-    "static void m_flush(void){MPend loc[MAX_PEND];int n;pthread_mutex_lock(&g_mu);n=g_pq_n;memcpy(loc,g_pq,(size_t)n*sizeof(MPend));g_pq_n=0;pthread_mutex_unlock(&g_mu);\n"
-    "  for(int i=0;i<n;++i){if(loc[i].d2h)memcpy(loc[i].dst,loc[i].src,loc[i].n);else (void)m_htod_now((uint64_t)(uintptr_t)loc[i].dst,loc[i].src,loc[i].n);}}\n"
-    "/* True iff a queued (in-flight) transfer starts inside [base,base+sz) on the host or device side. */\n"
-    "static int m_busy(const void *base,size_t sz,int host){int b=0;pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<g_pq_n;++i){const char *lo=host?(const char*)(g_pq[i].d2h?g_pq[i].dst:g_pq[i].src):(const char*)(g_pq[i].d2h?g_pq[i].src:g_pq[i].dst);\n"
-    "    const char *bs=(const char*)base; if(lo>=bs&&lo<bs+sz){b=1;break;}}\n"
-    "  pthread_mutex_unlock(&g_mu);return b;}\n"
-    "/* Settles all pending legacy-stream DMA (the driver finished it by now) without touching any failure injection. */\n"
-    "void as_mock_ldma_settle(void){m_ldma_clear();}\n"
-    "/* Test teardown: reclaims everything an engine DELIBERATELY leaked (quarantine) so the leak accounting restarts at zero. */\n"
-    "void as_mock_purge(void){pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<MAX_ALLOCS;++i)if(g_allocs[i].live){free((void*)(uintptr_t)g_allocs[i].ptr);g_allocs[i].live=0;}\n"
-    "  for(int i=0;i<MAX_PIN;++i)if(g_pin[i].live){free(g_pin[i].p);g_pin[i].live=0;}\n"
-    "  g_pq_n=0;g_ldma_n=0;g_kbusy_n=0;atomic_store(&g_awq_arm,0);atomic_store(&g_ldma_drop,0);for(int d=0;d<MAX_DEVS;++d)g_ctx_ref[d]=0;t_ctx=NULL;t_sp=0;\n"
-    "  atomic_store(&g_mem_used,0);atomic_store(&g_live_dev,0);atomic_store(&g_live_host,0);atomic_store(&g_live_streams,0);atomic_store(&g_live_events,0);\n"
-    "  pthread_mutex_unlock(&g_mu);}\n"
-    "/* Round 9: calloc interposer (resolved before libc for the engine DSO): fails the next n callocs whose TOTAL size is `total` or `total2` bytes (the quarantine records are 32 B entries and 64 B headers), so a memory-pressure destroy is testable. */\n"
-    "extern void *__libc_calloc(size_t,size_t);\n"
-    "static atomic_ullong g_calloc_sz = 0, g_calloc_sz2 = 0; static atomic_int g_calloc_n = 0;\n"
-    "void as_mock_calloc_fail(unsigned long long total,unsigned long long total2,int n){atomic_store(&g_calloc_sz,total);atomic_store(&g_calloc_sz2,total2);atomic_store(&g_calloc_n,n);}\n"
-    "/* Round 10/11: every device allocation, pinned host buffer, stream and event of the product reserves its 32 B quarantine record FIRST. The record is allocated as calloc(4, 8), a shape no other allocation of the library uses (an unrelated 32 B calloc such as an NFA record is calloc(1, 32)): only that shape raises g_res32 (a plain global: the interposer must never touch TLS), cuMemAlloc_v2 / cuMemAllocHost_v2 / cuStreamCreate / cuEventCreate consume it, and a creation without one counts as unreserved. */\n"
-    "static atomic_int g_res32 = 0, g_unres = 0, g_cof = 0; static atomic_ullong g_cof_a = 0, g_cof_b = 0;\n"
-    "int as_mock_unreserved_allocs(void){return atomic_load(&g_unres);}\n"
-    "/* Arms the calloc failure (like as_mock_calloc_fail, unlimited) at the FIRST cuMemFree_v2 that follows, so a flow that allocates first and frees last is memory-starved ONLY during its teardown. */\n"
-    "void as_mock_calloc_fail_at_free(unsigned long long total,unsigned long long total2){atomic_store(&g_cof_a,total);atomic_store(&g_cof_b,total2);atomic_store(&g_cof,1);}\n"
-    "void *calloc(size_t a,size_t b){int v=atomic_load(&g_calloc_n);unsigned long long t=(unsigned long long)a*(unsigned long long)b;\n"
-    "  if(v>0&&(t==atomic_load(&g_calloc_sz)||t==atomic_load(&g_calloc_sz2))){while(v>0&&!atomic_compare_exchange_weak(&g_calloc_n,&v,v-1)){}if(v>0)return NULL;}\n"
-    "  void *r=__libc_calloc(a,b); if(r&&a==4&&b==8) atomic_store(&g_res32,1); return r;}\n"
-    "static void m_take_res(void){if(atomic_exchange(&g_res32,0)==0) atomic_fetch_add(&g_unres,1);}\n"
-    "/* Round 9: the driver forgets every device allocation (a context reset behind the quarantine's back) without touching any context reference. */\n"
-    "void as_mock_forget(void){pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<MAX_ALLOCS;++i)if(g_allocs[i].live){free((void*)(uintptr_t)g_allocs[i].ptr);g_allocs[i].live=0;}\n"
-    "  g_ldma_n=0;g_kbusy_n=0;atomic_store(&g_mem_used,0);atomic_store(&g_live_dev,0);pthread_mutex_unlock(&g_mu);}\n"
-    "FILE *fopen(const char *p,const char *m){\n"
-    "  static FILE *(*real)(const char*,const char*);\n"
-    "  if(!real) real=(FILE*(*)(const char*,const char*))dlsym(RTLD_NEXT,\"fopen\");\n"
-    "  if(p){size_t n=strlen(p); if(n>12&&!strcmp(p+n-12,\".safetensors\")) atomic_fetch_add(&g_st_opens,1); if(strstr(p,\"..\")) atomic_fetch_add(&g_dotdot,1); if(strstr(p,\"nulprobe\")) atomic_fetch_add(&g_nulprobe,1);}\n"
-    "  return real(p,m);\n"
-    "}\n"
-    "static float m_bf16_to_f32(uint16_t u){uint32_t x=(uint32_t)u<<16;float f;memcpy(&f,&x,4);return f;}\n"
-    "static uint16_t m_f32_to_bf16(float f){uint32_t u;memcpy(&u,&f,4);return (uint16_t)((u+0x7FFFu+((u>>16)&1u))>>16);}\n"
-    "static float m_philox(uint64_t seed, int32_t apos){\n"
-    "  uint32_t c0=(uint32_t)apos,c1=(uint32_t)(seed>>32),c2=(uint32_t)seed,c3=0x9E3779B9u;\n"
-    "  uint32_t k0=c2^0xBB67AE85u,k1=c1^0x3C6EF372u;\n"
-    "  for(int r=0;r<10;++r){uint64_t p0=(uint64_t)0xD2511F53u*c0,p1=(uint64_t)0xCD9E8D57u*c2;\n"
-    "    uint32_t n0=(uint32_t)(p1>>32)^c1^k0,n1=(uint32_t)p1,n2=(uint32_t)(p0>>32)^c3^k1,n3=(uint32_t)p0;\n"
-    "    c0=n0;c1=n1;c2=n2;c3=n3;k0+=0x9E3779B9u;k1+=0xBB67AE85u;}\n"
-    "  return ((float)(c0>>9)+0.5f)*(1.0f/8388608.0f);\n"
-    "}\n"))
-;; Strict mock libcuda.so.1 C source: context stack, extent-checked allocations + memory budget, pinned host memory, real fused-epilogue/sampler/AWQ emulators, fopen interposer (part 3 of 6).
-(def- mock-libcuda-3 () -> str
-  (cat
-    "static void emul_sample_rows(void **pp){\n"
-    "  int32_t *out=(int32_t*)(uintptr_t)(*(uint64_t*)pp[0]);\n"
-    "  const uint16_t *lg=(const uint16_t*)(uintptr_t)(*(uint64_t*)pp[1]);\n"
-    "  const uint8_t *desc=(const uint8_t*)(uintptr_t)(*(uint64_t*)pp[2]);\n"
-    "  int32_t V=*(int32_t*)pp[3], nr=*(const int32_t*)(desc+20);\n"
-    "  for(int r=0;r<nr;++r){\n"
-    "    const uint16_t *row=lg+(size_t)r*V;\n"
-    "    float temp=*(const float*)(desc+72812+r*4), topp=*(const float*)(desc+73836+r*4);\n"
-    "    int32_t topk=*(const int32_t*)(desc+74860+r*4), apos=*(const int32_t*)(desc+77936+r*4);\n"
-    "    uint64_t seed=*(const uint64_t*)(desc+75888+r*8);\n"
-    "    float bv=-INFINITY; int32_t bi=-1;\n"
-    "    for(int v=0;v<V;++v) if((row[v]&0x7F80u)!=0x7F80u){float fv=m_bf16_to_f32(row[v]);if(bi<0||fv>bv){bv=fv;bi=v;}}\n"
-    "    if(bi<0){out[r]=-1;continue;}\n"
-    "    if(temp<=1e-5f||topk==1){out[r]=bi;continue;}\n"
-    "    /* Stochastic temp + top-k + top-p + Philox */\n"
-    "    int *ord=(int*)malloc((size_t)V*sizeof(int)); int nc=0;\n"
-    "    for(int v=0;v<V;++v) if((row[v]&0x7F80u)!=0x7F80u) ord[nc++]=v;\n"
-    "    for(int i=0;i<nc;++i) for(int j=i+1;j<nc;++j){\n"
-    "      float fi=m_bf16_to_f32(row[ord[i]]),fj=m_bf16_to_f32(row[ord[j]]);\n"
-    "      if(fj>fi||(fj==fi&&ord[j]<ord[i])){int t=ord[i];ord[i]=ord[j];ord[j]=t;}}\n"
-    "    if(topk>1&&topk<nc) nc=topk;\n"
-    "    double z=0.0; float *ps=(float*)malloc((size_t)nc*sizeof(float));\n"
-    "    for(int i=0;i<nc;++i){ps[i]=expf((m_bf16_to_f32(row[ord[i]])-bv)/temp);z+=ps[i];}\n"
-    "    int kept=nc; if(topp>0.0f&&topp<0.9999f){double c=0.0;kept=0;for(int i=0;i<nc;++i){c+=ps[i];kept=i+1;if(c>=topp*z)break;}}\n"
-    "    double kz=0.0; for(int i=0;i<kept;++i) kz+=ps[i];\n"
-    "    double u=(double)m_philox(seed,apos)*kz, cum=0.0; int pick=ord[kept-1];\n"
-    "    for(int i=0;i<kept;++i){cum+=ps[i];if(cum>=u){pick=ord[i];break;}}\n"
-    "    out[r]=pick; free(ps); free(ord);\n"
-    "  }\n"
-    "}\n"
-    "static void emul_awq_dequant(void **pp){\n"
-    "  float *dst=(float*)(uintptr_t)(*(uint64_t*)pp[0]);\n"
-    "  const uint32_t *qw=(const uint32_t*)(uintptr_t)(*(uint64_t*)pp[1]);\n"
-    "  const float *sc=(const float*)(uintptr_t)(*(uint64_t*)pp[2]);\n"
-    "  const uint8_t *zr=(const uint8_t*)(uintptr_t)(*(uint64_t*)pp[3]);\n"
-    "  int32_t N=*(int32_t*)pp[4], K=*(int32_t*)pp[5], k8=K>>3, ng=K>>7;\n"
-    "  for(int n=0;n<N;++n) for(int kw=0;kw<k8;++kw){\n"
-    "    uint32_t pk=qw[(size_t)n*k8+kw]; int g=kw>>4;\n"
-    "    float s=sc[(size_t)n*ng+g], z=(float)zr[(size_t)n*ng+g];\n"
-    "    for(int j=0;j<8;++j) dst[(size_t)n*K+(kw<<3)+j]=((float)((pk>>(j*4))&15u)-z)*s;\n"
-    "  }\n"
-    "}\n"
-    "static void emul_awq_repack(void **pp){\n"
-    "  uint32_t *qwp=(uint32_t*)(uintptr_t)(*(uint64_t*)pp[0]);\n"
-    "  float *sct=(float*)(uintptr_t)(*(uint64_t*)pp[1]);\n"
-    "  uint8_t *zrt=(uint8_t*)(uintptr_t)(*(uint64_t*)pp[2]);\n"
-    "  const uint32_t *qw=(const uint32_t*)(uintptr_t)(*(uint64_t*)pp[3]);\n"
-    "  const uint32_t *qz=(const uint32_t*)(uintptr_t)(*(uint64_t*)pp[4]);\n"
-    "  const float *sc=(const float*)(uintptr_t)(*(uint64_t*)pp[5]);\n"
-    "  int32_t N=*(int32_t*)pp[6], K=*(int32_t*)pp[7], k8=K>>3, n8=N>>3, ng=K>>7;\n"
-    "  for(int n=0;n<N;++n){int nc=n>>3,nr=n&7;uint32_t ash=(((uint32_t)nr>>1)|(((uint32_t)nr&1u)<<2))<<2;\n"
-    "    for(int kw=0;kw<k8;++kw){uint32_t pk=0;for(int j=0;j<8;++j){uint32_t w=qw[(size_t)((kw<<3)+j)*n8+nc];pk|=((w>>ash)&15u)<<(j*4);}qwp[(size_t)n*k8+kw]=pk;}\n"
-    "    for(int g=0;g<ng;++g){sct[(size_t)n*ng+g]=sc[(size_t)g*N+n];zrt[(size_t)n*ng+g]=(uint8_t)((qz[(size_t)g*n8+nc]>>ash)&15u);}\n"
-    "  }\n"
-    "}\n"
-    "static uint16_t m_f32_to_f16(float f){\n"
-    "  uint32_t x; memcpy(&x,&f,4); uint32_t s=(x>>16)&0x8000u; int32_t e=(int32_t)((x>>23)&0xFF)-127+15; uint32_t m=x&0x7FFFFFu;\n"
-    "  if(((x>>23)&0xFF)==0xFF) return (uint16_t)(s|0x7C00u|(m?0x200u:0));\n"
-    "  if(e>=31) return (uint16_t)(s|0x7C00u);\n"
-    "  if(e<=0){ if(e<-10) return (uint16_t)s; m|=0x800000u; int sh=14-e; uint32_t r=m>>sh; uint32_t rem=m&((1u<<sh)-1), half=1u<<(sh-1);\n"
-    "    if(rem>half||(rem==half&&(r&1))){r++;}\n"
-    "    return (uint16_t)(s|r); }\n"
-    "  uint32_t r=((uint32_t)e<<10)|(m>>13); uint32_t rem=m&0x1FFFu;\n"))
-;; Strict mock libcuda.so.1 C source: context stack, extent-checked allocations + memory budget, pinned host memory, real fused-epilogue/sampler/AWQ emulators, fopen interposer (part 4 of 6).
-(def- mock-libcuda-4 () -> str
-  (cat
-    "  if(rem>0x1000u||(rem==0x1000u&&(r&1))){r++;}\n"
-    "  return (uint16_t)(s|r);\n"
-    "}\n"
-    "#define PA(i) ((uint64_t*)pp[i])\n"
-    "#define PP(T,i) ((T*)(uintptr_t)(*PA(i)))\n"
-    "static float m_silu(float g){return g/(1.0f+expf(-g));}\n"
-    "static int m_ntok(void **pp,int di){const uint8_t *d=PP(const uint8_t,di); return d?*(const int32_t*)(d+8):0;}\n"
-    "static void m_rms_core(uint16_t *res,const float *dv,const uint16_t *w,int H,float eps,uint16_t *o,uint16_t *o16){\n"
-    "  float ssq=0.0f; float *sv=(float*)malloc((size_t)H*4);\n"
-    "  for(int i=0;i<H;++i){sv[i]=m_bf16_to_f32(res[i])+dv[i]; res[i]=m_f32_to_bf16(sv[i]); ssq=fmaf(sv[i],sv[i],ssq);}\n"
-    "  float inv=1.0f/sqrtf(ssq/(float)H+eps);\n"
-    "  for(int i=0;i<H;++i){float s=m_bf16_to_f32(res[i]), y=s*inv*m_bf16_to_f32(w[i]); o[i]=m_f32_to_bf16(y); if(o16)o16[i]=m_f32_to_f16(y);}\n"
-    "  free(sv);\n"
-    "}\n"
-    "static void emul_add_rms(void **pp){\n"
-    "  uint16_t *o=PP(uint16_t,0),*o16=PP(uint16_t,1),*res=PP(uint16_t,2); const uint16_t *dl=PP(const uint16_t,3),*w=PP(const uint16_t,4);\n"
-    "  int H=*(int32_t*)pp[6]; float eps=*(float*)pp[7]; int nt=m_ntok(pp,5); float *dv=(float*)malloc((size_t)H*4);\n"
-    "  for(int r=0;r<nt;++r){for(int i=0;i<H;++i)dv[i]=m_bf16_to_f32(dl[(size_t)r*H+i]); m_rms_core(res+(size_t)r*H,dv,w,H,eps,o+(size_t)r*H,o16?o16+(size_t)r*H:NULL);}\n"
-    "  free(dv);\n"
-    "}\n"
-    "static int m_asym(const float *f,size_t n){int nz=0,df=0;for(size_t i=0;i<n;++i){if(f[i]!=0.0f)nz=1;if(f[i]!=f[0])df=1;}return nz&&df;}\n"
-    "static int m_nz16(const uint16_t *h,size_t n){for(size_t i=0;i<n;++i)if(h[i])return 1;return 0;}\n"
-    "static void emul_fused_rms(void **pp){\n"
-    "  uint16_t *res=PP(uint16_t,0),*o=PP(uint16_t,1),*o16=PP(uint16_t,2); const float *part=PP(const float,3); const uint16_t *w=PP(const uint16_t,4);\n"
-    "  int Mb=*(int32_t*)pp[6],H=*(int32_t*)pp[7],sk=*(int32_t*)pp[8]; float eps=*(float*)pp[9]; int nt=m_ntok(pp,5);\n"
-    "  float *dv=(float*)malloc((size_t)H*4);\n"
-    "  if(m_asym(part,(size_t)H)&&m_nz16(res,(size_t)H)&&m_nz16(w,(size_t)H)) atomic_fetch_add(&g_fused_live,1);\n"
-    "  for(int r=0;r<nt;++r){\n"
-    "    for(int i=0;i<H;++i){float a=0.0f;for(int k=0;k<sk;++k)a+=part[(size_t)k*Mb*H+(size_t)r*H+i];dv[i]=m_bf16_to_f32(m_f32_to_bf16(a));}\n"
-    "    m_rms_core(res+(size_t)r*H,dv,w,H,eps,o+(size_t)r*H,o16?o16+(size_t)r*H:NULL);\n"
-    "  }\n"
-    "  if(atomic_load(&g_corrupt_fused)&&nt>0) o[0]^=1u;\n"
-    "  free(dv);\n"
-    "}\n"
-    "static void emul_marlin_reduce(void **pp){\n"
-    "  uint16_t *y=PP(uint16_t,0); const float *part=PP(const float,1); int Mb=*(int32_t*)pp[3],N=*(int32_t*)pp[4],sk=*(int32_t*)pp[5];\n"
-    "  int nt=PP(const uint8_t,2)?m_ntok(pp,2):Mb;\n"
-    "  for(int r=0;r<nt;++r)for(int c=0;c<N;++c){float a=0.0f;for(int k=0;k<sk;++k)a+=part[(size_t)k*Mb*N+(size_t)r*N+c];y[(size_t)r*N+c]=m_f32_to_bf16(a);}\n"
-    "}\n"
-    "static void emul_silu_mul(void **pp){\n"
-    "  uint16_t *o=PP(uint16_t,0),*o16=PP(uint16_t,1); const uint16_t *gu=PP(const uint16_t,2); int ffn=*(int32_t*)pp[4]; int nt=m_ntok(pp,3);\n"
-    "  for(int r=0;r<nt;++r)for(int c=0;c<ffn;++c){\n"
-    "    float y=m_silu(m_bf16_to_f32(gu[(size_t)r*2*ffn+c]))*m_bf16_to_f32(gu[(size_t)r*2*ffn+ffn+c]);\n"
-    "    if(o16)o16[(size_t)r*ffn+c]=m_f32_to_f16(y); else o[(size_t)r*ffn+c]=m_f32_to_bf16(y);\n"
-    "  }\n"
-    "}\n"
-    "static void emul_splitk_silu(void **pp){\n"
-    "  uint16_t *o=PP(uint16_t,0),*o16=PP(uint16_t,1); const float *part=PP(const float,2);\n"
-    "  int Mb=*(int32_t*)pp[4],ffn=*(int32_t*)pp[5],sk=*(int32_t*)pp[6],f2=ffn*2; int nt=m_ntok(pp,3);\n"
-    "  if(m_asym(part,(size_t)f2)) atomic_fetch_add(&g_fused_live,1);\n"
-    "  for(int r=0;r<nt;++r)for(int c=0;c<ffn;++c){\n"
-    "    float g=0.0f,u=0.0f; for(int k=0;k<sk;++k){g+=part[(size_t)k*Mb*f2+(size_t)r*f2+c];u+=part[(size_t)k*Mb*f2+(size_t)r*f2+ffn+c];}\n"
-    "    float y=m_silu(m_bf16_to_f32(m_f32_to_bf16(g)))*m_bf16_to_f32(m_f32_to_bf16(u));\n"
-    "    if(o16)o16[(size_t)r*ffn+c]=m_f32_to_f16(y); else o[(size_t)r*ffn+c]=m_f32_to_bf16(y);\n"
-    "  }\n"
-    "  if(atomic_load(&g_corrupt_fused)&&nt>0&&o16) o16[0]^=1u;\n"
-    "}\n"
-    "static void m_rope_core(uint16_t *q,uint16_t *kv,const float *qkv,const uint16_t *qn,const uint16_t *kn,const float *inv,const int32_t *bt,const uint8_t *desc,int nq,int nkv,float eps,int nt){\n"
-    "  int qw=(nq+2*nkv)*128;\n"
-    "  for(int r=0;r<nt;++r){\n"
-    "    int pos=*(const int32_t*)(desc+16492+r*4), seq=*(const int32_t*)(desc+32876+r*4);\n"
-    "    for(int h=0;h<nq+nkv;++h){\n"
-    "      const float *src=qkv+(size_t)r*qw+h*128; float x0[64],x1[64]; const uint16_t *w=(h<nq)?qn:kn;\n"
-    "      for(int d=0;d<64;++d){x0[d]=src[d];x1[d]=src[d+64];}\n"
-    "      if(w){float tot=0.0f;for(int d=0;d<64;++d)tot+=x0[d]*x0[d]+x1[d]*x1[d];float iv=1.0f/sqrtf(tot*0.0078125f+eps);\n"
-    "        for(int d=0;d<64;++d){x0[d]=x0[d]*iv*m_bf16_to_f32(w[d]);x1[d]=x1[d]*iv*m_bf16_to_f32(w[d+64]);}}\n"
-    "      for(int d=0;d<64;++d){\n"
-    "        float ang=(float)pos*inv[d],cs=cosf(ang),sn=sinf(ang); float a=x0[d]*cs-x1[d]*sn,b=x0[d]*sn+x1[d]*cs;\n"
-    "        if(h<nq){uint16_t *qd=q+(size_t)r*nq*128+h*128;qd[d]=m_f32_to_bf16(a);qd[d+64]=m_f32_to_bf16(b);}\n"
-    "        else{int kvh=h-nq,lb=pos>>4,bo=pos&15,pb=bt[seq*2560+lb]; if(pb<0)continue;\n"
-    "          uint16_t *kd=kv+(size_t)pb*(2*nkv*2048)+kvh*2048+bo*128,*vd=kd+nkv*2048; const float *vs=qkv+(size_t)r*qw+(nq+nkv+kvh)*128;\n"
-    "          kd[d]=m_f32_to_bf16(a);kd[d+64]=m_f32_to_bf16(b);vd[d]=m_f32_to_bf16(vs[d]);vd[d+64]=m_f32_to_bf16(vs[d+64]);}\n"
-    "      }\n"
-    "    }\n"
-    "  }\n"
-    "}\n"
-    "static void emul_qknorm_rope(void **pp){\n"
-    "  uint16_t *q=PP(uint16_t,0),*kv=PP(uint16_t,1); const uint16_t *qk=PP(const uint16_t,2); const uint16_t *qn=PP(const uint16_t,3),*kn=PP(const uint16_t,4);\n"
-    "  const float *inv=PP(const float,5); const int32_t *bt=PP(const int32_t,6); const uint8_t *desc=PP(const uint8_t,7);\n"
-    "  int nq=*(int32_t*)pp[8],nkv=*(int32_t*)pp[9]; float eps=*(float*)pp[10]; int nt=m_ntok(pp,7),qw=(nq+2*nkv)*128;\n"))
-;; Strict mock libcuda.so.1 C source: context stack, extent-checked allocations + memory budget, pinned host memory, real fused-epilogue/sampler/AWQ emulators, fopen interposer (part 5 of 6).
-(def- mock-libcuda-5 () -> str
-  (cat
-    "  float *f=(float*)malloc((size_t)nt*qw*4); for(size_t i=0;i<(size_t)nt*qw;++i)f[i]=m_bf16_to_f32(qk[i]);\n"
-    "  m_rope_core(q,kv,f,qn,kn,inv,bt,desc,nq,nkv,eps,nt); free(f);\n"
-    "}\n"
-    "static void emul_splitk_rope(void **pp){\n"
-    "  uint16_t *q=PP(uint16_t,0),*kv=PP(uint16_t,1); const float *part=PP(const float,2); const uint16_t *qn=PP(const uint16_t,3),*kn=PP(const uint16_t,4);\n"
-    "  const float *inv=PP(const float,5); const int32_t *bt=PP(const int32_t,6); const uint8_t *desc=PP(const uint8_t,7);\n"
-    "  int Mb=*(int32_t*)pp[8],nq=*(int32_t*)pp[9],nkv=*(int32_t*)pp[10],sk=*(int32_t*)pp[11]; float eps=*(float*)pp[12];\n"
-    "  int nt=m_ntok(pp,7),qw=(nq+2*nkv)*128;\n"
-    "  float *f=(float*)malloc((size_t)nt*qw*4);\n"
-    "  for(int r=0;r<nt;++r)for(int c=0;c<qw;++c){float a=0.0f;for(int k=0;k<sk;++k)a+=part[(size_t)k*Mb*qw+(size_t)r*qw+c];f[(size_t)r*qw+c]=m_bf16_to_f32(m_f32_to_bf16(a));}\n"
-    "  if(m_asym(part,(size_t)qw)&&inv[0]!=0.0f) atomic_fetch_add(&g_fused_live,1);\n"
-    "  m_rope_core(q,kv,f,qn,kn,inv,bt,desc,nq,nkv,eps,nt); free(f);\n"
-    "  if(atomic_load(&g_corrupt_fused)&&nt>0) q[0]^=1u;\n"
-    "}\n"
-    "/* Stamps every submission's logits rows (element 0 of rows 0..3) with a generation-unique bf16 so tests can tell WHICH step wrote them. */\n"
-    "static void m_stamp_logits(void **pp){\n"
-    "  uint16_t *lg=PP(uint16_t,1); const uint8_t *desc=PP(const uint8_t,2); int V=*(int32_t*)pp[3]; int nr=*(const int32_t*)(desc+20);\n"
-    "  int g=atomic_fetch_add(&g_gen,1)+1;\n"
-    "  for(int r=0;r<nr&&r<4;++r) lg[(size_t)r*V]=m_f32_to_bf16((float)(((g&0x3F)*4)+r+1));\n"
-    "}\n"
-    "static void emul_apply_deltas(void **pp){\n"
-    "  int32_t *bt=PP(int32_t,0); const uint8_t *d=PP(const uint8_t,1); int n=*(const int32_t*)(d+24);\n"
-    "  for(int i=0;i<n&&i<8192;++i){const int32_t *e=(const int32_t*)(d+78960+i*12); if(e[0]>=0&&e[0]<256&&e[1]>=0&&e[1]<2560) bt[e[0]*2560+e[1]]=e[2];}\n"
-    "}\n"
-    "int cuInit(unsigned f){(void)f;return 0;}\n"
-    "int cuDriverGetVersion(int *v){*v=12090;return 0;}\n"
-    "int cuDeviceGetCount(int *n){*n=atomic_load(&g_dev_cnt);return 0;}\n"
-    "int cuDeviceGet(int *d,int o){*d=o;return 0;}\n"
-    "int cuDeviceGetAttribute(int *v,int a,int d){(void)d;*v=(a==75)?atomic_load(&g_sm_maj):(a==76)?atomic_load(&g_sm_min):132;return 0;}\n"
-    "int cuDevicePrimaryCtxRetain(void **c,int d){if(d<0||d>=MAX_DEVS)return 101;if(inj_take(INJ_RETAIN))return 201;pthread_mutex_lock(&g_mu);g_ctx_ref[d]++;pthread_mutex_unlock(&g_mu);*c=(void*)(uintptr_t)(0x3000u+(unsigned)d*0x100u);return 0;}\n"
-    "int cuDevicePrimaryCtxRelease_v2(int d){if(d<0||d>=MAX_DEVS)return 101;if(inj_take(INJ_RELEASE))return 201;void *pc=(void*)(uintptr_t)(0x3000u+(unsigned)d*0x100u);pthread_mutex_lock(&g_mu);if(g_ctx_ref[d]==1&&t_ctx==pc)atomic_fetch_add(&g_viol_ctx,1);if(g_ctx_ref[d]>0)g_ctx_ref[d]--;int last=(g_ctx_ref[d]==0);pthread_mutex_unlock(&g_mu);if(last&&t_ctx==pc)t_ctx=NULL;return 0;} /* Round 8: a release that leaves other references (the live engine of a shared context, the quarantine pin) keeps the context current, like the real driver */\n"
-    "int cuCtxGetCurrent(void **c){*c=t_ctx;return 0;}\n"
-    "int cuCtxSetCurrent(void *c){if(t_ctx==(void*)(uintptr_t)0x3000u&&c!=t_ctx&&inj_take(INJ_RESTORE))return 201;if(m_is_prim(c)&&inj_take(INJ_ENTER))return 201;t_ctx=c;return 0;}\n"
-    "int cuCtxSynchronize(void){if(!t_ctx)return 201;if(inj_take(INJ_SYNC))return 700;m_flush();m_ldma_clear();m_kbusy_clear();return 0;}\n"
-    "int cuCtxPushCurrent_v2(void *c){if(t_sp<16)t_stk[t_sp++]=t_ctx;t_ctx=c;return 0;}\n"
-    "int cuCtxPopCurrent_v2(void **c){if(c)*c=t_ctx;t_ctx=(t_sp>0)?t_stk[--t_sp]:NULL;return 0;}\n"
-    "int cuCtxGetDevice(int *d){if(!t_ctx)return 201;*d=(int)(((uintptr_t)t_ctx-0x3000u)/0x100u);return 0;}\n"
-    "int cuCtxGetId(void *c,unsigned long long *id){if(!c)return 201;*id=(unsigned long long)(uintptr_t)c;return 0;}\n"
-    "typedef struct { void *ctx; unsigned flags; } MStream;\n"
-    "int cuStreamCreate(void **s,unsigned f){m_take_res();if(!t_ctx)return 201;if(inj_take(INJ_STREAM))return 2;MStream *ms=(MStream*)calloc(1,sizeof(MStream));ms->ctx=t_ctx;ms->flags=f;*s=ms;atomic_fetch_add(&g_live_streams,1);return 0;}\n"
-    "int cuStreamGetCtx(void *s,void **c){if(!s)return 1;*c=((MStream*)s)->ctx;return 0;}\n"
-    "int cuStreamDestroy_v2(void *s){if(!s)return 400;if(inj_take(INJ_SDEL))return 700;free(s);atomic_fetch_sub(&g_live_streams,1);return 0;}\n"
-    "/* cuStreamSynchronize(NULL) drains the LEGACY stream only: it completes pending legacy-stream DMA but orders nothing on the non-blocking streams; any other stream drains the queued transfers and the busy kernel inputs. */\n"
-    "int cuStreamSynchronize(void *s){if(!t_ctx)return 201;if(inj_take(INJ_SYNC))return 700;\n"
-    "  if(!s&&inj_take(INJ_NSYNC))return 700;\n"
-    "  if(!s){if(!atomic_load(&g_ldma_drop))m_ldma_clear();return 0;}\n"
-    "  m_flush();m_kbusy_clear();return 0;}\n"
-    "int cuStreamWaitEvent(void *s,void *e,unsigned f){(void)s;(void)e;(void)f;return t_ctx?0:201;}\n"
-    "int cuEventCreate(void **e,unsigned f){(void)f;m_take_res();if(!t_ctx)return 201;*e=calloc(1,8);atomic_fetch_add(&g_live_events,1);return 0;}\n"
-    "int cuEventDestroy_v2(void *e){if(!e)return 400;if(inj_take(INJ_EDEL))return 700;free(e);atomic_fetch_sub(&g_live_events,1);return 0;}\n"
-    "int cuEventRecord(void *e,void *s){(void)e;(void)s;return t_ctx?0:201;}\n"
-    "int cuEventQuery(void *e){(void)e;if(!t_ctx)return 201;m_flush();return 0;}\n"
-    "int cuEventSynchronize(void *e){(void)e;if(!t_ctx)return 201;if(atomic_load(&g_fail_ev))return 700;m_flush();m_kbusy_clear();return 0;}\n"
-    "int cuMemAlloc_v2(uint64_t *p,size_t n){\n"
-    "  m_take_res();\n"
-    "  if(!t_ctx){return 201;} size_t sz=n?n:256; void *m=NULL;\n"
-    "  if(inj_take(INJ_ALLOC)){return 2;}\n"
-    "  if(atomic_load(&g_mem_used)+sz>atomic_load(&g_mem_total)){return 2;}\n"
-    "  if(posix_memalign(&m,256,sz)!=0){return 2;} memset(m,0,sz);\n"
-    "  pthread_mutex_lock(&g_mu); int slot=-1; for(int i=0;i<MAX_ALLOCS;++i){if(!g_allocs[i].live){slot=i;break;}}\n"
-    "  if(slot<0){pthread_mutex_unlock(&g_mu);free(m);return 2;}\n"
-    "  g_allocs[slot].ptr=(uint64_t)(uintptr_t)m; g_allocs[slot].sz=sz; g_allocs[slot].live=1; g_allocs[slot].ctx=t_ctx; atomic_fetch_add(&g_mem_used,sz);\n"
-    "  pthread_mutex_unlock(&g_mu); *p=(uint64_t)(uintptr_t)m; atomic_fetch_add(&g_live_dev,1); return 0;\n"
-    "}\n"
-    "int cuMemGetInfo_v2(size_t *f,size_t *t){\n"
-    "  if(!t_ctx){return 201;} unsigned long long tot=atomic_load(&g_mem_total),used=atomic_load(&g_mem_used);\n"
-    "  *t=(size_t)tot; *f=(size_t)(used<tot?tot-used:0); return 0;\n"
-    "}\n"
-    "/* Round 8/9: the process quarantine asks the driver about an allocation whose cuMemFree failed. An allocation belongs to the context that created it: from any other context, or once freed, a pointer is UNKNOWN and the driver answers CUDA_ERROR_NOT_FOUND (500) by default, CUDA_ERROR_INVALID_VALUE (1) when the test selects it (the cuda.h documentation lists both). */\n"
-    "static atomic_int g_range_unknown = 500, g_free_calls = 0, g_range_shift = 0;\n"
-    "void as_mock_set_range_unknown(int rc){atomic_store(&g_range_unknown,rc);}\n"
-    "/* Round 10: a non-zero shift makes the range query answer rc 0 with the base `shift` bytes BELOW the queried pointer (the pointer lies inside another allocation). */\n"
-    "void as_mock_range_shift(int n){atomic_store(&g_range_shift,n);}\n"
-    "int as_mock_free_calls(void){return atomic_load(&g_free_calls);}\n"
-    "int cuMemGetAddressRange_v2(uint64_t *b,size_t *s,uint64_t p){\n"
-    "  if(!t_ctx){return 201;} if(inj_take(INJ_RANGE)){return 700;} int f=0;\n"
-    "  pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<MAX_ALLOCS;++i) if(g_allocs[i].live&&g_allocs[i].ctx==t_ctx&&p>=g_allocs[i].ptr&&p-g_allocs[i].ptr<g_allocs[i].sz){if(b)*b=g_allocs[i].ptr-(p==g_allocs[i].ptr?(uint64_t)atomic_load(&g_range_shift):0);if(s)*s=g_allocs[i].sz;f=1;break;}\n"
-    "  pthread_mutex_unlock(&g_mu); return f?0:atomic_load(&g_range_unknown);\n"
-    "}\n"
-    "int cuMemAllocHost_v2(void **p,size_t n){\n"
-    "  m_take_res(); if(!t_ctx){return 201;} if(!p||!n){return 1;} void *m=NULL; if(posix_memalign(&m,64,n)!=0){return 2;} memset(m,0xA5,n);\n"
-    "  pthread_mutex_lock(&g_mu); int slot=-1; for(int i=0;i<MAX_PIN;++i){if(!g_pin[i].live){slot=i;break;}}\n"
-    "  if(slot<0){pthread_mutex_unlock(&g_mu);free(m);return 2;} g_pin[slot].p=m;g_pin[slot].sz=n;g_pin[slot].live=1; pthread_mutex_unlock(&g_mu);\n"
-    "  *p=m; atomic_fetch_add(&g_live_host,1); return 0;\n"
-    "}\n"
-    "int cuMemFreeHost(void *p){\n"
-    "  if(!t_ctx){return 201;} if(!p){return 0;} size_t sz=0; int slot=-1;\n"
-    "  pthread_mutex_lock(&g_mu); for(int i=0;i<MAX_PIN;++i){if(g_pin[i].live&&g_pin[i].p==p){slot=i;sz=g_pin[i].sz;break;}} pthread_mutex_unlock(&g_mu);\n"
-    "  if(slot<0){return 1;} if(inj_take(INJ_HFREE)){return 700;}\n"
-    "  if(m_busy(p,sz,1)){atomic_fetch_add(&g_viol_host,1);return 700;}\n"
-    "  pthread_mutex_lock(&g_mu); g_pin[slot].live=0; pthread_mutex_unlock(&g_mu); free(p); atomic_fetch_sub(&g_live_host,1); return 0;\n"
-    "}\n"
-    "int cuMemFree_v2(uint64_t p){\n"
-    "  if(!p){return 0;} atomic_fetch_add(&g_free_calls,1); if(atomic_exchange(&g_cof,0)) as_mock_calloc_fail(atomic_load(&g_cof_a),atomic_load(&g_cof_b),100000000);\n"
-    "  if(!t_ctx){return 201;} size_t sz=0; int f=0;\n"
-    "  pthread_mutex_lock(&g_mu); for(int i=0;i<MAX_ALLOCS;++i){if(g_allocs[i].live&&g_allocs[i].ptr==p&&g_allocs[i].ctx==t_ctx){sz=g_allocs[i].sz;f=1;break;}} pthread_mutex_unlock(&g_mu);\n"
-    "  if(!f){atomic_fetch_add(&g_viol_dev,1);return 1;} /* Round 8 (Opus L1) / 9: an unknown, already-freed or other-context non-zero pointer is a double / stale / foreign-context free; without a current context the call fails with 201 */\n"
-    "  if(inj_take(INJ_FREE)){return 700;}\n"
-    "  if(m_busy((const void*)(uintptr_t)p,sz,0)){atomic_fetch_add(&g_viol_dev,1);return 700;}\n"
-    "  if(m_kbusy(p)||m_ldma_hit(p)){atomic_fetch_add(&g_viol_busy,1);return 700;}\n"
-    "  pthread_mutex_lock(&g_mu);\n"
-    "  for(int i=0;i<MAX_ALLOCS;++i){if(g_allocs[i].live&&g_allocs[i].ptr==p){g_allocs[i].live=0;atomic_fetch_sub(&g_mem_used,g_allocs[i].sz);break;}}\n"
-    "  for(int i=0;i<g_ldma_n;){if(g_ldma[i].base==p){g_ldma[i]=g_ldma[--g_ldma_n];}else{++i;}}\n"
-    "  pthread_mutex_unlock(&g_mu); atomic_fetch_sub(&g_live_dev,1); free((void*)(uintptr_t)p); return 0;\n"
-    "}\n"
-    "int cuMemsetD8Async(uint64_t p,unsigned char v,size_t n,void *s){(void)s;if(!t_ctx){return 201;}if((n==10240&&inj_take(INJ_MEMSET_BT))||(n==4&&inj_take(INJ_MEMSET_FSM))){return 700;}if(n&&!check_range(p,n)){return 1;}if(n){memset((void*)(uintptr_t)p,v,n);}return 0;}\n"
-    "/* The immediate body of a host-to-device copy: extent check, memcpy, upload hash ring, byte watch, capture. */\n"
-    "static int m_htod_now(uint64_t d,const void *s,size_t n){\n"
-    "  if(!s||!check_range(d,n)){return 1;}\n"
-    "  memcpy((void*)(uintptr_t)d,s,n);\n"
-    "  if(n&&n<=(1u<<22)){unsigned long long h=1469598103934665603ULL;const unsigned char *b=(const unsigned char*)s;for(size_t i=0;i<n;++i){h^=b[i];h*=1099511628211ULL;}\n"
-    "    int k=atomic_fetch_add(&g_htod_n,1); g_htod_ring[k&15]=h;}\n"
-    "  if(atomic_load(&g_watch_on)){const uint16_t *u=(const uint16_t*)s;unsigned long long c=0;for(size_t i=0;i<n/2;++i)if(u[i]==(uint16_t)g_watch_v)++c;atomic_fetch_add(&g_watch_hits,c);}\n"
-    "  if(atomic_load(&g_cap_n)==(int)n&&!atomic_load(&g_cap_done)&&n<=4096){memcpy(g_cap_buf,s,n);atomic_store(&g_cap_done,1);}\n"
-    "  return 0;\n"
-    "}\n"
-    "int cuMemcpyHtoD_v2(uint64_t d,const void *s,size_t n){if(!t_ctx){return 201;} if(inj_take(INJ_HTOD)){return 700;} int rc=m_htod_now(d,s,n); if(rc==0&&n)m_ldma_mark(d,n); return rc;}\n"
-    "int cuMemcpyDtoH_v2(void *d,uint64_t s,size_t n){if(!t_ctx){return 201;}if(atomic_load(&g_fail_dtoh)){return 700;}if(!d||!check_range(s,n)){return 1;}memcpy(d,(const void*)(uintptr_t)s,n);return 0;}\n"
-    "int cuMemcpyHtoDAsync_v2(uint64_t d,const void *s,size_t n,void *st){\n"
-    "  (void)st; if(!t_ctx){return 201;} if(inj_take(INJ_ENQ)){return 700;} if(!s||!check_range(d,n)){return 1;}\n"
-    "  if(!m_is_pinned(s,n)) atomic_fetch_add(&g_viol_unpinned,1);\n"
-    "  m_enq((void*)(uintptr_t)d,s,n,0); return 0;\n"
-    "}\n"
-    "int cuMemcpyDtoHAsync_v2(void *d,uint64_t s,size_t n,void *st){\n"
-    "  (void)st; if(!t_ctx){return 201;} if(atomic_load(&g_fail_dtoh)||inj_take(INJ_ENQ)){return 700;} if(!d||!check_range(s,n)){return 1;}\n"
-    "  if(!m_is_pinned(d,n)) atomic_fetch_add(&g_viol_unpinned,1);\n"
-    "  m_enq(d,(const void*)(uintptr_t)s,n,1); return 0;\n"
-    "}\n"
-    "/* Records which kernel parameters are 64-bit (potential device pointers) from the emitted PTX entry signature. */\n"
-    "static void parse_entry_params(const char *ptx,const char *ent,MKern *k){\n"
-    "  char pat[128]; snprintf(pat,sizeof(pat),\".visible .entry %s(\",ent); k->np=0;\n"
-    "  const char *p=strstr(ptx,pat); if(!p)return; p+=strlen(pat);\n"
-    "  while(*p){ while(*p=='\\n')++p; if(*p==')'||!*p||k->np>=64)break;\n"
-    "    k->u64p[k->np++]=(unsigned char)(strncmp(p,\".param .u64\",11)==0); const char *e=strchr(p,'\\n'); if(!e)break; p=e+1; }\n"
-    "}\n"
-    "static uint32_t parse_entry_smem(const char *ptx,const char *ent){\n"
-    "  char pat[128]; snprintf(pat,sizeof(pat),\".visible .entry %s(\",ent);\n"
-    "  const char *p=strstr(ptx,pat); if(!p){return 0;}\n"
-    "  const char *nxt=strstr(p+16,\".visible .entry \"); uint32_t tot=0;\n"))
-;; Strict mock libcuda.so.1 C source: context stack, extent-checked allocations + memory budget, pinned host memory, real fused-epilogue/sampler/AWQ emulators, fopen interposer (part 6 of 6).
-(def- mock-libcuda-6 () -> str
-  (cat
-    "  const char *q=p; while((q=strstr(q,\".shared \"))!=NULL&&(!nxt||q<nxt)){\n"
-    "    const char *lb=strchr(q,'['),*rb=lb?strchr(lb,']'):NULL;\n"
-    "    if(lb&&rb&&rb>lb+1){tot+=(uint32_t)strtoul(lb+1,NULL,10);} q+=8;\n"
-    "  }\n"
-    "  return tot;\n"
-    "}\n"
-    "static char *g_lib_ptx[MAX_LIBS];\n"
-    "int cuLibraryLoadData(void **lib,const void *code,int *jo,void **jv,unsigned nj,int *lo,void **lv,unsigned nl){\n"
-    "  (void)jo;(void)jv;(void)nj;(void)lo;(void)lv;(void)nl; if(!t_ctx||!code){return 201;}\n"
-    "  pthread_mutex_lock(&g_mu); int id=g_nlibs++; if(id>=MAX_LIBS){pthread_mutex_unlock(&g_mu);return 2;}\n"
-    "  g_lib_ptx[id]=strdup((const char*)code); pthread_mutex_unlock(&g_mu);\n"
-    "  *lib=(void*)(uintptr_t)(0x5000u+(unsigned)id); atomic_fetch_add(&g_libs_loaded,1); return 0;\n"
-    "}\n"
-    "int cuLibraryGetKernel(void **kern,void *lib,const char *name){\n"
-    "  if(!lib||!name){return 1;} int lid=(int)((uintptr_t)lib-0x5000u); if(lid<0||lid>=MAX_LIBS||!g_lib_ptx[lid]){return 1;}\n"
-    "  char pat[128]; snprintf(pat,sizeof(pat),\".visible .entry %s(\",name);\n"
-    "  if(!strstr(g_lib_ptx[lid],pat)){return 500;}\n"
-    "  pthread_mutex_lock(&g_mu); int kid=-1;\n"
-    "  for(int i=0;i<g_nkerns;++i){if(g_kerns[i].lib_id==lid&&!strcmp(g_kerns[i].name,name)){kid=i;break;}}\n"
-    "  if(kid<0&&g_nkerns<MAX_KERNS){kid=g_nkerns++;strncpy(g_kerns[kid].name,name,79);g_kerns[kid].lib_id=lid;\n"
-    "    g_kerns[kid].static_smem=parse_entry_smem(g_lib_ptx[lid],name);g_kerns[kid].optin_smem=49152;parse_entry_params(g_lib_ptx[lid],name,&g_kerns[kid]);}\n"
-    "  pthread_mutex_unlock(&g_mu); if(kid<0){return 2;} *kern=&g_kerns[kid]; return 0;\n"
-    "}\n"
-    "int cuKernelSetAttribute(int attr,int val,void *kern,int dev){(void)dev;if(!kern){return 1;}if(attr==8){((MKern*)kern)->optin_smem=(uint32_t)val;}return 0;}\n"
-    "int cuTensorMapEncodeTiled(void *tm,int dt,uint32_t rk,void *gp,const uint64_t *gd,const uint64_t *gs,const uint32_t *bd,const uint32_t *es,int il,int sw,int l2,int oob){\n"
-    "  (void)il;(void)sw;(void)l2;(void)oob;\n"
-    "  if(!t_ctx){return 201;} if(!tm||((uintptr_t)tm&63u)!=0){return 1;}\n"
-    "  if(dt==7||(dt!=0&&dt!=6&&dt!=9)){return 1;} if(rk!=2||!gp||!gd||!gs||!bd||!es){return 1;}\n"
-    "  if(!check_range((uint64_t)(uintptr_t)gp,16)){return 1;} if((gs[0]&15u)!=0){return 1;}\n"
-    "  if(bd[0]<16||bd[1]<16){return 1;} memset(tm,0xA5,128); atomic_fetch_add(&g_tma_enc,1); return 0;\n"
-    "}\n"
-    "int cuLaunchKernel(void *kf,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,void *st,void **pp,void **ex){\n"
-    "  (void)gz;(void)bx;(void)by;(void)bz;(void)ex;\n"
-    "  if(!t_ctx){return 201;} if(!kf||!pp||gx==0||gy==0){return 1;} if(inj_take(INJ_LAUNCH)){return 700;}\n"
-    "  MKern *k=(MKern*)kf; const char *fn=k->name;\n"
-    "  /* A CU_STREAM_NON_BLOCKING stream has NO implicit ordering with the legacy stream: any 64-bit argument that points into a buffer with PENDING legacy-stream DMA is a data race and the launch FAILS. */\n"
-    "  if(st&&(((MStream*)st)->flags&1u)){for(int i=0;i<k->np;++i)if(k->u64p[i]&&m_ldma_hit(*(uint64_t*)pp[i])){atomic_fetch_add(&g_viol_ldma,1);return 700;}}\n"
-    "  m_flush();\n"
-    "  uint32_t tot_sm=k->static_smem+sm; if(tot_sm>49152u&&tot_sm>k->optin_smem){return 1;}\n"
-    "  atomic_fetch_add(&g_launches,1);\n"
-    "  if(strstr(fn,\"hopper_wgmma\")){if(!check_range(*(uint64_t*)pp[0],2)||((uintptr_t)pp[14]&63u)!=0)return 1;atomic_fetch_add(&g_hop_launches,1);}\n"
-    "  if(strstr(fn,\"awq_\"))atomic_fetch_add(&g_awq_launches,1);\n"
-    "  if(!strcmp(fn,\"k_bf16_to_f16_vec\")){if(!check_range(*(uint64_t*)pp[0],2)||!check_range(*(uint64_t*)pp[1],2))return 1;atomic_fetch_add(&g_bf16_f16,1);}\n"
-    "  if(!strcmp(fn,\"k_splitk_reduce_m1\")||!strcmp(fn,\"k_marlin_splitk_reduce\"))atomic_fetch_add(&g_sk_reduce,1);\n"
-    "  if(strstr(fn,\"gqa_\")||strstr(fn,\"prefill_\"))atomic_fetch_add(&g_attn_launches,1);\n"
-    "  if(!strcmp(fn,\"k_gqa_flash_decode_cascade\")||!strcmp(fn,\"k_gqa_flash_decode_splitk\")){\n"
-    "    uint64_t po=*(uint64_t*)pp[0],pm=*(uint64_t*)pp[1],pl=*(uint64_t*)pp[2];\n"
-    "    if(po==pm||pm==pl||po==pl||!check_range(po,4)||!check_range(pm,4)||!check_range(pl,4))return 1;\n"
-    "    if(!strcmp(fn,\"k_gqa_flash_decode_cascade\"))atomic_fetch_add(&g_casc_launches,1);\n"
-    "  }\n"
-    "  if(!strcmp(fn,\"k_gqa_flash_decode_reduce\")){\n"
-    "    uint64_t po=*(uint64_t*)pp[2],pm=*(uint64_t*)pp[3],pl=*(uint64_t*)pp[4];\n"
-    "    if(po==pm||pm==pl||po==pl)return 1;\n"
-    "  }\n"
-    "  if(!strcmp(fn,\"k_detect_shared_prefix\"))atomic_fetch_add(&g_pfx_launches,1);\n"
-    "  if(!strcmp(fn,\"k_paged_flash_prefill_gqa4\")){int cur=atomic_load(&g_pref_max_gy);if((int)gy>cur)atomic_store(&g_pref_max_gy,(int)gy);}\n"
-    "  if(!strcmp(fn,\"k_qknorm_rope_kv_scatter\")){if(*(uint64_t*)pp[0]==*(uint64_t*)pp[2])return 1;atomic_fetch_add(&g_rope_launches,1);}\n"
-    "  if(!strcmp(fn,\"k_silu_mul\"))atomic_fetch_add(&g_silu_launches,1);\n"
-    "  if(strstr(fn,\"fsm_\"))atomic_fetch_add(&g_fsm_launches,1);\n"
-    "  if(!strcmp(fn,\"k_spec_verify_accept\"))atomic_fetch_add(&g_spec_launches,1);\n"
-    "  if(!strcmp(fn,\"k_tp_embed_tokens\")){if(*(uint64_t*)pp[4]==*(uint64_t*)pp[6])return 1;atomic_fetch_add(&g_tp_launches,1);}\n"
-    "  if(strstr(fn,\"add_multi_\")||strstr(fn,\"selftest_\"))atomic_fetch_add(&g_tp_launches,1);\n"
-    "  if(!strcmp(fn,\"k_sample_rows_tp_finite\")||!strcmp(fn,\"k_sample_rows\")) emul_sample_rows(pp);\n"
-    "  if(!strcmp(fn,\"k_sample_rows\")) m_stamp_logits(pp);\n"
-    "  if(!strcmp(fn,\"k_awq_repack\")) emul_awq_repack(pp);\n"
-    "  if(!strcmp(fn,\"k_awq_repack\")&&atomic_load(&g_awq_arm)>0){int n=atomic_exchange(&g_awq_arm,0);m_kbusy_add(*PA(3));m_kbusy_add(*PA(4));m_kbusy_add(*PA(5));atomic_store(&g_skip[INJ_SYNC],0);atomic_store(&g_inj[INJ_SYNC],n);}\n"
-    "  if(!strcmp(fn,\"k_awq_dequant_to_fp32\")) emul_awq_dequant(pp);\n"
-    "  if(!strcmp(fn,\"k_splitk_reduce_add_rmsnorm\")) emul_fused_rms(pp);\n"
-    "  if(!strcmp(fn,\"k_add_rmsnorm\")&&PP(const uint8_t,5)&&m_ntok(pp,5)<=4096) emul_add_rms(pp);\n"
-    "  if(!strcmp(fn,\"k_marlin_splitk_reduce\")&&pp[3]&&PP(const uint8_t,2)&&*(int32_t*)pp[4]<=8192&&*(int32_t*)pp[4]*(int64_t)*(int32_t*)pp[3]*4*(*(int32_t*)pp[5])<=(1<<24)&&m_ntok(pp,2)<=*(int32_t*)pp[3]) emul_marlin_reduce(pp);\n"
-    "  if(!strcmp(fn,\"k_splitk_reduce_silu_f16\")) emul_splitk_silu(pp);\n"
-    "  if(!strcmp(fn,\"k_silu_mul\")&&PP(const uint8_t,3)&&m_ntok(pp,3)>0&&PP(const uint8_t,2)&&check_range(*PA(2),(size_t)m_ntok(pp,3)*2*(*(int32_t*)pp[4])*2)) emul_silu_mul(pp);\n"
-    "  if(!strcmp(fn,\"k_splitk_reduce_rope_kv_scatter\")) emul_splitk_rope(pp);\n"
-    "  if(!strcmp(fn,\"k_qknorm_rope_kv_scatter\")&&m_ntok(pp,7)>0&&m_ntok(pp,7)<=4&&PP(const float,5)&&PP(const int32_t,6)) emul_qknorm_rope(pp);\n"
-    "  if(!strcmp(fn,\"k_apply_block_deltas\")&&PP(const uint8_t,1)) emul_apply_deltas(pp);\n"
-    "  if(!strcmp(fn,\"k_fsm_apply_mask_bf16\")){atomic_fetch_add(&g_fsm_mask,1);{const uint8_t *dd=PP(const uint8_t,4);if(dd&&*(const int32_t*)(dd+36)!=0)atomic_fetch_add(&g_fsm_mask_act,1);}}\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Concatenated strict mock libcuda.so.1 C source.
-(def- mock-libcuda-src () -> str
-  (cat (mock-libcuda-1) (mock-libcuda-2) (mock-libcuda-3) (mock-libcuda-4) (mock-libcuda-5) (mock-libcuda-6)))
 
 ;; Strict C11 E2E harness C source: real checkpoint writers (BF16/F16/AWQ/sharded/malformed), context-preservation, FSM, KV-validation, memory-sizing, and TP-rejection suites (part 1 of 7).
 (def- abi-test-c-1 () -> str
@@ -1742,6 +1306,34 @@
     "  as_ffi_destroy(ha);\n"
     "  return 0;\n"
     "}\n"
+    "/* Sol R11 L2 (legacy ABI parity): a TP=1 engine configured with P2P keeps P2P in requested_transport and reports AUTO in BOTH\n"
+    "   observed fields (active_small_transport, last_step_transport) at create and after a real step, through as_ffi_get_tp_info\n"
+    "   (fields 1 / 2 / 9), as_engine_get_tp_info and the create_ex out_tp_info snapshot. */\n"
+    "static int tp1_p2p_fields_ok(int64_t h,const char *when){\n"
+    "  AsTpInfo ti; memset(&ti,0,sizeof(ti)); ti.struct_size=sizeof(ti);\n"
+    "  if(as_ffi_get_tp_info(h,0)!=1 || as_ffi_get_tp_info(h,1)!=AS_TP_TRANSPORT_P2P || as_ffi_get_tp_info(h,2)!=AS_TP_TRANSPORT_AUTO ||\n"
+    "     as_ffi_get_tp_info(h,9)!=AS_TP_TRANSPORT_AUTO){fprintf(stderr,\"SERVE_ABI_FAIL: TP=1 P2P as_ffi_get_tp_info (%s)\\n\",when);return 1;}\n"
+    "  C(G(as_engine_get_tp_info((AsEngine*)(uintptr_t)h,&ti))==0 && ti.tp_size==1,\"TP=1 P2P as_engine_get_tp_info\");\n"
+    "  if(ti.requested_transport!=AS_TP_TRANSPORT_P2P || ti.active_small_transport!=AS_TP_TRANSPORT_AUTO ||\n"
+    "     ti.last_step_transport!=AS_TP_TRANSPORT_AUTO){fprintf(stderr,\"SERVE_ABI_FAIL: TP=1 P2P AsTpInfo (%s)\\n\",when);return 1;}\n"
+    "  return 0;\n"
+    "}\n"
+    "static int test_tp1_p2p_observed(const char *d_qw){\n"
+    "  as_mock_set_sm(8,0);\n"
+    "  int64_t h=G(as_ffi_create_tp(d_qw,900,8,0,1,AS_TP_TRANSPORT_P2P,0,\"0\"));\n"
+    "  C(h!=0,\"TP=1 P2P create_tp\"); if(tp1_p2p_fields_ok(h,\"create_tp\")) return 1;\n"
+    "  C(dec_step(h,0,0,0,5,-1,0,1)==0,\"TP=1 P2P step setup\"); if(run_step(h,(AsEngine*)(uintptr_t)h,0)) return 1;\n"
+    "  if(tp1_p2p_fields_ok(h,\"after a real step\")) return 1;\n"
+    "  as_ffi_destroy(h); C(LEAKFREE(),\"TP=1 P2P engine destroy leak free\");\n"
+    "  AsTpConfig tc; memset(&tc,0,sizeof(tc)); tc.struct_size=sizeof(tc); tc.abi_version=1; tc.tp_size=1; tc.transport_mode=AS_TP_TRANSPORT_P2P;\n"
+    "  AsTpInfo oi; memset(&oi,0,sizeof(oi)); oi.struct_size=sizeof(oi); AsModelInfo mi;\n"
+    "  AsEngine *e=G(as_engine_create_ex(d_qw,0.9f,8,0,&tc,&mi,&oi));\n"
+    "  C(e!=NULL && oi.requested_transport==AS_TP_TRANSPORT_P2P && oi.active_small_transport==AS_TP_TRANSPORT_AUTO &&\n"
+    "    oi.last_step_transport==AS_TP_TRANSPORT_AUTO,\"TP=1 P2P create_ex out_tp_info: P2P / AUTO / AUTO\");\n"
+    "  if(tp1_p2p_fields_ok((int64_t)(uintptr_t)e,\"create_ex\")) return 1;\n"
+    "  (void)G((as_engine_destroy(e),0)); C(LEAKFREE(),\"TP=1 P2P create_ex destroy leak free\");\n"
+    "  return 0;\n"
+    "}\n"
     "/* tp_size > 1 fails closed (no single-GPU emulation); tp_size == 1 via create_tp works. */\n"
     "static int test_tp_reject(const char *d_qw){\n"
     "  as_mock_set_sm(8,0);\n"
@@ -1753,6 +1345,7 @@
     "  int64_t h1=G(as_ffi_create_tp(d_qw,900,8,0,1,AS_TP_TRANSPORT_AUTO,0,\"0\"));\n"
     "  C(h1!=0 && as_ffi_get_tp_info(h1,0)==1 && as_ffi_get_info(h1,0)==AS_ARCH_QWEN3,\"tp_size=1 Qwen3 create_tp\");\n"
     "  as_ffi_destroy(h1); C(LEAKFREE(),\"tp=1 engine destroy leak free\");\n"
+    "  if(test_tp1_p2p_observed(d_qw)) return 1;\n"
     "  return 0;\n"
     "}\n"
     "\n"
@@ -3483,19 +3076,22 @@
           (print (cat "[PASS] Helgrind: a poller thread reads as_engine_get_tp_info / as_ffi_get_tp_info lock-free while the owner runs 20 decode steps and a poisoning launch failure: " (s/trim (at rr 1)) ", " summary " (0 data races)"))
           0)))))
 
-;; Round 9 (Sol M6): `make pure-lib CUDA_LIBS=` (host-only gate DSO) and the default `make pure-lib` write the SAME file, so the link key
+;; Round 9 (Sol M6): `make lib CUDA_LIBS=` (host-only gate DSO) and the default `make lib` write the SAME file, so the link key
 ;; stamp must force a relink whenever CUDA_LIBS changes. td/mk starts from the objects just built (so only the link runs); the driver
 ;; is the mock libcuda behind a libcuda.so symlink.
 (def- elf-needs ((f str)) -> str (!io !fs !exec)
   (let ((r (sh/exec-timeout 30 nil (list "readelf" "-d" f) ""))) (at r 1)))
 (def- mtime-ns ((f str)) -> str (!io !fs !exec)
   (s/trim (at (sh/exec-timeout 30 nil (list "stat" "-c" "%y" f) "") 1)))
+;; sha256 hex digest of file f.
 (def- sha-of ((f str)) -> str (!io !fs !exec)
   (at (s/split-str (s/trim (at (sh/exec-timeout 30 nil (list "sha256sum" f) "") 1)) " ") 0))
+;; Runs `make pure-lib` in td with the extra make arguments; returns the exec result.
 (def- mk-pure ((td str) (extra (list str))) -> any (!io !fs !exec)
-  (sh/exec-timeout 120 nil (append (list "make" "-C" "ext/ml/serve" (cat "BUILD_DIR=" td "/mk") (cat "CUDA_STUBS=" td) "pure-lib") extra) ""))
+  (sh/exec-timeout 120 nil (append (list "make" "-C" "ext/ml/serve" (cat "BUILD_DIR=" td "/mk") (cat "CUDA_STUBS=" td) "lib") extra) ""))
+;; The CUDA_LIBS / CC stamp relinks the pure DSO only when the link key changes.
 (def- check-makefile-relink! ((td str) (ccomp str) (san (list str))) -> i64 (!io !fs !exec)
-  (let* ((mk (cat td "/mk")) (so (cat mk "/libalien_serve_pure.so"))
+  (let* ((mk (cat td "/mk")) (so (cat mk "/libalien_serve_cuda.so"))
          (dl-c (cat td "/dl_probe.c")) (dl-bin (cat td "/dl_probe_bin")))
     (sh/exec-timeout 10 nil (list "mkdir" "-p" mk) "")
     (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp -p " td "/as_host_engine.o " td "/as_plan_leaves.o " td "/as_fsm_leaves.o " td "/as_cu_drv.o " td "/as_exports.map " td "/.as_fsm_leaves.tools " mk "/")) "")
@@ -3507,16 +3103,24 @@
       (check! (cat "dlopen probe compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
     (let* ((r1 (mk-pure td (list "CUDA_LIBS=")))
            (sha1 (sha-of so)) (nd1 (elf-needs so)))
-      (check! (cat "make pure-lib CUDA_LIBS= failed: " (at r1 1) (at r1 2)) (fx= (at r1 0) 0))
+      (check! (cat "make lib CUDA_LIBS= failed: " (at r1 1) (at r1 2)) (fx= (at r1 0) 0))
       (check! "CUDA_LIBS= builds the host-only gate DSO: no libcuda in NEEDED" (not (has? nd1 "libcuda")))
+      (let* ((ar (sh/exec-timeout 30 nil (list "nm" "-g" "--defined-only" (cat mk "/libalien_serve_cuda.a")) ""))
+             (gl (at ar 1)))
+        (check! (cat "libalien_serve_cuda.a: exactly 48 global symbols, all `T as_*` (ld -r + objcopy --keep-global-symbols), got "
+                     (str (count-sub gl " T as_" 0 0)) " as_ / " (str (fx- (count-sub gl "\n" 0 0) 2)) " lines")
+                (and (fx= (at ar 0) 0) (fx= (count-sub gl " T as_" 0 0) 48)
+                     (fx= (count-sub gl " T " 0 0) 48) (fx= (count-sub gl " D " 0 0) 0) (fx= (count-sub gl " B " 0 0) 0)
+                     (fx= (count-sub gl " R " 0 0) 0)))
+        (print "[PASS] libalien_serve_cuda.a: one relocatable object whose only global symbols are the 48 `T as_*` exports"))
       (let ((d1 (sh/exec-timeout 30 (list (cons "LD_LIBRARY_PATH" td)) (list dl-bin so) "")))
         (check! (cat "the host-only gate DSO is not standalone: RTLD_NOW must fail on the unresolved CUDA symbols, got: " (at d1 1))
                 (and (not (fx= (at d1 0) 0)) (has? (at d1 1) "DLOPEN_FAIL"))))
       (let* ((t1 (mtime-ns so))
              (r2 (mk-pure td nil))
              (sha2 (sha-of so)) (nd2 (elf-needs so)) (t2 (mtime-ns so)))
-        (check! (cat "default make pure-lib failed: " (at r2 1) (at r2 2)) (fx= (at r2 0) 0))
-        (check! "CUDA_LIBS= -> default `make pure-lib` RELINKS the DSO (new link key)" (and (not (equal sha1 sha2)) (not (equal t1 t2))))
+        (check! (cat "default make lib failed: " (at r2 1) (at r2 2)) (fx= (at r2 0) 0))
+        (check! "CUDA_LIBS= -> default `make lib` RELINKS the DSO (new link key)" (and (not (equal sha1 sha2)) (not (equal t1 t2))))
         (check! "the default link names libcuda in NEEDED" (has? nd2 "libcuda"))
         (let ((d2 (sh/exec-timeout 30 (list (cons "LD_LIBRARY_PATH" td)) (list dl-bin so) "")))
           (check! (cat "the relinked default DSO must load cleanly with RTLD_NOW: " (at d2 1) (at d2 2))
@@ -3529,15 +3133,15 @@
           (check! (cat "CUDA_LIBS= make failed: " (at r4 2)) (fx= (at r4 0) 0))
           (check! "default -> CUDA_LIBS= relinks back to the identical host-only DSO"
                   (and (equal sha4 sha1) (not (equal t4 t2)) (not (has? (elf-needs so) "libcuda")))))
-        (print "[PASS] Makefile link-key stamp: CUDA_LIBS= -> default `make pure-lib` relinks (host-only DSO is not loadable, the default DSO loads with RTLD_NOW against the driver), an unchanged key never relinks, default -> CUDA_LIBS= relinks back")
+        (print "[PASS] Makefile link-key stamp: CUDA_LIBS= -> default `make lib` relinks (host-only DSO is not loadable, the default DSO loads with RTLD_NOW against the driver), an unchanged key never relinks, default -> CUDA_LIBS= relinks back")
         0))))
 
-;; Builds strict mock libcuda.so.1, links real libalien_serve_pure.so (+ real as_cu_drv.o!),
+;; Builds strict mock libcuda.so.1, links real libalien_serve_cuda.so (+ real as_cu_drv.o!),
 ;; checks exact 48 exports, DF_1_NODELETE, zero libcudart, and runs the full C11 E2E suite.
 (def- check-pure-so-and-e2e ((td str) (cc str) (as-obj str) (pl-obj str) (fl-obj str) (drv-obj str)) -> i64 (!io !fs !exec)
   (let* ((stub-c (cat td "/libcuda_strict.c"))
          (stub-so (cat td "/libcuda.so.1"))
-         (so-p (cat td "/libalien_serve_pure.so"))
+         (so-p (cat td "/libalien_serve_cuda.so"))
          (map-p (cat td "/as_exports.map"))
          (test-c (cat td "/test_abi.c"))
          (bin (cat td "/test_abi_bin"))
@@ -3564,17 +3168,17 @@
                         san (list "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-obj)) "")))
       (check! (cat "real h100_cu_driver.c build failed: " (at dr 2)) (fx= (at dr 0) 0)))
     ;; Build strict mock libcuda.so.1
-    (write-file stub-c (mock-libcuda-src))
+    (write-file stub-c (mlc/mock-libcuda-src))
     (let ((sr (sh/exec-timeout 60 nil (append (list ccomp "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror") san
                                                 (list stub-c "-lm" "-lpthread" "-ldl" "-o" stub-so)) "")))
       (check! (cat "strict mock libcuda.so.1 build failed: " (at sr 2)) (fx= (at sr 0) 0))
-      ;; Link REAL production libalien_serve_pure.so with REAL as_cu_drv.o (h100_cu_driver.c)
+      ;; Link REAL production libalien_serve_cuda.so with REAL as_cu_drv.o (h100_cu_driver.c)
       (let ((lr (sh/exec-timeout 90 nil
                   (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_serve_cuda.so"
                         (cat "-Wl,--version-script=" map-p)
                         as-obj pl-obj fl-obj drv-obj
                         (cat "-L" td) (cat "-Wl,-rpath," td) "-l:libcuda.so.1" "-lpthread" "-ldl" "-lm" "-o" so-p) "")))
-        (check! (cat "libalien_serve_pure.so link failed: " (at lr 2)) (fx= (at lr 0) 0))
+        (check! (cat "libalien_serve_cuda.so link failed: " (at lr 2)) (fx= (at lr 0) 0))
         (let* ((nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
                (syms (at nm 1))
                (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
@@ -3582,13 +3186,12 @@
           (check! (cat "nm failed: " (at nm 2)) (fx= (at nm 0) 0))
           (check! (cat "expected 48 as_* exports, got " (str (count-sub syms " T as_" 0 0)))
                   (fx= (count-sub syms " T as_" 0 0) 48))
-          (check! "libalien_serve_pure.so must carry NODELETE" (has? dyn "NODELETE"))
-          (check! "libalien_serve_pure.so must not depend on libcudart" (not (has? dyn "libcudart")))
-          (check! "libalien_serve_pure.so must not depend on libcublas" (not (has? dyn "libcublas")))
-          (print "[PASS] libalien_serve_pure.so: exact 48 as_* exports, DF_1_NODELETE, zero libcudart/libcublas"))
-        ;; Create SONAME symlink in temp dir so runtime loader resolves libalien_serve_cuda.so -> libalien_serve_pure.so
-        (sh/exec-timeout 10 nil (list "ln" "-sf" "libalien_serve_pure.so" (cat td "/libalien_serve_cuda.so")) "")
-        ;; Compile & run strict E2E C11 harness linked directly against REAL libalien_serve_pure.so + strict libcuda.so.1
+          (check! "libalien_serve_cuda.so must carry NODELETE" (has? dyn "NODELETE"))
+          (check! "libalien_serve_cuda.so must not depend on libcudart" (not (has? dyn "libcudart")))
+          (check! "libalien_serve_cuda.so must not depend on libcublas" (not (has? dyn "libcublas")))
+          (check! "libalien_serve_cuda.so must carry SONAME libalien_serve_cuda.so" (has? dyn "Library soname: [libalien_serve_cuda.so]"))
+          (print "[PASS] libalien_serve_cuda.so: exact 48 as_* exports, SONAME libalien_serve_cuda.so, DF_1_NODELETE, zero libcudart/libcublas"))
+        ;; Compile & run strict E2E C11 harness linked directly against REAL libalien_serve_cuda.so + strict libcuda.so.1
         (write-file test-c (abi-test-c-src))
         (let ((cr (sh/exec-timeout 120 nil
                     (append (list ccomp "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve")
@@ -3668,7 +3271,7 @@
     (print "[PASS] All 76 AlienServe kernels verified (73 sm_80 + 73 sm_90a C-ABI + 3 sm_90a Hopper RS-WGMMA/TMA)")
     (check-ptxas-exact! td)
     (print "[PASS] ptxas zero-stack gate matches the EXACT line: 0 bytes accepted, `40 bytes stack frame` / `160 bytes stack frame` / `40 bytes spill stores` rejected")
-    (print "[PASS] all 24 nullable-pointer kernels (x sm_80 + sm_90a): every memory access through p_desc / p_d_shared_blks is guarded by a predicate PROVEN (CFG fixed point over branches, joins and loops) to imply ptr != 0 (30 negative fixtures incl. dual-destination setp.* %p|%q, computed brx.idx, predicated ld.param.u64 reloads, ld.param.b64 / .s64 / [p_desc+8] / vector / compact `,[p_desc]` loads of the nullable parameter, mov / cvta.param of its address, bracket whitespace, comments, two statements per line and `L: insn`, + 6 positive fixtures, + 48,000-block O(V+E) scaling)")
+    (print "[PASS] all 24 nullable-pointer kernels (x sm_80 + sm_90a): every memory access through p_desc / p_d_shared_blks is guarded by a predicate PROVEN (CFG fixed point over branches, joins and loops) to imply ptr != 0 (35 negative fixtures incl. dual-destination setp.* %p|%q, computed brx.idx, predicated ld.param.u64 reloads, ld.param.b64 / .s64 / [p_desc+8] / vector / compact `,[p_desc]` loads of the nullable parameter, mov / cvta.param of its address, bracket whitespace, comments, two statements per line, `L: insn`, `L:insn`, `@ %p`, split statements and guards, `{ insn` (strict line whitelist), + 6 positive fixtures, + 48,000-block O(V+E) scaling)")
 
     ;; 4. Compile Pure-Alien objects + hidden Typed Alien-S leaves + real h100_cu_driver.c (+0 C LOC)
     (let* ((as-obj (cat td "/as_host_engine.o"))

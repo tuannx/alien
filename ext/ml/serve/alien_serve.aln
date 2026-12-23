@@ -9,8 +9,8 @@
 ;;;       O(1) kid-cnt & evictable-cnt, 5-state physical block accounting, and floor((P-1)/16) invariant
 ;;;     - Zero-Bubble 2-Slot Pipelined Continuous-Batching Scheduler with immutable StepSnapshot,
 ;;;       block-table delta budgeting, physical GPU reuse fences, rollback on launch error, and livelock-free preemption
-;;;   Layer 2 (libalien_serve_cuda.a linked in-process via extern-c):
-;;;     - Direct CUDA (sm_80 + compute_80 PTX + sm_90a, 0 spills, 0 float atomics) BF16 & exact-FP16-scale AWQ W4A16
+;;;   Layer 2 (libalien_serve_cuda.a linked in-process via extern-c; Pure-Alien PTX + host engine, libcuda only):
+;;;     - Direct CUDA (sm_80 + sm_90a, 0 spills, 0 float atomics) BF16 & exact-FP16-scale AWQ W4A16
 
 (import acr_http :as http)
 (import str :as s)
@@ -48,6 +48,11 @@
 (extern-c c-as-create-tp      "as_ffi_create_tp"         ((dir c-str) (util-m i64) (max-blk i64) (graphs i64) (tp-sz i64) (tmode i64) (mb-ov i64) (devs c-str)) -> i64)
 (extern-c c-as-get-tp-info    "as_ffi_get_tp_info"       ((h i64) (field i64)) -> i64)
 (extern-c c-as-clear-seq-slot "as_ffi_clear_seq_slot"    ((h i64) (ss i64)) -> i64)
+;; libc helpers the server calls itself (never through the engine library): the engine status cell below and the OpenAI
+;; `created` wall clock of the HTTP actors.
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> i64)
+(extern-c c-free "free" ((p i64)) -> void)
+(extern-c c-time "time" ((t c-ptr)) -> i64)
 
 ;; ============================================================================
 ;; Small Pure Helpers & Full-Entropy 59-Bit Fixnum Mixer
@@ -645,7 +650,66 @@
                       (cons 'err "invalid parameter: failed to locate raw response_format.json_schema.schema object"))))))))
          (t (cons 'err "unsupported parameter: response_format.type must be text, json_object, or json_schema")))))))
 
-(def- validate-and-tokenize-req ((body str) (is-chat bool) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> (pair sym any) (!io !ffi)
+;; Most tokenizer workers of one broker (spawn-tok-broker runs 8): worker indexes stay below this stride of fsm-rpc-tag.
+(def- TOK_WORKERS_MAX () -> i64 1024)
+
+;; Compile RPC tag of the seq-th RPC (seq >= 1, per-worker monotonic) of tokenizer worker wi: disjoint across the workers
+;; of a broker (tag mod TOK_WORKERS_MAX == wi) and never repeated by a worker, so two RPCs in flight never share a tag in
+;; the engine's 'tag-job (only a respawned worker reuses its slot's tags, after its predecessor exited; the engine still
+;; tells their waiters apart by reply pid).
+(def- fsm-rpc-tag ((wi i64) (seq i64)) -> i64 (fx+ (fx* seq (TOK_WORKERS_MAX)) wi))
+
+;; Worker-local FIFO (front . back-reversed) of the messages a tokenizer worker received while a compile RPC waited.
+(def- dq-push ((dq any) (m any)) -> any (cons (car dq) (cons m (cdr dq))))
+
+;; The next message of a tokenizer worker: the oldest deferred one (strict arrival order) while dq holds any, else the next
+;; mailbox message (blocking). Returns (msg . dq').
+(def- dq-next ((dq any)) -> (pair any any) !actors
+  (cond
+    ((not (null (car dq))) (cons (car (car dq)) (cons (cdr (car dq)) (cdr dq))))
+    ((not (null (cdr dq))) (dq-next (cons (reverse (cdr dq)) nil)))
+    (t (cons (recv) (cons nil nil)))))
+
+;; FSM compile RPC of a tokenizer worker (ACR green thread) to the engine loop on native main, which owns every
+;; libalien_serve_cuda call that needs the library's Alien runtime. Returns (answer . dq'): the engine's answer
+;; (list 'ok sid start lease) (the caller then owns ONE reference to schema sid, named by the engine-side lease), or
+;; (list tag msg) with tag 'invalid (HTTP 400) or 'busy / 'poisoned / 'fsm-tmo (HTTP 503; 'fsm-tmo after 30 s, which also
+;; cancels the queued compile; a late answer is released by tok-worker-go). Plain recv-timeout, never recv-match (the stash
+;; of recv-match is not preserved by `--acr --out-obj` programs, the production server): every message that is not the
+;; answer is appended to the worker-local FIFO dq, which the worker drains in arrival order before it reads its mailbox
+;; again (re-sending them to self would queue them behind newer arrivals).
+(def- fsm-compile-rpc ((eng pid) (schema str) (tag i64) (dq any)) -> (pair (list any) any) (!io !actors)
+  (send eng (list 'fsm-compile (self) tag schema))
+  (fsm-rpc-await eng tag (fx+ (now-ms) 30000) dq))
+
+;; True iff msg is the engine's `(fsm-compiled tag res)` answer to the RPC named tag.
+(def- fsm-answer-for? ((msg any) (tag i64)) -> bool
+  (and (pairp msg) (eq (car msg) 'fsm-compiled) (pairp (cdr msg)) (equal (car (cdr msg)) tag)))
+
+;; Waits until deadline (now-ms clock) for the answer to RPC tag, appending every other message to dq; see fsm-compile-rpc.
+(def- fsm-rpc-await ((eng pid) (tag i64) (deadline i64) (dq any)) -> (pair (list any) any) (!io !actors)
+  (let* ((left (fx- deadline (now-ms)))
+         (m (if (fx> left 0) (recv-timeout left) nil)))
+    (cond
+      ((null m)
+       (send eng (list 'fsm-compile-cancel (self) tag))
+       (cons (list 'fsm-tmo "structured-output schema compile timed out") dq))
+      ((fsm-answer-for? (cdr m) tag) (cons (car (cdr (cdr (cdr m)))) dq))
+      (t (fsm-rpc-await eng tag deadline (dq-push dq (cdr m)))))))
+
+;; Completes the validated structured-output spec of a request (validate-and-tokenize-req answered (cons 'fsm spec)) with
+;; the compile answer fr of fsm-compile-rpc: (cons 'ok spec') owning the lease, (cons 'err msg) for an invalid schema
+;; (HTTP 400), or (cons tag msg) for 'busy / 'poisoned / 'fsm-tmo (HTTP 503).
+(def- finish-fsm-spec ((spec any) (fr (list any))) -> (pair sym any)
+  (cond
+    ((eq (car fr) 'invalid) (cons 'err "invalid, unsupported, or oversized response_format schema"))
+    ((not (eq (car fr) 'ok)) (cons (car fr) (str (car (cdr fr)))))
+    (t (cons 'ok (put (put (put (del spec 'fsm-schema) 'fsm-sid (nth 1 fr)) 'fsm-start (nth 2 fr)) 'fsm-lease (nth 3 fr))))))
+
+;; Validates and tokenizes one request body. eng-h is the engine-loop pid (FSM compile / release RPC target), or 0 when
+;; structured outputs are unavailable. Returns (cons 'ok spec), (cons 'err msg), (cons 'busy msg), or, for a structured-output
+;; request with an engine, (cons 'fsm spec) whose 'fsm-schema the caller compiles through fsm-compile-rpc (finish-fsm-spec).
+(def- validate-and-tokenize-req ((body str) (is-chat bool) (eng-h any) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> (pair sym any) (!io !ffi !actors)
   (let ((pr (j/decode body)))
     (if (eq (car pr) 'err)
       (cons 'err (cat "invalid JSON body: " (str (cdr pr))))
@@ -769,21 +833,19 @@
                                 ((and has-fsm (not (null stops-list)))
                                  (cons 'err "unsupported parameter: stop sequences cannot be combined with response_format"))
                                 (t
-                                 ;; Offload FSM compilation to tokenizer worker thread (zero engine-actor stalls!)
-                                 (let ((fsid (if (and has-fsm (fx!= eng-h 0))
-                                               (c-as-compile-fsm eng-h fschema)
-                                               -1)))
-                                   (if (and has-fsm (fx< fsid 0))
-                                     (cons 'err "invalid, unsupported, or oversized response_format schema")
-                                     (let ((fst0 (if (fx>= fsid 0) (c-as-fsm-start eng-h fsid) -1)))
-                                       (cons 'ok (map 'is-chat is-chat 'ids ids 'plen plen 'model mname
-                                                      'max-tokens mt-raw
-                                                      'temp-milli (f64->int (f64+ (f64* temp 1000.0) 0.5))
-                                                      'top-p-milli (f64->int (f64+ (f64* top-p 1000.0) 0.5))
-                                                      'top-k tk-raw 'seed sd-raw 'stream stream
-                                                      'ignore-eos ignore-eos 'stops stops-list
-                                                      'ret-tok-ids ret-tids
-                                                      'fsm-sid fsid 'fsm-start fst0)))))))))))))))))))))))
+                                 ;; The schema is compiled (or found in the schema cache) by the engine loop through the
+                                 ;; caller's compile RPC (paced against decoding, see fsm-tick!).
+                                 (let ((spec (map 'is-chat is-chat 'ids ids 'plen plen 'model mname
+                                                  'max-tokens mt-raw
+                                                  'temp-milli (f64->int (f64+ (f64* temp 1000.0) 0.5))
+                                                  'top-p-milli (f64->int (f64+ (f64* top-p 1000.0) 0.5))
+                                                  'top-k tk-raw 'seed sd-raw 'stream stream
+                                                  'ignore-eos ignore-eos 'stops stops-list
+                                                  'ret-tok-ids ret-tids 'fsm-sid -1 'fsm-start -1 'fsm-lease -1)))
+                                   (cond
+                                     ((not has-fsm) (cons 'ok spec))
+                                     ((pidp eng-h) (cons 'fsm (put spec 'fsm-schema fschema)))
+                                     (t (cons 'busy "structured outputs are unavailable (no engine)"))))))))))))))))))))))
 
 ;; ============================================================================
 ;; O(1) Trailing-Window Stop-String Detection & Exact OpenAI Truncation
@@ -849,6 +911,7 @@
                      'parked-cnt ncnt))))
           st)))))
 
+;; Drops the rid -> rtag and rtag -> rid mappings of request rid; returns st.
 (def- del-rid-rtag ((st any) (rid i64)) -> any
   (let ((rr (get st 'rid-rtag)))
     (if (not (has rr rid))
@@ -858,29 +921,31 @@
         (put (put st 'rid-rtag (del rr rid))
              'rtag-map (if (has rm rt) (del rm rt) rm))))))
 
+;; Drops the rtag mappings of request req (see del-rid-rtag).
 (def- del-req-rtag ((st any) (req any)) -> any
   (del-rid-rtag st (get req 'id)))
 
+;; Fences the schema reference of req at fence-step (dropped by sweep-retired-fsms! once that step completed); returns st.
 (def- retire-req-fsm ((st any) (req any) (fence-step i64)) -> any
   (let ((fsid (get req 'fsm-sid)))
     (if (fx>= fsid 0)
       (put st 'retired-fsms (cons (cons fsid fence-step) (get st 'retired-fsms)))
       st)))
 
-(def- sweep-retired-fsms! ((st any) (cstep i64)) -> any !ffi
+;; Drops the schema reference of every retired request whose fence step is <= cstep (see fsm-unref!); later fences stay.
+(def- sweep-retired-fsms! ((st any) (cstep i64)) -> any (!io !actors !ffi)
   (if (null (get st 'retired-fsms))
     st
-    (sweep-fsms-go! st (get st 'eng) (get st 'retired-fsms) cstep nil)))
+    (sweep-fsms-go! st (get st 'retired-fsms) cstep nil)))
 
-(def- sweep-fsms-go! ((st any) (eng i64) (ret (list any)) (cstep i64) (keep (list any))) -> any !ffi
+;; Tail-recursive body of sweep-retired-fsms!: unreferences each due (sid . fence) entry of ret, keeps the rest.
+(def- sweep-fsms-go! ((st any) (ret (list any)) (cstep i64) (keep (list any))) -> any (!io !actors !ffi)
   (if (null ret)
     (put st 'retired-fsms keep)
     (let ((it (car ret)))
       (if (fx<= (cdr it) cstep)
-        (progn
-          (c-as-fsm-release eng (car it))
-          (sweep-fsms-go! st eng (cdr ret) cstep keep))
-        (sweep-fsms-go! st eng (cdr ret) cstep (cons it keep))))))
+        (sweep-fsms-go! (fsm-unref! st (car it)) (cdr ret) cstep keep)
+        (sweep-fsms-go! st (cdr ret) cstep (cons it keep))))))
 
 (def- release-req-resources ((st any) (req any) (fence-step i64)) -> any
   (let* ((st0 (release-cold-leader st req))
@@ -1259,6 +1324,16 @@
                 nil
                 (scheduled-decodes-share-pb0? run (cdr rows) r-pb0)))))))))
 
+;; True iff a failed launch (rc != 0) must poison the server: the library's lock-free poison flag is set, rc <= -300 (a
+;; poisoned engine rejects every launch with -301), rc is -23 (launched, but the caller-context restore failed: the slot
+;; stays in flight), -22 (the engine context could not be entered) or -12 (the slot is still in flight: the scheduler lost
+;; track of it), or rc is -91 / -92 (the E2E interposer's position / logits-row invariant witnesses). The other validation
+;; rejects (-1 .. -42, e.g. -16 slot_bad, -20 / -21 pure validator codes, -33 / -34) fail only the step's rows.
+(def- launch-rc-poisons? ((eng i64) (rc i64)) -> bool !ffi
+  (or (fx!= (c-as-get-tp-info eng 7) 0) (fx<= rc -300) (fx= rc -23) (fx= rc -22) (fx= rc -12) (fx= rc -91) (fx= rc -92)))
+
+;; Schedules decode rows then prefill chunks of the running requests into step slot (step-id & 1), launches the step and
+;; records its snapshot; a failed launch fails the rows (or poisons, see launch-rc-poisons?). Returns (launched? . st).
 (def- build-and-launch-step! ((st any) (step-id i64) (prev-snap any)) -> (pair bool any) (!io !ffi !actors)
   (let* ((eng (get st 'eng))
          (slot (fxand step-id 1))
@@ -1300,10 +1375,10 @@
                 (cons nil (cdr pr)))
               (cons nil st2))
             (let ((rc (c-as-launch eng slot)))
-              ;; Poisoning error (rc <= -20 or lock-free poisoned != 0): persist 'poisoned and fan out 'err.
+              ;; Poisoning error (see launch-rc-poisons?): persist 'poisoned and fan out 'err.
               ;; Non-poisoning validation error: keep pending-fsm-unbinds intact and sweep strictly up to completed-step!
               (if (fx!= rc 0)
-                (if (or (fx<= rc -20) (fx!= (c-as-get-tp-info eng 7) 0))
+                (if (launch-rc-poisons? eng rc)
                   (cons nil (poison-engine! st2 "engine poisoned"))
                   (let* ((st-f (fail-step-rows! st2 full-snap (get st2 'last-launched-step)))
                          (cs (get st-f 'completed-step))
@@ -1515,12 +1590,14 @@
            (n1 (poison-notify-snap-rows! (get snap 'rows) run emsg notified)))
       (poison-notify-snaps! snaps (cdr skeys) run emsg n1))))
 
+;; Sends 'err emsg to every running request of rkeys not yet in notified; returns notified.
 (def- poison-notify-running! ((rkeys (list i64)) (run any) (emsg str) (notified any)) -> any (!io !actors)
   (if (null rkeys)
     notified
     (let ((n1 (poison-notify-req! (get run (car rkeys)) emsg notified)))
       (poison-notify-running! (cdr rkeys) run emsg n1))))
 
+;; Sends 'err emsg to every request of the waiting queue wq not yet in notified; returns notified.
 (def- poison-notify-waiting! ((wq any) (emsg str) (notified any)) -> any (!io !actors)
   (if (q-empty-p wq)
     notified
@@ -1531,14 +1608,19 @@
         notified
         (poison-notify-waiting! wq1 emsg (poison-notify-req! req emsg notified))))))
 
+;; Sends 'err emsg to every cold-parked request of the queues cp[keys] not yet in notified; returns notified.
 (def- poison-notify-parked-queues! ((cp any) (keys (list i64)) (emsg str) (notified any)) -> any (!io !actors)
   (if (null keys)
     notified
     (let ((n1 (poison-notify-waiting! (get cp (car keys)) emsg notified)))
       (poison-notify-parked-queues! cp (cdr keys) emsg n1))))
 
-(def- poison-engine! ((st any) (emsg str)) -> any (!io !actors)
-  (let* ((run (get st 'running))
+;; Persists the poisoned state: marks the status cell, fails every accepted request (snapshots, running, waiting,
+;; cold-parked) and every queued schema compile with emsg / 'poisoned, and clears the scheduler queues. Returns st.
+(def- poison-engine! ((st any) (emsg str)) -> any (!io !actors !ffi)
+  (let* ((_c (scell-poison! st))
+         (st (if (has st 'fsm) (put st 'fsm (fsm-fail-pending (get st 'fsm))) st))
+         (run (get st 'running))
          (snaps (get st 'snaps))
          (n0 (poison-notify-snaps! snaps (map-keys snaps) run emsg (map)))
          (n1 (poison-notify-running! (map-keys run) run emsg n0))
@@ -1746,6 +1828,345 @@
       (let ((st1 (handle-engine-msg! st (cdr msg))))
         (if (get st1 'stop-flag) st1 (drain-mailbox! st1 0))))))
 
+;; ============================================================================
+;; Engine-Side AlienFSM Schema Cache, Bounded Compile Queue & Reference Leases (native main only)
+;; ============================================================================
+;; The engine state keeps one schema record under 'fsm:
+;;   'cache  schema text -> sid of every resident schema that may be handed out again (a hit is O(1), never a recompile),
+;;   'text / 'st0 / 'refs  sid -> schema text / start state / outstanding references (open leases + requests),
+;;   'idle   LRU queue (q-*) of resident sids with 0 references, at most FSM_IDLE_MAX (the oldest is evicted first),
+;;   'zombie sids whose release could not be confirmed yet (a still-bound slot), retried every tick,
+;;   'pend   FIFO of queued compile jobs (map 'id job 'text text), 'pend-key text -> job (one compile per schema text),
+;;   'waiters job -> list of (reply . tag), newest first, and 'tag-job tag -> job (RPC cancellation),
+;;   'leases lease -> (list sid owner acked) plus 'lease-q, the ID-indexed FIFO (q-*) of (map 'id lease 'dl deadline) of the
+;;           OPEN leases only (closing a lease removes its entry in O(1)), so memory and expiry work stay O(open leases),
+;;   'next-ms the earliest start of the next compile while decoding (see fsm-compile-paced!).
+;; Every reference handed to a tokenizer worker is a LEASE, closed exactly once: by the submit that moves it into a request,
+;; by a release, when its owner worker exits before acknowledging the hand-off, or when it expires. A lost message or a dead
+;; actor can therefore never strand one of the 32 library schema slots.
+
+;; Schema slots of libalien_serve_cuda (AS_FSM_MAX_SCHEMAS in ext/ml/serve/as_cuda_ffi.aln).
+(def- FSM_SLOTS () -> i64 32)
+;; Most idle (unreferenced) schemas kept resident for O(1) cache hits.
+(def- FSM_IDLE_MAX () -> i64 16)
+;; Most queued compile jobs (distinct schema texts) before a new schema is refused with HTTP 503.
+(def- FSM_PEND_MAX () -> i64 64)
+;; Lifetime of an unclaimed lease (ms), far above the tokenizer -> HTTP actor -> submit hand-off it covers.
+(def- FSM_LEASE_MS () -> i64 90000)
+
+;; A fresh, empty schema record.
+(def- fsm-rec-new () -> any
+  (map 'cache (map) 'text (map) 'st0 (map) 'refs (map) 'idle (q-new) 'zombie nil
+       'pend (q-new) 'pend-key (map) 'waiters (map) 'tag-job (map)
+       'leases (map) 'lease-q (q-new) 'next-job 1 'next-lease 1 'next-ms 0))
+
+;; The schema record of engine state st (a fresh one when st has none, e.g. a whitebox state).
+(def- fsm-rec ((st any)) -> any (if (has st 'fsm) (get st 'fsm) (fsm-rec-new)))
+
+;; True iff compile jobs are queued (the engine loop then never blocks on its mailbox).
+(def- fsm-pending? ((st any)) -> bool (not (q-empty-p (get (fsm-rec st) 'pend))))
+
+;; True iff engine state st carries the persisted poison flag.
+(def- st-poison-flag ((st any)) -> bool (and (has st 'poisoned) (get st 'poisoned)))
+
+;; True iff engine state st is poisoned: the persisted flag or the library's lock-free tp_info.poisoned.
+(def- st-poisoned? ((st any)) -> bool !ffi
+  (or (st-poison-flag st) (fx!= (c-as-get-tp-info (get st 'eng) 7) 0)))
+
+;; Persists a poison the library raised (tp_info.poisoned != 0) by running poison-engine! once; returns st.
+(def- sync-poison! ((st any)) -> any (!io !actors !ffi)
+  (if (and (not (st-poison-flag st)) (fx!= (c-as-get-tp-info (get st 'eng) 7) 0))
+    (poison-engine! st "engine poisoned")
+    st))
+
+;; Forgets resident schema sid in record rec (cache text, start state, references).
+(def- fsm-forget ((rec any) (sid i64)) -> any
+  (put (put (put rec 'text (del (get rec 'text) sid)) 'st0 (del (get rec 'st0) sid)) 'refs (del (get rec 'refs) sid)))
+
+;; Releases library schema slot sid and CONFIRMS it (as_ffi_fsm_release returns void): a poison the release raised is
+;; persisted, a slot still resident afterwards (a sequence still bound to it) is kept in 'zombie for a retry on the next
+;; tick, and a confirmed release forgets sid. Returns st.
+(def- fsm-release-sid! ((st any) (sid i64)) -> any (!io !actors !ffi)
+  (let ((eng (get st 'eng)))
+    (c-as-fsm-release eng sid)
+    (let* ((st1 (sync-poison! st))
+           (rec (fsm-rec st1)))
+      (cond
+        ((st-poison-flag st1) st1)
+        ((fx>= (c-as-fsm-start eng sid) 0)
+         (if (has (get rec 'text) sid) (put st1 'fsm (put rec 'zombie (cons sid (get rec 'zombie)))) st1))
+        (t (put st1 'fsm (fsm-forget rec sid)))))))
+
+;; Evicts the least recently used idle schema (its text leaves the cache) and releases its slot; returns st (unchanged when
+;; nothing is idle).
+(def- fsm-evict-idle! ((st any)) -> any (!io !actors !ffi)
+  (let* ((rec (fsm-rec st))
+         (pr (q-pop (get rec 'idle))))
+    (if (null (car pr))
+      st
+      (let ((sid (get (car pr) 'id)))
+        (fsm-release-sid! (put st 'fsm (put (put rec 'idle (cdr pr)) 'cache (del (get rec 'cache) (get (get rec 'text) sid))))
+                          sid)))))
+
+;; Drops one reference to schema sid. A schema this cache never tracked (compiled outside the RPC) is released at once; a
+;; tracked schema whose last reference goes becomes the most recently used idle entry, and the oldest idle schema beyond
+;; FSM_IDLE_MAX is evicted. Returns st.
+(def- fsm-unref! ((st any) (sid i64)) -> any (!io !actors !ffi)
+  (let ((rec (fsm-rec st)))
+    (cond
+      ((fx< sid 0) st)
+      ((not (has (get rec 'refs) sid)) (fsm-release-sid! st sid))
+      (t
+       (let ((n (fx- (get (get rec 'refs) sid) 1)))
+         (if (fx> n 0)
+           (put st 'fsm (put rec 'refs (put (get rec 'refs) sid n)))
+           (let ((rec1 (put (put rec 'refs (put (get rec 'refs) sid 0)) 'idle (q-push (get rec 'idle) (map 'id sid)))))
+             (if (fx> (q-size (get rec1 'idle)) (FSM_IDLE_MAX))
+               (fsm-evict-idle! (put st 'fsm rec1))
+               (put st 'fsm rec1)))))))))
+
+;; Takes one more reference to cached schema sid (an idle schema leaves the idle LRU); returns rec.
+(def- fsm-ref+ ((rec any) (sid i64)) -> any
+  (let ((n (get (get rec 'refs) sid)))
+    (put (if (fx<= n 0) (put rec 'idle (q-cancel-id (get rec 'idle) sid)) rec)
+         'refs (put (get rec 'refs) sid (fx+ n 1)))))
+
+;; Opens a lease on one reference to sid owned by the requesting worker owner; returns (lease-id . rec).
+(def- fsm-lease-new ((rec any) (sid i64) (owner any)) -> (pair i64 any) !io
+  (let ((id (get rec 'next-lease)))
+    (cons id (put (put (put rec 'next-lease (fx+ id 1)) 'leases (put (get rec 'leases) id (list sid owner nil)))
+                  'lease-q (q-push (get rec 'lease-q) (map 'id id 'dl (fx+ (now-ms) (FSM_LEASE_MS))))))))
+
+;; rec without open lease id (its entry leaves 'leases and its expiry entry leaves 'lease-q).
+(def- fsm-lease-close ((rec any) (id any)) -> any
+  (put (put rec 'leases (del (get rec 'leases) id)) 'lease-q (q-cancel-id (get rec 'lease-q) id)))
+
+;; Answers compile waiter w = (reply . tag) with schema sid / start state s0 and a fresh lease; returns rec.
+(def- fsm-answer-ok! ((rec any) (w any) (sid i64) (s0 i64)) -> any (!io !actors)
+  (let ((lr (fsm-lease-new rec sid (car w))))
+    (send (car w) (list 'fsm-compiled (cdr w) (list 'ok sid s0 (car lr))))
+    (cdr lr)))
+
+;; Answers every waiter of ws (arrival order) with schema sid / start state s0, one lease each; returns rec.
+(def- fsm-answer-all-ok! ((rec any) (ws (list any)) (sid i64) (s0 i64)) -> any (!io !actors)
+  (if (null ws) rec (fsm-answer-all-ok! (fsm-answer-ok! rec (car ws) sid s0) (cdr ws) sid s0)))
+
+;; Answers every waiter of ws with the error (tag msg) (tag 'invalid -> HTTP 400; 'busy / 'poisoned -> HTTP 503); returns 0.
+(def- fsm-answer-err! ((ws (list any)) (tag sym) (msg str)) -> i64 !actors
+  (if (null ws) 0
+    (progn (send (car (car ws)) (list 'fsm-compiled (cdr (car ws)) (list tag msg)))
+           (fsm-answer-err! (cdr ws) tag msg))))
+
+;; Closes lease id when it is still open (idempotent) and drops its reference; returns st.
+(def- fsm-lease-release! ((st any) (id any)) -> any (!io !actors !ffi)
+  (let* ((rec (fsm-rec st))
+         (ls (get rec 'leases)))
+    (if (not (has ls id))
+      st
+      (fsm-unref! (put st 'fsm (fsm-lease-close rec id)) (car (get ls id))))))
+
+;; Moves open lease id of schema sid into a request (the reference stays with the request): (t . st'), or (nil . st)
+;; when the lease is no longer open (expired, reclaimed or released) or names another schema.
+(def- fsm-lease-claim ((st any) (id any) (sid i64)) -> (pair bool any)
+  (let* ((rec (fsm-rec st))
+         (ls (get rec 'leases)))
+    (if (and (has ls id) (fx= (car (get ls id)) sid))
+      (cons t (put st 'fsm (fsm-lease-close rec id)))
+      (cons nil st))))
+
+;; Marks lease id acknowledged: its worker handed the result on, so the worker's exit no longer reclaims it.
+(def- fsm-lease-ack ((st any) (id any)) -> any
+  (let* ((rec (fsm-rec st))
+         (ls (get rec 'leases)))
+    (if (not (has ls id))
+      st
+      (let ((l (get ls id)))
+        (put st 'fsm (put rec 'leases (put ls id (list (car l) (car (cdr l)) t))))))))
+
+;; Reclaims every UNACKNOWLEDGED lease owned by the exited tokenizer worker dead (one O(L) pass over the open leases on
+;; this rare event); returns st.
+(def- fsm-owner-down! ((st any) (dead any)) -> any (!io !actors !ffi)
+  (fsm-release-leases! st (map-fold (lambda (acc id l) (if (and (not (nth 2 l)) (equal (nth 1 l) dead)) (cons id acc) acc))
+                                    nil (get (fsm-rec st) 'leases))))
+
+;; Closes every lease of ids (see fsm-lease-release!); returns st.
+(def- fsm-release-leases! ((st any) (ids (list any))) -> any (!io !actors !ffi)
+  (if (null ids) st (fsm-release-leases! (fsm-lease-release! st (car ids)) (cdr ids))))
+
+;; Reclaims expired leases from the head of the lease FIFO, which holds open leases only in deadline order (one O(1) peek
+;; per tick plus O(1) per expired lease); returns st.
+(def- fsm-expire-leases! ((st any) (now i64)) -> any (!io !actors !ffi)
+  (let ((hd (car (q-peek (get (fsm-rec st) 'lease-q)))))
+    (if (or (null hd) (fx> (get hd 'dl) now))
+      st
+      (fsm-expire-leases! (fsm-lease-release! st (get hd 'id)) now))))
+
+;; Handles `(fsm-compile reply tag text)`: a poisoned engine answers 'poisoned, a cached schema is answered at once with a
+;; new lease (O(1), no compile), a schema already queued gains a waiter (one compile serves them all), and a new schema is
+;; queued for fsm-tick! (or refused 'busy while FSM_PEND_MAX jobs are queued). Returns st.
+(def- fsm-on-compile! ((st any) (msg any)) -> any (!io !actors !ffi)
+  (let* ((w (cons (nth 1 msg) (nth 2 msg)))
+         (text (nth 3 msg))
+         (rec (fsm-rec st)))
+    (cond
+      ((st-poisoned? st) (progn (fsm-answer-err! (list w) 'poisoned "engine poisoned") st))
+      ((has (get rec 'cache) text)
+       (let ((sid (get (get rec 'cache) text)))
+         (put st 'fsm (fsm-answer-ok! (fsm-ref+ rec sid) w sid (get (get rec 'st0) sid)))))
+      ((has (get rec 'pend-key) text)
+       (let ((job (get (get rec 'pend-key) text)))
+         (put st 'fsm (put (put rec 'waiters (put (get rec 'waiters) job (cons w (get (get rec 'waiters) job))))
+                           'tag-job (put (get rec 'tag-job) (cdr w) job)))))
+      ((fx>= (q-size (get rec 'pend)) (FSM_PEND_MAX))
+       (progn (fsm-answer-err! (list w) 'busy "structured-output compile queue is full") st))
+      (t
+       (let ((job (get rec 'next-job)))
+         (put st 'fsm (put (put (put (put (put rec 'next-job (fx+ job 1))
+                                             'pend (q-push (get rec 'pend) (map 'id job 'text text)))
+                                        'pend-key (put (get rec 'pend-key) text job))
+                                   'waiters (put (get rec 'waiters) job (list w)))
+                              'tag-job (put (get rec 'tag-job) (cdr w) job))))))))
+
+;; ws without its first waiter equal to (reply . tag) (order kept).
+(def- fsm-drop-waiter ((ws (list any)) (reply any) (tag any) (acc (list any))) -> (list any)
+  (cond
+    ((null ws) (reverse acc))
+    ((and (equal (car (car ws)) reply) (equal (cdr (car ws)) tag)) (append (reverse acc) (cdr ws)))
+    (t (fsm-drop-waiter (cdr ws) reply tag (cons (car ws) acc)))))
+
+;; Handles `(fsm-compile-cancel reply tag)` of a timed-out RPC: drops that waiter from its queued job, and the job itself
+;; once no waiter is left (it is never compiled). An answer already sent is released by tok-worker-loop. Returns st.
+(def- fsm-on-cancel ((st any) (msg any)) -> any
+  (let* ((reply (nth 1 msg))
+         (tag (nth 2 msg))
+         (rec (fsm-rec st))
+         (tj (get rec 'tag-job)))
+    (if (not (has tj tag))
+      st
+      (let* ((job (get tj tag))
+             (ws (fsm-drop-waiter (get (get rec 'waiters) job) reply tag nil))
+             (rec1 (put rec 'tag-job (del tj tag))))
+        (put st 'fsm
+          (if (not (null ws))
+            (put rec1 'waiters (put (get rec1 'waiters) job ws))
+            (put (put (put rec1 'waiters (del (get rec1 'waiters) job))
+                      'pend-key (del (get rec1 'pend-key) (get (get (get (get rec1 'pend) 'items) job) 'text)))
+                 'pend (q-cancel-id (get rec1 'pend) job))))))))
+
+;; tag-job without the tags of the waiters ws that still point at job.
+(def- fsm-del-tags ((tj any) (ws (list any)) (job i64)) -> any
+  (cond
+    ((null ws) tj)
+    ((and (has tj (cdr (car ws))) (equal (get tj (cdr (car ws))) job)) (fsm-del-tags (del tj (cdr (car ws))) (cdr ws) job))
+    (t (fsm-del-tags tj (cdr ws) job))))
+
+;; Error class of a negative as_ffi_compile_fsm code: 'invalid (-1 malformed, -4 unsupported, -5 over budget: HTTP 400),
+;; 'poisoned (-301 / -24 / -25), else 'busy (-2 no free slot, -3 no tokenizer vocabulary, -6 OOM, -7 upload, -22 / -23
+;; context errors: HTTP 503).
+(def- fsm-err-class ((code i64)) -> sym
+  (cond
+    ((or (fx= code -1) (fx= code -4) (fx= code -5)) 'invalid)
+    ((or (fx= code -301) (fx= code -24) (fx= code -25)) 'poisoned)
+    (t 'busy)))
+
+;; Client-facing message of a negative as_ffi_compile_fsm code.
+(def- fsm-err-msg ((code i64)) -> str
+  (cond
+    ((fx= code -2) "all 32 structured-output schema slots are in use")
+    ((fx= code -3) "structured outputs are unavailable: the tokenizer.json vocabulary could not be loaded")
+    ((fx= code -6) "out of memory while compiling the response_format schema")
+    ((fx= code -7) "response_format schema upload failed")
+    ((eq (fsm-err-class code) 'poisoned) "engine poisoned")
+    (t (cat "response_format schema compile failed (code " (str code) ")"))))
+
+;; Registers freshly compiled schema sid of text for the waiters ws (each answered with its own lease), or answers them all
+;; with the error class of a failed compile; a compiled schema without a start state is released at once. Returns st.
+(def- fsm-install-or-fail! ((st any) (text str) (ws (list any)) (sid i64)) -> any (!io !actors !ffi)
+  (cond
+    ((st-poison-flag st) (progn (fsm-answer-err! ws 'poisoned "engine poisoned") st))
+    ((fx< sid 0) (progn (fsm-answer-err! ws (fsm-err-class sid) (fsm-err-msg sid)) st))
+    (t
+     (let ((s0 (c-as-fsm-start (get st 'eng) sid)))
+       (if (fx< s0 0)
+         (progn (fsm-answer-err! ws 'busy "compiled schema has no start state") (fsm-release-sid! st sid))
+         (let ((rec (fsm-rec st)))
+           (put st 'fsm
+             (fsm-answer-all-ok! (put (put (put (put rec 'cache (put (get rec 'cache) text sid))
+                                                'text (put (get rec 'text) sid text))
+                                           'st0 (put (get rec 'st0) sid s0))
+                                      'refs (put (get rec 'refs) sid (len ws)))
+                                 ws sid s0))))))))
+
+;; Compiles schema text for the waiters ws (arrival order): an idle schema is evicted first when every slot is resident, and
+;; once more (with one retry) when the library still reports no free slot (-2, answered before any compile work). A poison
+;; the library raised is persisted before any answer. Returns st.
+(def- fsm-compile-for! ((st any) (text str) (ws (list any))) -> any (!io !actors !ffi)
+  (if (st-poisoned? st)
+    (progn (fsm-answer-err! ws 'poisoned "engine poisoned") (sync-poison! st))
+    (let* ((st0 (if (fx>= (len (get (fsm-rec st) 'text)) (FSM_SLOTS)) (fsm-evict-idle! st) st))
+           (sid0 (if (st-poison-flag st0) -301 (c-as-compile-fsm (get st0 'eng) text)))
+           (st1 (sync-poison! st0))
+           (retry (and (fx= sid0 -2) (not (st-poison-flag st1)) (not (q-empty-p (get (fsm-rec st1) 'idle)))))
+           (st2 (if retry (fsm-evict-idle! st1) st1))
+           (sid (if (and retry (not (st-poison-flag st2))) (c-as-compile-fsm (get st2 'eng) text) sid0)))
+      (fsm-install-or-fail! (if retry (sync-poison! st2) st2) text ws sid))))
+
+;; Runs AT MOST ONE queued compile (the FIFO head) per engine-loop tick, so health / submit / abort messages and decode
+;; steps always interleave with a burst of distinct schemas; a job whose waiters all cancelled is dropped uncompiled.
+;; Returns st.
+(def- fsm-compile-next! ((st any)) -> any (!io !actors !ffi)
+  (let* ((rec (fsm-rec st))
+         (pr (q-pop (get rec 'pend))))
+    (if (null (car pr))
+      st
+      (let* ((job (get (car pr) 'id))
+             (text (get (car pr) 'text))
+             (ws (reverse (get (get rec 'waiters) job)))
+             (st1 (put st 'fsm (put (put (put (put rec 'pend (cdr pr)) 'pend-key (del (get rec 'pend-key) text))
+                                         'waiters (del (get rec 'waiters) job))
+                                    'tag-job (fsm-del-tags (get rec 'tag-job) ws job)))))
+        (if (null ws) st1 (fsm-compile-for! st1 text ws))))))
+
+;; Retries the release of every schema whose release was not confirmed yet; returns st.
+(def- fsm-retry-zombies! ((st any)) -> any (!io !actors !ffi)
+  (let ((zs (get (fsm-rec st) 'zombie)))
+    (if (null zs) st (fsm-release-list! (put st 'fsm (put (fsm-rec st) 'zombie nil)) zs))))
+
+;; Releases (and confirms) every sid of sids; returns st.
+(def- fsm-release-list! ((st any) (sids (list i64))) -> any (!io !actors !ffi)
+  (if (null sids) st (fsm-release-list! (fsm-release-sid! st (car sids)) (cdr sids))))
+
+;; True iff the engine is decoding: a request is running or a step is in flight.
+(def- decode-active? ((st any)) -> bool
+  (or (not (null (get st 'run-order))) (fx> (len (get st 'snaps)) 0)))
+
+;; Runs the queued compile at the FIFO head (fsm-compile-next!) unless it must wait: an idle engine compiles at once, while
+;; decoding the next compile starts only after a pause as long as the previous compile ('next-ms = end + duration), so
+;; compiles take at most about half of the engine loop and a sustained stream of distinct schemas can no longer starve
+;; decoding (one compile per tick bounded the gap, not the throughput). Returns st.
+(def- fsm-compile-paced! ((st any)) -> any (!io !actors !ffi)
+  (let ((rec (fsm-rec st)))
+    (if (or (q-empty-p (get rec 'pend)) (and (decode-active? st) (fx< (now-ms) (get rec 'next-ms))))
+      st
+      (let* ((t0 (now-ms))
+             (st1 (fsm-compile-next! st))
+             (t1 (now-ms)))
+        (put st1 'fsm (put (fsm-rec st1) 'next-ms (fx+ t1 (fx- t1 t0))))))))
+
+;; Per-tick schema housekeeping of a live engine: expire leases, retry unconfirmed releases, then run at most ONE compile,
+;; paced against decoding (fsm-compile-paced!).
+(def- fsm-tick! ((st any)) -> any (!io !actors !ffi)
+  (if (or (get st 'stop-flag) (st-poison-flag st))
+    st
+    (fsm-compile-paced! (fsm-retry-zombies! (fsm-expire-leases! st (now-ms))))))
+
+;; Answers every queued compile waiter 'poisoned and empties the compile queue (poison-engine!); returns the record.
+(def- fsm-fail-pending ((rec any)) -> any !actors
+  (map-fold (lambda (acc _job ws) (fx+ acc (fsm-answer-err! ws 'poisoned "engine poisoned"))) 0 (get rec 'waiters))
+  (put (put (put (put rec 'pend (q-new)) 'pend-key (map)) 'waiters (map)) 'tag-job (map)))
+
+;; Dispatches one engine-loop message (native main): submit / cancel-submit / abort, the metrics probe, the schema
+;; compile RPC and its cancel, schema lease releases / acknowledgements / owner exits, and stop. Returns the new state.
 (def- handle-engine-msg! ((st any) (msg any)) -> any (!io !ffi !actors)
   (let ((tag (car msg)))
     (cond
@@ -1754,21 +2175,26 @@
               (spec (car (cdr (cdr msg))))
               (rtag (car (cdr (cdr (cdr msg)))))
               (fsid (get spec 'fsm-sid))
-              (is-pois (or (and (has st 'poisoned) (get st 'poisoned))
-                           (fx!= (c-as-get-tp-info (get st 'eng) 7) 0))))
+              (lease (opt-map spec 'fsm-lease -1))
+              (is-pois (st-poisoned? st))
+              ;; A structured-output submit must CLAIM its still-open schema lease (the reference moves into the request).
+              (cl (if (or is-pois (fx< fsid 0)) (cons t st) (fsm-lease-claim st lease fsid))))
          (cond
            (is-pois
-            (let ((st-p (if (and (has st 'poisoned) (get st 'poisoned)) st (poison-engine! st "engine poisoned"))))
-              (if (fx>= fsid 0) (c-as-fsm-release (get st 'eng) fsid) nil)
+            (let ((st-p (if (st-poison-flag st) st (poison-engine! st "engine poisoned"))))
               (send client (list 'submit-busy rtag "engine poisoned"))
-              st-p))
+              (fsm-lease-release! st-p lease)))
+           ((not (car cl))
+            (progn
+              (send client (list 'submit-busy rtag "structured-output schema lease expired"))
+              st))
            ((fx>= (fx+ (q-size (get st 'waiting)) (get st 'parked-cnt)) 1024)
             (progn
-              (if (fx>= fsid 0) (c-as-fsm-release (get st 'eng) fsid) nil)
               (send client (list 'submit-busy rtag "waiting queue full (1024)"))
-              st))
+              (fsm-lease-release! st lease)))
            (t
-            (let* ((rid (get st 'next-rid))
+            (let* ((st (cdr cl))
+                   (rid (get st 'next-rid))
                    (gen (fx+ (get st 'next-gen) 1))
                    (ids (get spec 'ids))
                    (plen (get spec 'plen))
@@ -1835,8 +2261,9 @@
                  st2))
              (let* ((st-r (del-rid-rtag st rid))
                     (wfsm0 (get st-r 'waiting-fsm))
-                    (_rf (if (has wfsm0 rid) (c-as-fsm-release (get st-r 'eng) (get wfsm0 rid)) nil))
-                    (st0 (if (has wfsm0 rid) (put st-r 'waiting-fsm (del wfsm0 rid)) st-r))
+                    (st0 (if (has wfsm0 rid)
+                           (fsm-unref! (put st-r 'waiting-fsm (del wfsm0 rid)) (get wfsm0 rid))
+                           st-r))
                     (pids (get st0 'parked-ids)))
                (if (has pids rid)
                  (let* ((b0h (get pids rid))
@@ -1851,25 +2278,10 @@
                              'parked-ids (del pids rid))
                         'parked-cnt pcnt1))
                  (put st0 'waiting (q-cancel-id (get st0 'waiting) rid))))))))
-      ((eq tag 'health)
-       (let ((reply (car (cdr msg)))
-             (rtag (car (cdr (cdr msg)))))
-         (if (or (and (has st 'poisoned) (get st 'poisoned))
-                 (fx!= (c-as-get-tp-info (get st 'eng) 7) 0))
-           (let ((st-p (if (and (has st 'poisoned) (get st 'poisoned)) st (poison-engine! st "engine poisoned"))))
-             (send reply (list 'health-poisoned rtag))
-             st-p)
-           (let ((wq-sz (q-size (get st 'waiting)))
-                 (pk-sz (get st 'parked-cnt)))
-             (send reply (list 'health-ok rtag (get st 'model-id) (len (get st 'run-order))
-                               (fx+ wq-sz pk-sz) wq-sz pk-sz
-                               (len (get st 'cold-leaders))
-                               (get st 'cold-overflow-defers)
-                               (get st 'cold-bypass-admits)))
-             st))))
       ((eq tag 'metrics)
        (let* ((reply (car (cdr msg)))
               (rtag (car (cdr (cdr msg))))
+              (_g (scell-refresh-gpu! st))
               (rx (get st 'radix))
               (m (map 'total-reqs (get st 'total-reqs)
                       'total-gen (get st 'total-gen-toks)
@@ -1889,10 +2301,11 @@
                       'gpu-mem (c-as-gpu-mem (get st 'eng)))))
          (send reply (list 'metrics-ok rtag m))
          st))
-      ((eq tag 'release-fsm)
-       (let ((fsid (car (cdr msg))))
-         (if (fx>= fsid 0) (c-as-fsm-release (get st 'eng) fsid) nil)
-         st))
+      ((eq tag 'release-fsm) (fsm-lease-release! st (car (cdr msg))))
+      ((eq tag 'fsm-compile) (fsm-on-compile! st msg))
+      ((eq tag 'fsm-compile-cancel) (fsm-on-cancel st msg))
+      ((eq tag 'fsm-lease-ack) (fsm-lease-ack st (car (cdr msg))))
+      ((eq tag 'fsm-owner-down) (fsm-owner-down! st (car (cdr msg))))
       ((eq tag 'stop)
        (put st 'stop-flag t))
       (t st))))
@@ -1969,6 +2382,7 @@
       (c-as-spec-draft eng slot dt 1000)
       (emit-spec-drafts! eng slot ss (fx+ pos 1) (fx+ idx 1) (cdr drafts) tm pm tk sd))))
 
+;; Emits the accepted speculative tokens i..cnt of request rid (the same finish / stop / EOS rules as harvest-one-row!).
 (def- harvest-spec-tokens! ((st any) (eng i64) (slot i64) (rid i64) (i i64) (cnt i64) (base-pos i64)) -> any (!io !ffi !actors)
   (if (fx>= i cnt)
     st
@@ -2040,6 +2454,7 @@
                      (st3 (put st2 'running (put (get st2 'running) rid req2))))
                 (harvest-spec-tokens! st3 eng slot rid (fx+ i 1) cnt base-pos)))))))))
 
+;; Runs one in-graph n-gram speculative verify step for a lone decode request when drafts exist; returns (ran? . st).
 (def- try-spec-verify-step! ((st any) (step-id i64)) -> (pair bool any) (!io !ffi !actors)
   (let* ((sk (get st 'spec-k))
          (rids (get st 'run-order))
@@ -2126,18 +2541,21 @@
                                          (st4 (sweep-retired-fsms! (sweep-retired-slots st3 step-id) step-id)))
                                     (cons t st4)))))))))))))))))))
 
+;; The engine loop on native main. Every tick: persist a library poison, drain the mailbox (blocking up to 5 ms only when
+;; idle), run the schema housekeeping (at most ONE compile, see fsm-tick!), publish the status cell (heartbeat + /health
+;; counters), admit waiting requests, then launch / harvest the 2-slot pipeline. Returns 0 once stopped.
 (def- engine-loop ((st any)) -> i64 (!io !ffi !actors)
   (if (get st 'stop-flag)
     0
-    (let* ((st-p (if (and (not (and (has st 'poisoned) (get st 'poisoned)))
-                          (fx!= (c-as-get-tp-info (get st 'eng) 7) 0))
-                   (poison-engine! st "engine poisoned")
-                   st)))
-      (if (and (has st-p 'poisoned) (get st-p 'poisoned))
-        (engine-loop (drain-mailbox! st-p 20))
+    (let ((st-p (sync-poison! st)))
+      (if (st-poison-flag st-p)
+        (engine-loop (scell-publish! (drain-mailbox! st-p 20)))
         (let* ((has-in-flight (fx> (len (get st-p 'snaps)) 0))
-               (has-work (or (not (null (get st-p 'run-order))) (not (q-empty-p (get st-p 'waiting)))))
-               (st0 (drain-mailbox! st-p (if (or has-in-flight has-work) 0 5))))
+               (has-work (or (not (null (get st-p 'run-order))) (not (q-empty-p (get st-p 'waiting)))
+                             (fsm-pending? st-p)))
+               ;; Publish before draining (the counters of the last harvest, a fresh heartbeat before a possible 5 ms block)
+               ;; and again after the schema tick (a compile may take a while).
+               (st0 (scell-publish! (fsm-tick! (drain-mailbox! (scell-publish! st-p) (if (or has-in-flight has-work) 0 5))))))
           (if (or (get st0 'stop-flag) (and (has st0 'poisoned) (get st0 'poisoned)))
             (engine-loop st0)
             (let* (;; Skip admission right after preemption ONLY while >=1 runner remains (never strand queue!)
@@ -2181,6 +2599,7 @@
 (def- stream-done->map ((d http/HttpStreamDone)) -> (map sym any)
   (map ':streamed (get d ':streamed) ':keep-alive (get d ':keep-alive) ':ok (get d ':ok)))
 
+;; One OpenAI SSE `data:` frame (chat delta or completion text, finish_reason, optional usage).
 (def- build-sse-frame ((is-chat bool) (cid str) (created i64) (model str) (txt str)
                        (first-p bool) (reason any) (usage any)) -> str
   (let* ((choice (if is-chat
@@ -2198,6 +2617,7 @@
          (obj (if (null usage) base (put base "usage" usage))))
     (cat "data: " (j/encode obj) "\n\n")))
 
+;; Streams the remaining chunk / done / err messages of request rid as SSE frames over sh (180 s idle timeout aborts it).
 (def- stream-sse-loop ((eng pid) (rid i64) (is-chat bool) (sh http/HttpStreamHandle)
                        (cid str) (created i64) (model str) (first-p bool)) -> (map sym any) (!io !actors)
   (recv-match
@@ -2227,10 +2647,81 @@
      (send eng (list 'abort rid))
      (stream-done->map (http/acr-http-stream-end sh)))))
 
-(def- eng-poisoned-p ((eng-handle i64)) -> bool !ffi
-  (and (fx!= eng-handle 0) (fx!= (c-as-get-tp-info eng-handle 7) 0)))
+;; Engine status cell: 96 bytes of server-owned memory, allocated once on native main right after the engine is created.
+;; The HTTP actors (ACR green threads) read it lock-free INSTEAD of calling libalien_serve_cuda: the Alien `--lib` runtime of
+;; the Pure-Alien engine attaches only on native OS-thread stacks, so every library call that needs it (the acquire-loaded
+;; poison flag included) runs on native main, i.e. the engine loop, the ONLY writer of the mutable fields. Layout:
+;;   +0 u32 poisoned (1 once poison-engine! ran; release store / acquire load),
+;;   +4 i32 tp_size, +8 i32 active small-batch transport, +12 i32 TP graph mode, +16 i32 mb_overlap (immutable after create,
+;;   written before the cell is shared),
+;;   +24 i64 total_gpu_mem_bytes (refreshed whenever the engine loop answers a 'metrics request; release / acquire),
+;;   +32 i64 heartbeat (now-ms of the last engine-loop tick) and the /health counters +40 active, +48 waiting (queued +
+;;   parked), +56 waiting_q, +64 cold_parked, +72 cold_leaders, +80 cold_overflow_defers, +88 cold_bypass_admits (all
+;;   release / acquire, published every tick by scell-publish!), so GET /health never waits on the engine loop.
+(def- SCELL_BYTES () -> i64 96)
 
-(def- stream-sse-await-first ((req http/HttpReq) (eng pid) (eng-handle i64) (rid i64) (is-chat bool)
+;; Allocates and fills the status cell of engine eng (heartbeat = now); 0 when calloc fails (the server then exits 1).
+(def- scell-new ((eng i64)) -> i64 (!io !ffi)
+  (let ((c (c-calloc 1 (SCELL_BYTES))))
+    (if (fx= c 0) 0
+      (progn
+        (ffi-write-i32 c 4 (c-as-get-tp-info eng 0))
+        (ffi-write-i32 c 8 (c-as-get-tp-info eng 2))
+        (ffi-write-i32 c 12 (c-as-get-tp-info eng 3))
+        (ffi-write-i32 c 16 (c-as-get-tp-info eng 4))
+        (ffi-atomic-store-rel-i64! c 24 (c-as-get-tp-info eng 8))
+        (ffi-atomic-store-rel-i64! c 32 (now-ms))
+        (ffi-atomic-store-rel-u32! c 0 (if (fx!= (c-as-get-tp-info eng 7) 0) 1 0))
+        c))))
+
+;; as_ffi_get_tp_info field f (0 tp_size, 2 transport, 3 graph mode, 4 mb_overlap, 7 poisoned, 8 total GPU bytes) as mirrored in
+;; status cell c (acquire loads for the mutable fields 7 and 8).
+(def- scell-tp ((c i64) (f i64)) -> i64 !ffi
+  (cond ((fx= f 7) (ffi-atomic-load-acq-u32 c 0)) ((fx= f 0) (ffi-read-i32 c 4)) ((fx= f 2) (ffi-read-i32 c 8))
+        ((fx= f 3) (ffi-read-i32 c 12)) ((fx= f 4) (ffi-read-i32 c 16)) ((fx= f 8) (scell-i64 c 24)) (t -1)))
+
+;; Acquire load of the i64 field at byte offset off of status cell c (GPU bytes, heartbeat and /health counters); the cell
+;; only ever holds fixnums, so a BigInt (never stored) reads as 0.
+(def- scell-i64 ((c i64) (off i64)) -> i64 !ffi
+  (let ((v (ffi-atomic-load-acq-i64 c off))) (if (fixnump v) v 0)))
+
+;; The status cell of engine state st (0 without one, e.g. a whitebox state).
+(def- st-scell ((st any)) -> i64 (if (has st 'scell) (get st 'scell) 0))
+
+;; Marks the status cell of engine state st poisoned with a release store (native main only; no-op without a cell).
+(def- scell-poison! ((st any)) -> i64 !ffi
+  (let ((c (st-scell st)))
+    (if (fx!= c 0) (progn (ffi-atomic-store-rel-u32! c 0 1) 1) 0)))
+
+;; Refreshes the total_gpu_mem_bytes mirror of engine state st from the library with a release store (native main only).
+(def- scell-refresh-gpu! ((st any)) -> i64 !ffi
+  (let ((c (st-scell st)))
+    (if (fx!= c 0) (progn (ffi-atomic-store-rel-i64! c 24 (c-as-get-tp-info (get st 'eng) 8)) 1) 0)))
+
+;; Publishes the heartbeat and the /health counters of engine state st into its status cell (release stores, O(1));
+;; returns st.
+(def- scell-publish! ((st any)) -> any (!io !ffi)
+  (let ((c (st-scell st)))
+    (if (fx= c 0) st
+      (let ((wq (q-size (get st 'waiting)))
+            (pk (get st 'parked-cnt)))
+        (ffi-atomic-store-rel-i64! c 40 (len (get st 'running)))
+        (ffi-atomic-store-rel-i64! c 48 (fx+ wq pk))
+        (ffi-atomic-store-rel-i64! c 56 wq)
+        (ffi-atomic-store-rel-i64! c 64 pk)
+        (ffi-atomic-store-rel-i64! c 72 (len (get st 'cold-leaders)))
+        (ffi-atomic-store-rel-i64! c 80 (get st 'cold-overflow-defers))
+        (ffi-atomic-store-rel-i64! c 88 (get st 'cold-bypass-admits))
+        (ffi-atomic-store-rel-i64! c 32 (now-ms))
+        st))))
+
+;; Lock-free poison check of the HTTP actors through the status cell eng-cell (0 = no engine: never poisoned).
+(def- eng-poisoned-p ((eng-cell i64)) -> bool !ffi
+  (and (fx!= eng-cell 0) (fx!= (scell-tp eng-cell 7) 0)))
+
+;; Waits for the first message of streaming request rid and only then commits HTTP 200 + SSE headers (a poisoned engine or
+;; an error before the first token still answers a plain JSON error).
+(def- stream-sse-await-first ((req http/HttpReq) (eng pid) (eng-cell i64) (rid i64) (is-chat bool)
                               (cid str) (created i64) (model str)) -> (map sym any) (!io !actors !ffi)
   (let ((hdrs (map "content-type" "text/event-stream; charset=utf-8"
                    "cache-control" "no-cache"
@@ -2238,7 +2729,7 @@
     (recv-match
       ((list 'chunk r txt) :when (fx= r rid)
        ;; Tight lock-free poison check immediately adjacent to HTTP 200 status-line flush!
-       (if (eng-poisoned-p eng-handle)
+       (if (eng-poisoned-p eng-cell)
          (progn
            (send eng (list 'abort rid))
            (oai-err 503 "server_error" "engine poisoned"))
@@ -2255,7 +2746,7 @@
                (send eng (list 'abort rid))
                (stream-done->map (http/acr-http-stream-end sh)))))))
       ((list 'done r reason ptoks cached ctoks _gids) :when (fx= r rid)
-       (if (eng-poisoned-p eng-handle)
+       (if (eng-poisoned-p eng-cell)
          (oai-err 503 "server_error" "engine poisoned")
          (let ((sh (http/acr-http-stream-start req 200 hdrs)))
            (if (get sh ':ok)
@@ -2269,18 +2760,19 @@
                (stream-done->map (http/acr-http-stream-end sh)))
              (stream-done->map (http/acr-http-stream-end sh))))))
       ((list 'err r emsg) :when (fx= r rid)
-       (if (or (equal emsg "engine poisoned") (eng-poisoned-p eng-handle))
+       (if (or (equal emsg "engine poisoned") (eng-poisoned-p eng-cell))
          (oai-err 503 "server_error" emsg)
          (oai-err 500 "server_error" emsg)))
       ((:after 180000)
        (send eng (list 'abort rid))
        (oai-err 504 "server_error" "generation timed out")))))
 
-(def- collect-nonstream ((eng pid) (eng-handle i64) (rid i64) (is-chat bool) (cid str) (created i64)
+;; Collects every chunk of non-streaming request rid into one OpenAI JSON response (503 / 500 on errors, 504 on timeout).
+(def- collect-nonstream ((eng pid) (eng-cell i64) (rid i64) (is-chat bool) (cid str) (created i64)
                          (model str) (acc (list str))) -> (map sym any) (!io !actors !ffi)
   (recv-match
     ((list 'chunk r txt) :when (fx= r rid)
-     (collect-nonstream eng eng-handle rid is-chat cid created model (cons txt acc)))
+     (collect-nonstream eng eng-cell rid is-chat cid created model (cons txt acc)))
     ((list 'done r reason ptoks cached ctoks gids) :when (fx= r rid)
      ;; Tight lock-free poison check strictly AFTER text concatenation and JSON response assembly,
      ;; immediately before returning the HTTP 200 response tuple (M7).
@@ -2296,11 +2788,11 @@
                                  "usage" (map "prompt_tokens" ptoks "completion_tokens" ctoks
                                               "total_tokens" (fx+ ptoks ctoks)
                                               "prompt_tokens_details" (map "cached_tokens" cached))))))
-       (if (eng-poisoned-p eng-handle)
+       (if (eng-poisoned-p eng-cell)
          (oai-err 503 "server_error" "engine poisoned")
          (http/acr-http-json 200 body))))
     ((list 'err r emsg) :when (fx= r rid)
-     (if (or (equal emsg "engine poisoned") (eng-poisoned-p eng-handle))
+     (if (or (equal emsg "engine poisoned") (eng-poisoned-p eng-cell))
        (oai-err 503 "server_error" emsg)
        (oai-err 500 "server_error" emsg)))
     ((:after 180000)
@@ -2400,246 +2892,270 @@
           (list pq grants loads in-f in-b in-rf)
           (broker-sweep-pending-q (cons (reverse bk) nil) now grants loads in-f in-b in-rf))))))
 
-(def- release-vr-fsm! ((eng-h i64) (vr any)) -> i64 !ffi
-  (if (and (pairp vr) (eq (car vr) 'ok) (mapp (cdr vr)))
-    (let ((fsid (get (cdr vr) 'fsm-sid)))
-      (if (fx>= fsid 0)
-        (progn (if (fx!= eng-h 0) (c-as-fsm-release eng-h fsid) nil) 1)
-        0))
-    0))
+;; Releases (through the engine loop) the schema lease a tokenizer result vr owns (eng-h = engine pid; 0 = no engine);
+;; returns 1 when one was released.
+(def- release-vr-fsm! ((eng-h any) (vr any)) -> i64 (!io !actors)
+  (let ((lease (vr-fsm-lease vr)))
+    (if (fx>= lease 0) (progn (if (pidp eng-h) (send eng-h (list 'release-fsm lease)) nil) 1) 0)))
 
-;; Supervised 2-phase tokenizer broker with grants/dispatched split, O(1) FIFO pend-q,
-;; explicit FSM result ownership & RF lane isolation (workers 0..1 for RF, 2..7 for plain):
-;; - `grants` holds ONLY un-dispatched `'pending` admission grants (subject to pending TTL expiry via `pend-q`).
-;; - `dispatched` holds jobs ALREADY dispatched to a worker (NEVER expired by TTL; released strictly on
-;;   `'tok-result`, `'tok-done`, or monitored worker `'down`).
-(def- tok-broker-loop ((workers any) (loads any) (grants any) (dispatched any) (pend-q any)
-                       (next-tag i64) (in-flight i64) (in-bytes i64) (in-rf i64)
-                       (rel-cnt i64) (pending-ttl-ms i64) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> i64 (!io !ffi !actors)
+;; Index of the least loaded worker for a new job: with more than 2 workers, response_format jobs go to workers 0..1 and
+;; plain jobs to workers 2..n-1, so an uncached-schema flood never starves plain requests.
+(def- broker-pick-worker ((loads any) (nw i64) (is-rf bool)) -> i64
+  (cond
+    ((and is-rf (fx> nw 2)) (find-min-load-worker loads 1 2 0 (pvec-ref loads 0)))
+    ((fx> nw 2) (find-min-load-worker loads 3 nw 2 (pvec-ref loads 2)))
+    (t (find-min-load-worker loads 1 nw 0 (pvec-ref loads 0)))))
+
+;; Broker job record g = (list wi blen reply state exp is-rf) with its state replaced by s (exp cleared).
+(def- grant-with-state ((g any) (s sym)) -> (list any)
+  (list (nth 0 g) (nth 1 g) (nth 2 g) s 0 (nth 5 g)))
+
+;; Supervised 2-phase tokenizer broker with grants/dispatched split, O(1) FIFO pend-q, explicit FSM result ownership & RF
+;; lane isolation (workers 0..1 for RF, 2..7 for plain). State: workers (pvec of worker pids), loads (pvec of per-worker
+;; job counts), grants (ONLY un-dispatched 'pending admission grants rtag -> (list wi blen reply state exp is-rf), subject
+;; to pending TTL expiry via pend-q), dispatched (jobs ALREADY handed to a worker, same record shape, NEVER expired by
+;; TTL: released strictly on 'tok-result, 'tok-done or the monitored worker's 'down), next-tag, in-f / in-b / in-rf
+;; (in-flight jobs / body bytes / response_format jobs), rel-cnt (schema leases the broker released) and cfg
+;; (map 'ttl pending-ttl-ms 'eng engine pid 'tok tokenizer 'arch 'max-ctx 'model). Each message kind has its handler,
+;; which tail-calls back into this loop.
+(def- tok-broker-loop ((workers any) (loads any) (grants any) (dispatched any) (pend-q any) (next-tag i64)
+                       (in-f i64) (in-b i64) (in-rf i64) (rel-cnt i64) (cfg any)) -> i64 (!io !ffi !actors)
   (let* ((msg (recv))
-         (now (now-ms))
-         (sw (if (and (fx> in-flight 0) (or (not (null (car pend-q))) (not (null (cdr pend-q)))))
-               (broker-sweep-pending-q pend-q now grants loads in-flight in-bytes in-rf)
-               (list pend-q grants loads in-flight in-bytes in-rf)))
-         (pq0 (car sw))
-         (gr0 (car (cdr sw)))
-         (ld0 (car (cdr (cdr sw))))
-         (nf0 (car (cdr (cdr (cdr sw)))))
-         (nb0 (car (cdr (cdr (cdr (cdr sw))))))
-         (nrf0 (car (cdr (cdr (cdr (cdr (cdr sw))))))))
+         (sw (if (and (fx> in-f 0) (or (not (null (car pend-q))) (not (null (cdr pend-q)))))
+               (broker-sweep-pending-q pend-q (now-ms) grants loads in-f in-b in-rf)
+               (list pend-q grants loads in-f in-b in-rf)))
+         (pq0 (nth 0 sw)) (gr0 (nth 1 sw)) (ld0 (nth 2 sw)) (nf0 (nth 3 sw)) (nb0 (nth 4 sw)) (nrf0 (nth 5 sw))
+         (k (if (pairp msg) (car msg) nil)))
     (cond
-      ((and (pairp msg) (eq (car msg) 'tok-submit))
-       (let* ((reply (car (cdr msg)))
-              (nonce (car (cdr (cdr msg))))
-              (body (car (cdr (cdr (cdr msg)))))
-              (is-chat (car (cdr (cdr (cdr (cdr msg))))))
-              (deadline (car (cdr (cdr (cdr (cdr (cdr msg)))))))
-              (blen (len body))
-              (is-rf (req-has-response-format? body)))
-         (if (or (fx>= nf0 256) (fx> (fx+ nb0 blen) 67108864))
-           (progn
-             (send reply (list 'tok-busy nonce "tokenizer overloaded (limit 256 jobs / 64 MiB)"))
-             (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id))
-           (let* ((rtag (fx+ next-tag 1))
-                  (nw (pvec-len workers))
-                  (wi (cond
-                        ((and is-rf (fx> nw 2)) (find-min-load-worker ld0 1 2 0 (pvec-ref ld0 0)))
-                        ((and (not is-rf) (fx> nw 2)) (find-min-load-worker ld0 3 nw 2 (pvec-ref ld0 2)))
-                        (t (find-min-load-worker ld0 1 nw 0 (pvec-ref ld0 0)))))
-                  (tw (pvec-ref workers wi))
-                  (ld1 (pvec-set ld0 wi (fx+ (pvec-ref ld0 wi) 1)))
-                  (disp1 (put dispatched rtag (list wi blen reply 'dispatched 0 is-rf))))
-             (send tw (list 'tok-s reply nonce rtag body is-chat deadline))
-             (tok-broker-loop workers ld1 gr0 disp1 pq0 rtag (fx+ nf0 1) (fx+ nb0 blen) (if is-rf (fx+ nrf0 1) nrf0)
-                              rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
-      ((and (pairp msg) (eq (car msg) 'tok-acquire))
-       (let* ((reply (car (cdr msg)))
-              (nonce (car (cdr (cdr msg))))
-              (blen (car (cdr (cdr (cdr msg)))))
-              (tail4 (cdr (cdr (cdr (cdr msg)))))
-              (is-rf (if (null tail4) nil (car tail4))))
-         (cond
-           ((or (fx>= nf0 256) (fx> (fx+ nb0 blen) 67108864))
-            (send reply (list 'tok-busy nonce "tokenizer overloaded (limit 256 jobs / 64 MiB)"))
-            (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id))
-           (t
-            (let* ((rtag (fx+ next-tag 1))
-                   (nw (pvec-len workers))
-                   ;; Isolate response_format jobs to workers 0..1 so workers 2..7 stay 100% free
-                   ;; for plain requests even under an uncached schema flood!
-                   (wi
-                     (cond
-                       ((and is-rf (fx> nw 2))
-                        (find-min-load-worker ld0 1 2 0 (pvec-ref ld0 0)))
-                       ((and (not is-rf) (fx> nw 2))
-                        (find-min-load-worker ld0 3 nw 2 (pvec-ref ld0 2)))
-                       (t (find-min-load-worker ld0 1 nw 0 (pvec-ref ld0 0)))))
-                   (exp (fx+ now pending-ttl-ms))
-                   (ld1 (pvec-set ld0 wi (fx+ (pvec-ref ld0 wi) 1)))
-                   (gr1 (put gr0 rtag (list wi blen reply 'pending exp is-rf)))
-                   (pq1 (pq-push pq0 rtag exp)))
-              (send reply (list 'tok-grant nonce rtag (pvec-ref workers wi)))
-              (tok-broker-loop workers ld1 gr1 dispatched pq1 rtag (fx+ nf0 1) (fx+ nb0 blen) (if is-rf (fx+ nrf0 1) nrf0)
-                               rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id))))))
-      ((and (pairp msg) (eq (car msg) 'tok-dispatched))
-       (let* ((reply (car (cdr msg)))
-              (nonce (car (cdr (cdr msg))))
-              (rtag (car (cdr (cdr (cdr msg))))))
-         (if (has gr0 rtag)
-           (let* ((g (get gr0 rtag))
-                  (g1 (list (car g) (car (cdr g)) (car (cdr (cdr g))) 'dispatched 0 (car (cdr (cdr (cdr (cdr (cdr g)))))))))
-             (send reply (list 'tok-disp-ok nonce rtag))
-             (tok-broker-loop workers ld0 (del gr0 rtag) (put dispatched rtag g1) pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
-                              eng-h tok arch max-ctx model-id))
-           (progn
-             (send reply (list 'tok-disp-expired nonce rtag))
-             (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
-      ((and (pairp msg) (eq (car msg) 'tok-stats))
-       (let ((reply (car (cdr msg))))
-         (send reply (list 'tok-stats-ok nf0 nb0 nrf0 rel-cnt))
-         (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
-      ((and (pairp msg) (eq (car msg) 'tok-cancel-wait))
-       (let* ((cpid (car (cdr msg)))
-              (r (broker-cancel-pending-go (map-keys gr0) cpid gr0 ld0 nf0 nb0 nrf0)))
-         (tok-broker-loop workers (car (cdr r)) (car r) dispatched pq0 next-tag (car (cdr (cdr r)))
-                          (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
-                          rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
-      ((and (pairp msg) (eq (car msg) 'tok-abort-res))
-       (let ((rtag (car (cdr msg)))
-             (reply (car (cdr (cdr msg)))))
-         (cond
-           ((has dispatched rtag)
-            (let* ((g (get dispatched rtag))
-                   (g1 (list (car g) (car (cdr g)) (car (cdr (cdr g))) 'aborted 0 (car (cdr (cdr (cdr (cdr (cdr g)))))))))
-              (send reply (list 'tok-abort-ack rtag 'broker-owns))
-              (tok-broker-loop workers ld0 gr0 (put dispatched rtag g1) pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
-                               eng-h tok arch max-ctx model-id)))
-           ((has gr0 rtag)
-            (let* ((g (get gr0 rtag))
-                   (g1 (list (car g) (car (cdr g)) (car (cdr (cdr g))) 'aborted 0 (car (cdr (cdr (cdr (cdr (cdr g)))))))))
-              (send reply (list 'tok-abort-ack rtag 'broker-owns))
-              (tok-broker-loop workers ld0 (put gr0 rtag g1) dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
-                               eng-h tok arch max-ctx model-id)))
-           (t
-            (progn
-              (send reply (list 'tok-abort-ack rtag 'client-owns))
-              (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
-                               eng-h tok arch max-ctx model-id))))))
-      ((and (pairp msg) (eq (car msg) 'tok-result))
-       (let* ((rtag (car (cdr msg)))
-              (reply (car (cdr (cdr msg))))
-              (vr (car (cdr (cdr (cdr msg))))))
-         (cond
-           ((has dispatched rtag)
-            (let* ((aborted-p (eq (car (cdr (cdr (cdr (get dispatched rtag))))) 'aborted))
-                   (r (broker-release-tag dispatched ld0 nf0 nb0 nrf0 rtag))
-                   (drel (if aborted-p (release-vr-fsm! eng-h vr) 0)))
-              (if aborted-p nil (send reply (list 'tok-res rtag vr)))
-              (tok-broker-loop workers (car (cdr r)) gr0 (car r) pq0 next-tag (car (cdr (cdr r)))
-                               (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
-                               (fx+ rel-cnt drel) pending-ttl-ms eng-h tok arch max-ctx model-id)))
-           ((has gr0 rtag)
-            (let* ((aborted-p (eq (car (cdr (cdr (cdr (get gr0 rtag))))) 'aborted))
-                   (r (broker-release-tag gr0 ld0 nf0 nb0 nrf0 rtag))
-                   (drel (if aborted-p (release-vr-fsm! eng-h vr) 0)))
-              (if aborted-p nil (send reply (list 'tok-res rtag vr)))
-              (tok-broker-loop workers (car (cdr r)) (car r) dispatched pq0 next-tag (car (cdr (cdr r)))
-                               (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
-                               (fx+ rel-cnt drel) pending-ttl-ms eng-h tok arch max-ctx model-id)))
-           (t
-            (progn
-              (send reply (list 'tok-res rtag vr))
-              (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
-                               eng-h tok arch max-ctx model-id))))))
-      ((and (pairp msg) (eq (car msg) 'tok-release-fsm))
-       (let* ((fsid (car (cdr msg)))
-              (drel (if (fx>= fsid 0) (progn (if (fx!= eng-h 0) (c-as-fsm-release eng-h fsid) nil) 1) 0)))
-         (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 (fx+ rel-cnt drel) pending-ttl-ms eng-h tok arch max-ctx model-id)))
-      ((and (pairp msg) (eq (car msg) 'tok-done))
-       (let ((rtag (car (cdr msg))))
-         (cond
-           ((has dispatched rtag)
-            (let ((r (broker-release-tag dispatched ld0 nf0 nb0 nrf0 rtag)))
-              (tok-broker-loop workers (car (cdr r)) gr0 (car r) pq0 next-tag (car (cdr (cdr r)))
-                               (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
-                               rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
-           ((has gr0 rtag)
-            (let ((r (broker-release-tag gr0 ld0 nf0 nb0 nrf0 rtag)))
-              (tok-broker-loop workers (car (cdr r)) (car r) dispatched pq0 next-tag (car (cdr (cdr r)))
-                               (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
-                               rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
-           (t
-            (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
-                             eng-h tok arch max-ctx model-id)))))
-      ((and (pairp msg) (eq (car msg) 'down))
-       (let* ((dpid (car (cdr msg)))
-              (wi (find-worker-idx workers dpid 0 (pvec-len workers))))
-         (if (fx< wi 0)
-           (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)
-           (let* ((r1 (broker-reclaim-worker-go (map-keys gr0) wi gr0 ld0 nf0 nb0 nrf0))
-                  (r2 (broker-reclaim-worker-go (map-keys dispatched) wi dispatched
-                                                (car (cdr r1)) (car (cdr (cdr r1)))
-                                                (car (cdr (cdr (cdr r1)))) (car (cdr (cdr (cdr (cdr r1)))))))
-                  (bself (self))
-                  (np (spawn (lambda () (tok-worker-loop bself wi eng-h tok arch max-ctx model-id)) nil)))
-             (monitor np)
-             (tok-broker-loop (pvec-set workers wi np) (car (cdr r2)) (car r1) (car r2) pq0 next-tag
-                              (car (cdr (cdr r2))) (car (cdr (cdr (cdr r2)))) (car (cdr (cdr (cdr (cdr r2)))))
-                              rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
-      (t (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
+      ((or (eq k 'tok-submit) (eq k 'tok-acquire))
+       (broker-on-admit workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg msg))
+      ((eq k 'tok-dispatched)
+       (broker-on-dispatched workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg msg))
+      ((eq k 'tok-stats)
+       (progn
+         (send (nth 1 msg) (list 'tok-stats-ok nf0 nb0 nrf0 rel-cnt))
+         (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg)))
+      ((eq k 'tok-cancel-wait)
+       (let ((r (broker-cancel-pending-go (map-keys gr0) (nth 1 msg) gr0 ld0 nf0 nb0 nrf0)))
+         (tok-broker-loop workers (nth 1 r) (nth 0 r) dispatched pq0 next-tag (nth 2 r) (nth 3 r) (nth 4 r) rel-cnt cfg)))
+      ((eq k 'tok-abort-res)
+       (broker-on-abort workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg msg))
+      ((eq k 'tok-result)
+       (broker-on-result workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg msg))
+      ((eq k 'tok-release-fsm)
+       (let* ((lease (nth 1 msg))
+              (eng-h (get cfg 'eng))
+              (drel (if (fx>= lease 0) (progn (if (pidp eng-h) (send eng-h (list 'release-fsm lease)) nil) 1) 0)))
+         (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 (fx+ rel-cnt drel) cfg)))
+      ((eq k 'tok-done)
+       (broker-on-done workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg msg))
+      ((eq k 'down)
+       (broker-on-down workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg msg))
+      (t (tok-broker-loop workers ld0 gr0 dispatched pq0 next-tag nf0 nb0 nrf0 rel-cnt cfg)))))
 
-(def- tok-worker-loop ((broker pid) (wi i64) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> i64 (!io !ffi !actors)
-  (let ((msg (recv)))
+;; 'tok-acquire reply nonce blen [is-rf] (grant a worker; the client dispatches the body after 'tok-dispatched) and
+;; 'tok-submit reply nonce body is-chat deadline (dispatch the body at once): admission is capped at 256 jobs / 64 MiB.
+(def- broker-on-admit ((workers any) (loads any) (grants any) (dispatched any) (pend-q any) (next-tag i64)
+                       (in-f i64) (in-b i64) (in-rf i64) (rel-cnt i64) (cfg any) (msg any)) -> i64 (!io !ffi !actors)
+  (let* ((sub (eq (car msg) 'tok-submit))
+         (reply (nth 1 msg))
+         (nonce (nth 2 msg))
+         (blen (if sub (len (nth 3 msg)) (nth 3 msg)))
+         (tail4 (cdr (cdr (cdr (cdr msg)))))
+         (is-rf
+           (cond
+             (sub (req-has-response-format? (nth 3 msg)))
+             ((null tail4) nil)
+             (t (car tail4)))))
+    (if (or (fx>= in-f 256) (fx> (fx+ in-b blen) 67108864))
+      (progn
+        (send reply (list 'tok-busy nonce "tokenizer overloaded (limit 256 jobs / 64 MiB)"))
+        (tok-broker-loop workers loads grants dispatched pend-q next-tag in-f in-b in-rf rel-cnt cfg))
+      (let* ((rtag (fx+ next-tag 1))
+             (wi (broker-pick-worker loads (pvec-len workers) is-rf))
+             (ld1 (pvec-set loads wi (fx+ (pvec-ref loads wi) 1)))
+             (nrf (if is-rf (fx+ in-rf 1) in-rf)))
+        (if sub
+          (progn
+            (send (pvec-ref workers wi) (list 'tok-s reply nonce rtag (nth 3 msg) (nth 4 msg) (nth 5 msg)))
+            (tok-broker-loop workers ld1 grants (put dispatched rtag (list wi blen reply 'dispatched 0 is-rf)) pend-q rtag
+                             (fx+ in-f 1) (fx+ in-b blen) nrf rel-cnt cfg))
+          (let ((exp (fx+ (now-ms) (get cfg 'ttl))))
+            (send reply (list 'tok-grant nonce rtag (pvec-ref workers wi)))
+            (tok-broker-loop workers ld1 (put grants rtag (list wi blen reply 'pending exp is-rf)) dispatched
+                             (pq-push pend-q rtag exp) rtag (fx+ in-f 1) (fx+ in-b blen) nrf rel-cnt cfg)))))))
+
+;; 'tok-dispatched reply nonce rtag: confirmed hand-off of a still-pending grant ('tok-disp-ok), or 'tok-disp-expired when
+;; the grant already expired (the client then never sends its body).
+(def- broker-on-dispatched ((workers any) (loads any) (grants any) (dispatched any) (pend-q any) (next-tag i64)
+                            (in-f i64) (in-b i64) (in-rf i64) (rel-cnt i64) (cfg any) (msg any)) -> i64 (!io !ffi !actors)
+  (let ((reply (nth 1 msg))
+        (nonce (nth 2 msg))
+        (rtag (nth 3 msg)))
+    (if (has grants rtag)
+      (progn
+        (send reply (list 'tok-disp-ok nonce rtag))
+        (tok-broker-loop workers loads (del grants rtag) (put dispatched rtag (grant-with-state (get grants rtag) 'dispatched))
+                         pend-q next-tag in-f in-b in-rf rel-cnt cfg))
+      (progn
+        (send reply (list 'tok-disp-expired nonce rtag))
+        (tok-broker-loop workers loads grants dispatched pend-q next-tag in-f in-b in-rf rel-cnt cfg)))))
+
+;; 'tok-abort-res rtag reply (the client's tokenizer wait timed out): the broker takes ownership of the job's result
+;; ('broker-owns, the result's schema lease is released when it arrives) or, with no such job left, 'client-owns.
+(def- broker-on-abort ((workers any) (loads any) (grants any) (dispatched any) (pend-q any) (next-tag i64)
+                       (in-f i64) (in-b i64) (in-rf i64) (rel-cnt i64) (cfg any) (msg any)) -> i64 (!io !ffi !actors)
+  (let ((rtag (nth 1 msg))
+        (reply (nth 2 msg)))
+    (cond
+      ((has dispatched rtag)
+       (progn
+         (send reply (list 'tok-abort-ack rtag 'broker-owns))
+         (tok-broker-loop workers loads grants (put dispatched rtag (grant-with-state (get dispatched rtag) 'aborted)) pend-q
+                          next-tag in-f in-b in-rf rel-cnt cfg)))
+      ((has grants rtag)
+       (progn
+         (send reply (list 'tok-abort-ack rtag 'broker-owns))
+         (tok-broker-loop workers loads (put grants rtag (grant-with-state (get grants rtag) 'aborted)) dispatched pend-q
+                          next-tag in-f in-b in-rf rel-cnt cfg)))
+      (t
+       (progn
+         (send reply (list 'tok-abort-ack rtag 'client-owns))
+         (tok-broker-loop workers loads grants dispatched pend-q next-tag in-f in-b in-rf rel-cnt cfg))))))
+
+;; 'tok-result rtag reply vr: delivers a worker's result as 'tok-res (or, for an aborted job, releases the schema lease vr
+;; owns) and releases the job's admission accounting.
+(def- broker-on-result ((workers any) (loads any) (grants any) (dispatched any) (pend-q any) (next-tag i64)
+                        (in-f i64) (in-b i64) (in-rf i64) (rel-cnt i64) (cfg any) (msg any)) -> i64 (!io !ffi !actors)
+  (let* ((rtag (nth 1 msg))
+         (reply (nth 2 msg))
+         (vr (nth 3 msg))
+         (in-d (has dispatched rtag))
+         (jobs (if in-d dispatched grants)))
+    (if (not (has jobs rtag))
+      (progn
+        (send reply (list 'tok-res rtag vr))
+        (tok-broker-loop workers loads grants dispatched pend-q next-tag in-f in-b in-rf rel-cnt cfg))
+      (let* ((aborted-p (eq (nth 3 (get jobs rtag)) 'aborted))
+             (r (broker-release-tag jobs loads in-f in-b in-rf rtag))
+             (drel (if aborted-p (release-vr-fsm! (get cfg 'eng) vr) 0)))
+        (if aborted-p nil (send reply (list 'tok-res rtag vr)))
+        (tok-broker-loop workers (nth 1 r) (if in-d grants (nth 0 r)) (if in-d (nth 0 r) dispatched) pend-q next-tag
+                         (nth 2 r) (nth 3 r) (nth 4 r) (fx+ rel-cnt drel) cfg)))))
+
+;; 'tok-done rtag: a job finished (or was dropped) without a broker-routed result; releases its admission accounting.
+(def- broker-on-done ((workers any) (loads any) (grants any) (dispatched any) (pend-q any) (next-tag i64)
+                      (in-f i64) (in-b i64) (in-rf i64) (rel-cnt i64) (cfg any) (msg any)) -> i64 (!io !ffi !actors)
+  (let* ((rtag (nth 1 msg))
+         (in-d (has dispatched rtag)))
+    (if (not (or in-d (has grants rtag)))
+      (tok-broker-loop workers loads grants dispatched pend-q next-tag in-f in-b in-rf rel-cnt cfg)
+      (let ((r (broker-release-tag (if in-d dispatched grants) loads in-f in-b in-rf rtag)))
+        (tok-broker-loop workers (nth 1 r) (if in-d grants (nth 0 r)) (if in-d (nth 0 r) dispatched) pend-q next-tag
+                         (nth 2 r) (nth 3 r) (nth 4 r) rel-cnt cfg)))))
+
+;; 'down dpid: an unexpected worker exit reclaims its grants and dispatched jobs (clients of dispatched jobs get 'tmo), asks
+;; the engine loop to reclaim the schema leases the worker never handed on ('fsm-owner-down), and respawns the worker.
+(def- broker-on-down ((workers any) (loads any) (grants any) (dispatched any) (pend-q any) (next-tag i64)
+                      (in-f i64) (in-b i64) (in-rf i64) (rel-cnt i64) (cfg any) (msg any)) -> i64 (!io !ffi !actors)
+  (let* ((dpid (nth 1 msg))
+         (wi (find-worker-idx workers dpid 0 (pvec-len workers))))
+    (if (fx< wi 0)
+      (tok-broker-loop workers loads grants dispatched pend-q next-tag in-f in-b in-rf rel-cnt cfg)
+      (let* ((r1 (broker-reclaim-worker-go (map-keys grants) wi grants loads in-f in-b in-rf))
+             (r2 (broker-reclaim-worker-go (map-keys dispatched) wi dispatched (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 4 r1)))
+             (eng-h (get cfg 'eng))
+             (_r (if (pidp eng-h) (send eng-h (list 'fsm-owner-down dpid)) nil))
+             (bself (self))
+             (np (spawn (lambda () (tok-worker-loop bself wi eng-h (get cfg 'tok) (get cfg 'arch) (get cfg 'max-ctx)
+                                                    (get cfg 'model)))
+                        nil)))
+        (monitor np)
+        (tok-broker-loop (pvec-set workers wi np) (nth 1 r2) (nth 0 r1) (nth 0 r2) pend-q next-tag
+                         (nth 2 r2) (nth 3 r2) (nth 4 r2) rel-cnt cfg)))))
+
+;; Acknowledges to the engine loop that the schema lease of result vr was handed on (the worker's exit no longer reclaims
+;; it); returns 1 when vr owns a lease.
+(def- ack-vr-lease! ((eng-h any) (vr any)) -> i64 !actors
+  (let ((lease (vr-fsm-lease vr)))
+    (if (and (fx>= lease 0) (pidp eng-h)) (progn (send eng-h (list 'fsm-lease-ack lease)) 1) 0)))
+
+;; Tokenizer worker wi of broker: validates + tokenizes one request per message ('tok-s from 'tok-submit, 'tok from a
+;; confirmed dispatch), acknowledges a schema lease before handing the result on, and releases a compile answer that arrived
+;; after fsm-compile-rpc gave up (its schema has no other owner).
+(def- tok-worker-loop ((broker pid) (wi i64) (eng-h any) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> i64 (!io !ffi !actors)
+  (tok-worker-go broker wi eng-h tok arch max-ctx model-id (cons nil nil) 1))
+
+;; Validates and tokenizes one request body for worker wi, running the compile RPC of a structured-output request (tag
+;; (fsm-rpc-tag wi seq)). Returns (list vr dq' seq'), dq' holding the messages deferred during the RPC.
+(def- worker-validate ((body str) (is-chat bool) (wi i64) (eng-h any) (tok any) (arch i64) (max-ctx i64) (model-id str)
+                       (dq any) (seq i64)) -> (list any) (!io !ffi !actors)
+  (let ((v (validate-and-tokenize-req body is-chat eng-h tok arch max-ctx model-id)))
+    (if (eq (car v) 'fsm)
+      (let ((r (fsm-compile-rpc eng-h (get (cdr v) 'fsm-schema) (fsm-rpc-tag wi seq) dq)))
+        (list (finish-fsm-spec (cdr v) (car r)) (cdr r) (fx+ seq 1)))
+      (list v dq seq))))
+
+;; The worker loop: dq is the worker-local FIFO of messages deferred by a compile RPC (drained in strict arrival order before
+;; the mailbox is read again, see dq-next) and seq the per-worker monotonic RPC counter of fsm-rpc-tag.
+(def- tok-worker-go ((broker pid) (wi i64) (eng-h any) (tok any) (arch i64) (max-ctx i64) (model-id str) (dq any) (seq i64))
+    -> i64 (!io !ffi !actors)
+  (let* ((nx (dq-next dq))
+         (msg (car nx))
+         (dq1 (cdr nx)))
     (cond
       ((and (pairp msg) (eq (car msg) 'tok-s))
-       (let* ((reply (car (cdr msg)))
-              (nonce (car (cdr (cdr msg))))
-              (rtag (car (cdr (cdr (cdr msg)))))
-              (body (car (cdr (cdr (cdr (cdr msg))))))
-              (is-chat (car (cdr (cdr (cdr (cdr (cdr msg)))))))
-              (deadline (car (cdr (cdr (cdr (cdr (cdr (cdr msg)))))))))
-         (if (fx> (now-ms) deadline)
-           (progn
-             (send broker (list 'tok-done rtag))
-             (tok-worker-loop broker wi eng-h tok arch max-ctx model-id))
-           (let ((vr (validate-and-tokenize-req body is-chat eng-h tok arch max-ctx model-id)))
+       (let ((reply (nth 1 msg))
+             (nonce (nth 2 msg))
+             (rtag (nth 3 msg)))
+         (if (fx> (now-ms) (nth 6 msg))
+           (progn (send broker (list 'tok-done rtag))
+                  (tok-worker-go broker wi eng-h tok arch max-ctx model-id dq1 seq))
+           (let* ((r (worker-validate (nth 4 msg) (nth 5 msg) wi eng-h tok arch max-ctx model-id dq1 seq))
+                  (vr (car r)))
+             (ack-vr-lease! eng-h vr)
              (send broker (list 'tok-done rtag))
              (send reply (list 'tok-res nonce vr))
-             (tok-worker-loop broker wi eng-h tok arch max-ctx model-id)))))
+             (tok-worker-go broker wi eng-h tok arch max-ctx model-id (nth 1 r) (nth 2 r))))))
       ((and (pairp msg) (eq (car msg) 'tok))
-       (let* ((reply (car (cdr msg)))
-              (rtag (car (cdr (cdr msg))))
-              (body (car (cdr (cdr (cdr msg)))))
-              (is-chat (car (cdr (cdr (cdr (cdr msg))))))
-              (deadline (car (cdr (cdr (cdr (cdr (cdr msg))))))))
-         (if (fx> (now-ms) deadline)
-           (progn
-             ;; Always terminate dispatched jobs via `'tok-result` so waiting clients receive `'tmo`
-             ;; immediately and `await-tok-abort-cleanup` NEVER blocks on a missing `'tok-res`!
-             (send broker (list 'tok-result rtag reply (cons 'tmo "tokenizer deadline expired")))
-             (tok-worker-loop broker wi eng-h tok arch max-ctx model-id))
-           (let ((vr (validate-and-tokenize-req body is-chat eng-h tok arch max-ctx model-id)))
-             ;; Deliver result through broker so timed-out clients NEVER leak an acquired FSM refcount!
+       (let ((reply (nth 1 msg))
+             (rtag (nth 2 msg)))
+         (if (fx> (now-ms) (nth 5 msg))
+           ;; Always terminate dispatched jobs via `'tok-result` so waiting clients receive `'tmo`
+           ;; immediately and `await-tok-abort-cleanup` NEVER blocks on a missing `'tok-res`!
+           (progn (send broker (list 'tok-result rtag reply (cons 'tmo "tokenizer deadline expired")))
+                  (tok-worker-go broker wi eng-h tok arch max-ctx model-id dq1 seq))
+           (let* ((r (worker-validate (nth 3 msg) (nth 4 msg) wi eng-h tok arch max-ctx model-id dq1 seq))
+                  (vr (car r)))
+             ;; Deliver result through broker so timed-out clients NEVER leak an acquired FSM lease!
+             (ack-vr-lease! eng-h vr)
              (send broker (list 'tok-result rtag reply vr))
-             (tok-worker-loop broker wi eng-h tok arch max-ctx model-id)))))
-      (t (tok-worker-loop broker wi eng-h tok arch max-ctx model-id)))))
+             (tok-worker-go broker wi eng-h tok arch max-ctx model-id (nth 1 r) (nth 2 r))))))
+      ((and (pairp msg) (eq (car msg) 'fsm-compiled))
+       (let ((res (nth 2 msg)))
+         (if (and (pairp res) (eq (car res) 'ok) (pidp eng-h)) (send eng-h (list 'release-fsm (nth 3 res))) nil)
+         (tok-worker-go broker wi eng-h tok arch max-ctx model-id dq1 seq)))
+      (t (tok-worker-go broker wi eng-h tok arch max-ctx model-id dq1 seq)))))
 
-(def- spawn-tok-pool-mon-go ((broker pid) (i i64) (n i64) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str) (acc any)) -> any (!io !ffi !actors)
+;; Spawns and monitors tokenizer workers i..n-1 of broker, appending their pids to the pvec acc.
+(def- spawn-tok-pool-mon-go ((broker pid) (i i64) (n i64) (eng-h any) (tok any) (arch i64) (max-ctx i64) (model-id str) (acc any)) -> any (!io !ffi !actors)
   (if (fx>= i n)
     acc
     (let ((p (spawn (lambda () (tok-worker-loop broker i eng-h tok arch max-ctx model-id)) nil)))
       (monitor p)
       (spawn-tok-pool-mon-go broker (fx+ i 1) n eng-h tok arch max-ctx model-id (pvec-push acc p)))))
 
-(def- spawn-tok-broker-ttl ((n i64) (pending-ttl-ms i64) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> pid (!io !ffi !actors)
+;; Spawns the tokenizer broker with n monitored workers and a pending-grant TTL of pending-ttl-ms.
+(def- spawn-tok-broker-ttl ((n i64) (pending-ttl-ms i64) (eng-h any) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> pid (!io !ffi !actors)
   (spawn (lambda ()
            (let* ((bself (self))
                   (workers (spawn-tok-pool-mon-go bself 0 n eng-h tok arch max-ctx model-id (pvec-empty))))
-             (tok-broker-loop workers (make-zero-pvec n (pvec-empty)) (map) (map) (cons nil nil) 0 0 0 0 0 pending-ttl-ms
-                              eng-h tok arch max-ctx model-id)))
+             (tok-broker-loop workers (make-zero-pvec n (pvec-empty)) (map) (map) (cons nil nil) 0 0 0 0 0
+                              (map 'ttl pending-ttl-ms 'eng eng-h 'tok tok 'arch arch 'max-ctx max-ctx 'model model-id))))
          nil))
 
-(def- spawn-tok-broker ((n i64) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> pid (!io !ffi !actors)
+;; Spawns the production tokenizer broker (65 s pending-grant TTL).
+(def- spawn-tok-broker ((n i64) (eng-h any) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> pid (!io !ffi !actors)
   (spawn-tok-broker-ttl n 65000 eng-h tok arch max-ctx model-id))
 
 ;; Self-test of production `tok-broker-loop` expiry, confirmed handoff, RF cap & timeout ownership (`--selftest-broker`):
@@ -2730,9 +3246,9 @@
                                                                     ;; Case 4a: client aborts BEFORE worker delivers -> broker-owns (releases FSM directly)
                                                                     (send b (list 'tok-abort-res r1 me))
                                                                     (let ((c4a (await-tok-abort-cleanup b r1)))
-                                                                      (send b (list 'tok-result r1 me (cons 'ok (map 'fsm-sid 0))))
+                                                                      (send b (list 'tok-result r1 me (cons 'ok (map 'fsm-sid 0 'fsm-lease 7))))
                                                                       ;; Case 4b: worker delivers BEFORE client aborts -> client-owns (drains & releases FSM + consumes trailing ack!)
-                                                                      (send b (list 'tok-result r2 me (cons 'ok (map 'fsm-sid 1))))
+                                                                      (send b (list 'tok-result r2 me (cons 'ok (map 'fsm-sid 1 'fsm-lease 8))))
                                                                       (send b (list 'tok-abort-res r2 me))
                                                                       (let ((c4b (await-tok-abort-cleanup b r2))
                                                                             (leak4b (recv-match ((list 'tok-abort-ack t0 _ow) :when (fx= t0 r2) 1) ((:after 20) 0))))
@@ -2781,11 +3297,16 @@
                                                                                           (progn (print "[selftest-broker FAIL] atomic tok-submit retained credit") 1)
                                                                                           (progn (print "[selftest-broker PASS] pending-expiry=rejected dispatched-persist=1/2000B done-release=0/0B late-ack-cleanup=0/0B rf-lane-isolated=2 rf-classifier=4/4 ownership=broker+client+tmo+nores(rel=2/2,orphan=0) atomic-submit=0/0B") 0))))))))))))))))))))))))))))))))))))))))))))))
 
+;; The schema lease a successful tokenizer result vr owns (vr = (cons 'ok spec)), or -1 when it owns none.
+(def- vr-fsm-lease ((vr any)) -> i64
+  (if (and (pairp vr) (eq (car vr) 'ok) (mapp (cdr vr)) (fx>= (opt-map (cdr vr) 'fsm-sid -1) 0))
+    (opt-map (cdr vr) 'fsm-lease -1)
+    -1))
+
+;; Releases (through the broker) the schema lease an unsubmitted tokenizer result vr owns; returns 1 when one was released.
 (def- release-tok-vr! ((tok-broker pid) (vr any)) -> i64 !actors
-  (if (and (pairp vr) (eq (car vr) 'ok) (mapp (cdr vr)))
-    (let ((fsid (get (cdr vr) 'fsm-sid)))
-      (if (fx>= fsid 0) (progn (send tok-broker (list 'tok-release-fsm fsid)) 1) 0))
-    0))
+  (let ((lease (vr-fsm-lease vr)))
+    (if (fx>= lease 0) (progn (send tok-broker (list 'tok-release-fsm lease)) 1) 0)))
 
 ;; Exact top-level response_format classifier:
 ;; Fast negative scan avoids parsing normal ASCII requests; when `"response_format"` or `\u` appears
@@ -2817,10 +3338,23 @@
          ((:after 0) 0))
        0))))
 
-(def- handle-gen-req ((req http/HttpReq) (is-chat bool) (eng pid) (eng-handle i64) (tok-broker pid) (model-id str))
+;; HTTP response of a failed tokenizer result vr (any tag but 'ok and 'tmo). Server-side outcomes are never the client's
+;; fault: an engine poison ('poisoned), a schema compile timeout ('fsm-tmo) and schema capacity exhaustion ('busy: all 32
+;; slots referenced, a full compile queue, OOM) answer HTTP 503; an invalid request ('err) answers HTTP 400, or 503 when the
+;; engine is poisoned meanwhile.
+(def- vr-error-resp ((vr any) (eng-cell i64)) -> (map sym any) !ffi
+  (cond
+    ((or (eq (car vr) 'poisoned) (eq (car vr) 'fsm-tmo) (eq (car vr) 'busy)) (oai-err 503 "server_error" (str (cdr vr))))
+    ((eng-poisoned-p eng-cell) (oai-err 503 "server_error" "engine poisoned"))
+    (t (oai-err 400 "invalid_request_error" (str (cdr vr))))))
+
+;; POST /v1/completions and /v1/chat/completions: tokenizer admission + confirmed dispatch, validation / tokenization (and the
+;; schema compile RPC) on a worker, then submit to the engine loop and the streaming or JSON response. Server-side outcomes
+;; (poisoned engine, schema compile timeout, schema capacity) answer HTTP 503, invalid requests HTTP 400.
+(def- handle-gen-req ((req http/HttpReq) (is-chat bool) (eng pid) (eng-cell i64) (tok-broker pid) (model-id str))
   -> (map sym any) (!io !actors !ffi)
   ;; Header-commit boundary check #1 (lock-free, before tokenizer admission)
-  (if (eng-poisoned-p eng-handle)
+  (if (eng-poisoned-p eng-cell)
     (oai-err 503 "server_error" "engine poisoned")
     (let* ((me (self))
            (nonce (sys-time-ns))
@@ -2866,8 +3400,8 @@
                        (send tok-broker (list 'tok-abort-res rtag me))
                        (await-tok-abort-cleanup tok-broker rtag)
                        (oai-err 503 "server_error" (str (cdr vr))))
-                      ((eq (car vr) 'err)  (oai-err 400 "invalid_request_error" (str (cdr vr))))
-                      ((eng-poisoned-p eng-handle)
+                      ((not (eq (car vr) 'ok)) (vr-error-resp vr eng-cell))
+                      ((eng-poisoned-p eng-cell)
                        (progn
                          (release-tok-vr! tok-broker vr)
                          (oai-err 503 "server_error" "engine poisoned")))
@@ -2881,13 +3415,13 @@
                             (oai-err 503 "server_error" emsg))
                            ((list 'submit-ok t0 rid) :when (fx= t0 rtag)
                             (let ((cid (cat (if is-chat "chatcmpl-" "cmpl-") (str rid)))
-                                  (created (c-as-unix-sec))
+                                  (created (c-time 0))
                                   (mname (get spec 'model)))
                               (if (not (get spec 'stream))
-                                (collect-nonstream eng eng-handle rid is-chat cid created mname nil)
+                                (collect-nonstream eng eng-cell rid is-chat cid created mname nil)
                                 ;; Defer HTTP 200 status-line flush until first token/done with immediate
                                 ;; lock-free poison check so a poisoned engine never emits HTTP 200!
-                                (stream-sse-await-first req eng eng-handle rid is-chat cid created mname))))
+                                (stream-sse-await-first req eng eng-cell rid is-chat cid created mname))))
                            ((:after 60000)
                             ;; Ordered strictly after `'submit`: engine owns FSM refcount and cancels by `rtag`
                             ;; at most once (zero double-release, zero premature unpinning!).
@@ -2895,6 +3429,7 @@
                               (send eng (list 'cancel-submit rtag))
                               (oai-err 503 "server_error" "engine accept timeout"))))))))))))))))))
 
+;; Name of an AsTpInfo transport code.
 (def- tp-transport-name ((code i64)) -> str
   (cond
     ((fx= code 0) "auto")
@@ -2903,6 +3438,7 @@
     ((fx= code 3) "dma")
     (t "unknown")))
 
+;; Name of an AsTpInfo graph-mode code.
 (def- tp-graph-mode-name ((code i64)) -> str
   (cond
     ((fx= code 0) "none")
@@ -2911,13 +3447,41 @@
     ((fx= code 3) "dma_single_per_rank")
     (t "unknown")))
 
-(def- health-poisoned-resp ((eng-handle i64)) -> (map sym any) !ffi
+;; The HTTP 503 /health body of a poisoned engine (connection: close).
+(def- health-poisoned-resp ((eng-cell i64)) -> (map sym any) !ffi
   (http/acr-http-response 503
     (map "content-type" "application/json; charset=utf-8" "connection" "close")
     (j/encode (map "status" "error"
                    "ready" (j/json-false)
                    "poisoned" (j/json-true)
-                   "tp_size" (if (fx!= eng-handle 0) (c-as-get-tp-info eng-handle 0) 1)))))
+                   "tp_size" (if (fx!= eng-cell 0) (scell-tp eng-cell 0) 1)))))
+
+;; An engine loop whose heartbeat is older than this (ms) is reported stalled by GET /health (HTTP 503); one schema compile
+;; or one engine step stays far below it.
+(def- HEALTH_STALE_MS () -> i64 5000)
+
+;; GET /health, answered LOCK-FREE from the engine status cell eng-cell (never a message to the engine loop, so neither a
+;; schema compile nor a long step can stall it): 503 when poisoned, when the heartbeat is stale (see HEALTH_STALE_MS) or
+;; without a cell, else 200 with the TP fields and the scheduler counters the engine loop published on its last tick.
+(def- health-resp ((eng-cell i64) (model-id str)) -> (map sym any) (!io !ffi)
+  (cond
+    ((fx= eng-cell 0) (oai-err 503 "server_error" "engine status unavailable"))
+    ((eng-poisoned-p eng-cell) (health-poisoned-resp eng-cell))
+    ((fx> (fx- (now-ms) (scell-i64 eng-cell 32)) (HEALTH_STALE_MS))
+     (oai-err 503 "server_error" "engine loop stalled"))
+    (t
+     (http/acr-http-json 200
+       (j/encode (map "status" "ok"
+                      "ready" (j/json-true)
+                      "poisoned" (j/json-false)
+                      "tp_size" (scell-tp eng-cell 0)
+                      "tp_transport" (tp-transport-name (scell-tp eng-cell 2))
+                      "tp_graph_mode" (tp-graph-mode-name (scell-tp eng-cell 3))
+                      "mb_overlap" (if (fx!= (scell-tp eng-cell 4) 0) (j/json-true) (j/json-false))
+                      "model" model-id "active" (scell-i64 eng-cell 40) "waiting" (scell-i64 eng-cell 48)
+                      "waiting_q" (scell-i64 eng-cell 56) "cold_parked" (scell-i64 eng-cell 64)
+                      "cold_leaders" (scell-i64 eng-cell 72) "cold_overflow_defers" (scell-i64 eng-cell 80)
+                      "cold_bypass_admits" (scell-i64 eng-cell 88)))))))
 
 (def- format-tp-prom-metrics ((tp-sz i64) (gpu-tot i64) (tp-pois i64)) -> str
   (cat "# TYPE alienserve_tp_size gauge\n"
@@ -2947,44 +3511,20 @@
        "alienserve_gpu_mem_bytes " (str (get m 'gpu-mem)) "\n"
        (format-tp-prom-metrics tp-sz gpu-tot tp-pois)))
 
+;; dispatch-http-ex without an engine status cell (whitebox probes).
 (def- dispatch-http ((req http/HttpReq) (eng pid) (tok-broker pid) (model-id str) (created i64))
   -> (map sym any) (!io !actors !ffi)
   (dispatch-http-ex req eng 0 tok-broker model-id created))
 
-(def- dispatch-http-ex ((req http/HttpReq) (eng pid) (eng-handle i64) (tok-broker pid) (model-id str) (created i64))
+;; Routes one HTTP request: /health (lock-free, see health-resp), /v1/models, /metrics (engine round trip with rtag
+;; correlation) and the two generation endpoints; eng-cell is the engine status cell (0 = none).
+(def- dispatch-http-ex ((req http/HttpReq) (eng pid) (eng-cell i64) (tok-broker pid) (model-id str) (created i64))
   -> (map sym any) (!io !actors !ffi)
   (let ((method (get req ':method))
         (path (get req ':path)))
     (cond
       ((and (equal method "GET") (equal path "/health"))
-       ;; Lock-free poison check FIRST (never touching engine actor mailbox when poisoned!)
-       (if (eng-poisoned-p eng-handle)
-         (health-poisoned-resp eng-handle)
-         (let ((rtag (sys-time-ns)))
-           (send eng (list 'health (self) rtag))
-           (recv-match
-             ((list 'health-poisoned t0) :when (fx= t0 rtag)
-              (health-poisoned-resp eng-handle))
-             ((list 'health-ok t0 mid act wait wq pk cl ovf byp) :when (fx= t0 rtag)
-              (if (eng-poisoned-p eng-handle)
-                (health-poisoned-resp eng-handle)
-                (http/acr-http-json 200
-                  (j/encode (map "status" "ok"
-                                 "ready" (j/json-true)
-                                 "poisoned" (j/json-false)
-                                 "tp_size" (if (fx!= eng-handle 0) (c-as-get-tp-info eng-handle 0) 1)
-                                 "tp_transport" (tp-transport-name (if (fx!= eng-handle 0) (c-as-get-tp-info eng-handle 2) 0))
-                                 "tp_graph_mode" (tp-graph-mode-name (if (fx!= eng-handle 0) (c-as-get-tp-info eng-handle 3) 0))
-                                 "mb_overlap" (if (and (fx!= eng-handle 0) (fx!= (c-as-get-tp-info eng-handle 4) 0))
-                                                (j/json-true) (j/json-false))
-                                 "model" mid "active" act "waiting" wait
-                                 "waiting_q" wq "cold_parked" pk
-                                 "cold_leaders" cl "cold_overflow_defers" ovf
-                                 "cold_bypass_admits" byp)))))
-             ((:after 5000)
-              (if (eng-poisoned-p eng-handle)
-                (health-poisoned-resp eng-handle)
-                (oai-err 503 "server_error" "health timeout")))))))
+       (health-resp eng-cell model-id))
       ((and (equal method "GET") (equal path "/v1/models"))
        (http/acr-http-json 200
          (j/encode (map "object" "list"
@@ -2992,9 +3532,9 @@
                                          "created" created "owned_by" "alienserve"))))))
       ((and (equal method "GET") (equal path "/metrics"))
        (let ((rtag (sys-time-ns))
-             (tp-sz (if (fx!= eng-handle 0) (c-as-get-tp-info eng-handle 0) 1))
-             (tp-pois (if (eng-poisoned-p eng-handle) 1 0))
-             (gpu-tot (if (fx!= eng-handle 0) (c-as-get-tp-info eng-handle 8) 0)))
+             (tp-sz (if (fx!= eng-cell 0) (scell-tp eng-cell 0) 1))
+             (tp-pois (if (eng-poisoned-p eng-cell) 1 0))
+             (gpu-tot (if (fx!= eng-cell 0) (scell-tp eng-cell 8) 0)))
          (send eng (list 'metrics (self) rtag))
          (if (fx!= tp-pois 0)
            (recv-match
@@ -3006,15 +3546,15 @@
                                       (format-tp-prom-metrics tp-sz gpu-tot 1))))
            (recv-match
              ((list 'metrics-ok t0 m) :when (fx= t0 rtag)
-              (let ((p2 (if (eng-poisoned-p eng-handle) 1 0))
-                    (gt2 (if (fx!= eng-handle 0) (c-as-get-tp-info eng-handle 8) (get m 'gpu-mem))))
+              (let ((p2 (if (eng-poisoned-p eng-cell) 1 0))
+                    (gt2 (if (fx!= eng-cell 0) (scell-tp eng-cell 8) (get m 'gpu-mem))))
                 (http/acr-http-response 200 (map "content-type" "text/plain; charset=utf-8")
                                         (format-prom-metrics m tp-sz gt2 p2))))
              ((:after 5000) (oai-err 503 "server_error" "metrics timeout"))))))
       ((and (equal method "POST") (equal path "/v1/completions"))
-       (handle-gen-req req nil eng eng-handle tok-broker model-id))
+       (handle-gen-req req nil eng eng-cell tok-broker model-id))
       ((and (equal method "POST") (equal path "/v1/chat/completions"))
-       (handle-gen-req req t eng eng-handle tok-broker model-id))
+       (handle-gen-req req t eng eng-cell tok-broker model-id))
       (t (oai-err 404 "invalid_request_error" (cat "unknown route: " path))))))
 
 ;; ============================================================================
@@ -3096,15 +3636,18 @@
         pr
         (cons nil 0)))))
 
+;; Parses --tp: absent means 1; any other value than 1 is an exit-2 usage error.
 (def- parse-tp-size ((args (map str str))) -> (pair sym any)
+  ;; The Pure-Alien engine (libalien_serve_cuda, as_host_engine.aln create-core) fails closed on tp_size != 1, so any other
+  ;; --tp value is a usage error at startup (exit 2) instead of an opaque "CUDA engine init failed".
   (if (not (has args "--tp"))
     (cons 'ok 1)
     (let* ((raw (get args "--tp"))
            (v (parse-cli-i64-safe raw)))
-      (if (and (not (null v)) (or (fx= v 1) (fx= v 2)))
+      (if (and (not (null v)) (fx= v 1))
         (cons 'ok v)
         (cons 'err (cat "[AlienServe] Invalid --tp value '" raw
-                        "': v1 admits strictly 1 or 2 (TP=4/8 requires 4x/8x live Gate A/B certification)"))))))
+                        "': the Pure-Alien engine currently supports --tp 1 only"))))))
 
 (def- parse-tp-transport ((args (map str str))) -> (pair sym any)
   (if (not (has args "--tp-transport"))
@@ -3149,12 +3692,16 @@
                          ", got " (str cnt))))
         (t (cons 'ok raw))))))
 
+;; The seq-slot list 0..i prepended to acc.
 (def- build-slot-list ((i i64) (acc (list i64))) -> (list i64)
   (if (fx< i 0) acc (build-slot-list (fx- i 1) (cons i acc))))
 
+;; Stops the HTTP server srv (an integer srv is a whitebox spy: nothing to stop).
 (def- stop-http-srv ((srv any)) -> i64 (!io !net !actors)
   (if (is-int-val srv) 0 (progn (http/acr-http-stop srv) 0)))
 
+;; Server entry point: strict CLI parsing (exit 2 on any usage error), tokenizer + engine creation, the engine status cell,
+;; then serve-with-engine!. Returns the process exit code.
 (def main () -> i64 (!io !fs-ro !net !ffi !actors !dyn)
   (let* ((t-boot (now-ms))
          (args (parse-cli (cdr (sys-argv)) (map)))
@@ -3167,7 +3714,10 @@
          (ctx-r (cli-int-checked args "--max-model-len" 8192 1 2147483647))
          (spec-r (cli-int-checked args "--spec-ngram-k" 0 0 8))
          (prefix-on (not (has args "--disable-prefix-cache")))
-         (graphs-on (if (has args "--disable-graphs") 0 1))
+         ;; libalien_serve_cuda runs every step as raw stream launches and fails closed on enable_graphs != 0 until live
+         ;; A100/H100 graph-capture certification, so the engine is always created with graphs off; --disable-graphs stays
+         ;; accepted for CLI compatibility.
+         (graphs-on 0)
          (tp-r (parse-tp-size args))
          (tmode-r (parse-tp-transport args))
          (tpdev-r (if (eq (car tp-r) 'ok)
@@ -3187,7 +3737,7 @@
       ((eq (car tpdev-r) 'err) (progn (print (str (cdr tpdev-r))) 2))
       ((has args "--selftest-broker") (run-broker-selftest))
       ((fx= (len model-dir) 0)
-       (progn (print "Usage: alien-serve --model <dir> [--port 8000] [--gpu-mem-util-milli 900] [--max-num-seqs 256] [--max-num-batched-tokens 4096] [--max-model-len 8192] [--spec-ngram-k 0] [--tp 1|2] [--tp-transport auto|p2p|host|dma] [--tp-devices csv] [--disable-mb-overlap] [--disable-prefix-cache] [--disable-graphs]") 2))
+       (progn (print "Usage: alien-serve --model <dir> [--port 8000] [--gpu-mem-util-milli 900] [--max-num-seqs 256] [--max-num-batched-tokens 4096] [--max-model-len 8192] [--spec-ngram-k 0] [--tp 1] [--tp-transport auto|p2p|host|dma] [--tp-devices csv] [--disable-mb-overlap] [--disable-prefix-cache] [--disable-graphs]") 2))
       ((not (car port-r))
        (progn (print (cat "[AlienServe] Invalid --port (must be integer in 1..65535): " (get args "--port"))) 2))
       ((not (car util-r))
@@ -3245,57 +3795,76 @@
                                  (min-i64 (min-i64 model-max-pos abi-max-ctx) kvcap)))
                       (eng-pid (self))
                       (created (c-as-unix-sec))
-                      (bind-port (if (has args "--bind-all") (fx- 0 port) port))
-                      (tok-broker (spawn-tok-broker 8 eng tok arch max-ctx model-id))
-                      ;; HTTP ingress boundary: `lib/acr_http.aln` reads per-connection request bodies
-                      ;; before invoking the handler and `lib/` edits are out of scope for `ext/ml/serve/`.
-                      ;; Cap per-connection bodies at 640 KiB (`:max-body-bytes 655360`) and read timeouts
-                      ;; at 15 s; enforce pre-read aggregate TCP connection limits at a reverse proxy / LB
-                      ;; until upstream `lib/acr_http.aln` adds `:max-connections`.
-                      (hopts (map ':max-header-bytes 65536
-                                  ':max-body-bytes 655360
-                                  ':read-timeout-ms 15000
-                                  ':write-timeout-ms 60000
-                                  ':acceptors 8
-                                  ':max-keep-alive-requests 4096))
-                      (srv (http/acr-http-start bind-port
-                             (lambda ((req http/HttpReq)) -> (map sym any)
-                               (dispatch-http-ex req eng-pid eng tok-broker model-id created))
-                             hopts)))
-                 (if (null srv)
-                   (progn (c-as-destroy eng) (print (cat "[AlienServe] Failed to bind port " (str port))) 1)
-                   (let* ((t-ready (fx- (now-ms) t-boot))
-                          (_log (print (cat "[AlienServe READY] port=" (str (http/acr-http-port srv))
-                                            " tp=" (str (c-as-get-tp-info eng 0))
-                                            " transport=" (tp-transport-name (c-as-get-tp-info eng 2))
-                                            " arch=" (if (fx= arch 1) "qwen3" "llama3")
-                                            " quant=" (if (fx= qmode 1) "awq-w4a16" "bf16")
-                                            " max_ctx=" (str max-ctx)
-                                            " kv_blocks=" (str nblks) " (" (str kvcap) " toks)"
-                                            " tok_ms=" (str t-tok) " load_ms=" (str load-ms)
-                                            " graphs_ms=" (str gcap-ms) " total_ready_ms=" (str t-ready))))
-                          (init-st (map 'eng eng 'tok tok 'arch arch 'model-id model-id
-                                        'max-ctx max-ctx 'max-seqs max-seqs 'budget budget
-                                        'max-deltas max-deltas 'spec-k spec-k
-                                        'eos0 eos0 'eos1 eos1 'eos2 eos2 'eos3 eos3
-                                        'radix (radix-new nblks (sys-time-ns) prefix-on)
-                                        'cold-leaders (map)
-                                        'cold-parked (map) 'parked-ids (map) 'parked-cancelled (map) 'parked-cnt 0
-                                        'cold-overflow-defers 0 'cold-bypass-admits 0
-                                        'waiting (q-new) 'waiting-fsm (map) 'rtag-map (map) 'rid-rtag (map)
-                                        'running (map) 'run-order nil
-                                        'free-slots (build-slot-list (fx- max-seqs 1) nil)
-                                        'retired-slots nil
-                                        'retired-unpins nil
-                                        'retired-fsms nil
-                                        'pending-fsm-unbinds nil
-                                        'snaps (map) 'last-launched-step 0 'completed-step 0
-                                        'preempt-cooldown nil
-                                        'next-rid 1 'next-gen 1
-                                        'total-reqs 0 'total-gen-toks 0 'preemptions 0
-                                        'spec-verify-steps 0 'spec-draft-toks 0 'spec-accepted-toks 0
-                                        'poisoned nil 'stop-flag nil)))
-                     (engine-loop init-st)
-                     (stop-http-srv srv)
-                     (c-as-destroy eng)
-                     0)))))))))))
+                      ;; HTTP actors read engine status through scell; tokenizer actors reach the engine library only
+                      ;; through eng-pid (FSM compile / release RPCs answered by the engine loop on native main).
+                      (scell (scell-new eng)))
+                 (if (fx= scell 0)
+                   (progn (c-as-destroy eng) (print "[AlienServe] Engine status cell allocation failed") 1)
+                   (serve-with-engine! args eng scell eng-pid tok arch qmode nblks kvcap max-ctx max-seqs budget
+                                       max-deltas spec-k eos0 eos1 eos2 eos3 load-ms gcap-ms created port t-boot t-tok
+                                       prefix-on model-id)))))))))))
+
+;; Starts the tokenizer broker and the HTTP server over the created engine eng (status cell scell), then runs the engine
+;; loop on native main until it stops; a failed bind frees the status cell and destroys the engine (exit 1). Returns the
+;; process exit code.
+(def- serve-with-engine! ((args any) (eng i64) (scell i64) (eng-pid pid) (tok any) (arch i64) (qmode i64) (nblks i64)
+                          (kvcap i64) (max-ctx i64) (max-seqs i64) (budget i64) (max-deltas i64) (spec-k i64)
+                          (eos0 i64) (eos1 i64) (eos2 i64) (eos3 i64) (load-ms i64) (gcap-ms i64) (created i64)
+                          (port i64) (t-boot i64) (t-tok i64) (prefix-on bool) (model-id str))
+  -> i64 (!io !net !ffi !actors !dyn)
+  (let* ((bind-port (if (has args "--bind-all") (fx- 0 port) port))
+         (tok-broker (spawn-tok-broker 8 eng-pid tok arch max-ctx model-id))
+         ;; HTTP ingress boundary: `lib/acr_http.aln` reads per-connection request bodies
+         ;; before invoking the handler and `lib/` edits are out of scope for `ext/ml/serve/`.
+         ;; Cap per-connection bodies at 640 KiB (`:max-body-bytes 655360`) and read timeouts
+         ;; at 15 s; enforce pre-read aggregate TCP connection limits at a reverse proxy / LB
+         ;; until upstream `lib/acr_http.aln` adds `:max-connections`.
+         (hopts (map ':max-header-bytes 65536
+                     ':max-body-bytes 655360
+                     ':read-timeout-ms 15000
+                     ':write-timeout-ms 60000
+                     ':acceptors 8
+                     ':max-keep-alive-requests 4096))
+         (srv (http/acr-http-start bind-port
+                (lambda ((req http/HttpReq)) -> (map sym any)
+                  (dispatch-http-ex req eng-pid scell tok-broker model-id created))
+                hopts)))
+    (if (null srv)
+      ;; No HTTP actor ever saw the status cell: free it before the engine is destroyed.
+      (progn (c-free scell) (c-as-destroy eng) (print (cat "[AlienServe] Failed to bind port " (str port))) 1)
+      (let* ((t-ready (fx- (now-ms) t-boot))
+             (_log (print (cat "[AlienServe READY] port=" (str (http/acr-http-port srv))
+                               " tp=" (str (c-as-get-tp-info eng 0))
+                               " transport=" (tp-transport-name (c-as-get-tp-info eng 2))
+                               " arch=" (if (fx= arch 1) "qwen3" "llama3")
+                               " quant=" (if (fx= qmode 1) "awq-w4a16" "bf16")
+                               " max_ctx=" (str max-ctx)
+                               " kv_blocks=" (str nblks) " (" (str kvcap) " toks)"
+                               " tok_ms=" (str t-tok) " load_ms=" (str load-ms)
+                               " graphs_ms=" (str gcap-ms) " total_ready_ms=" (str t-ready))))
+             (init-st (map 'eng eng 'scell scell 'tok tok 'arch arch 'model-id model-id
+                           'max-ctx max-ctx 'max-seqs max-seqs 'budget budget
+                           'max-deltas max-deltas 'spec-k spec-k
+                           'eos0 eos0 'eos1 eos1 'eos2 eos2 'eos3 eos3
+                           'radix (radix-new nblks (sys-time-ns) prefix-on)
+                           'cold-leaders (map)
+                           'cold-parked (map) 'parked-ids (map) 'parked-cancelled (map) 'parked-cnt 0
+                           'cold-overflow-defers 0 'cold-bypass-admits 0
+                           'waiting (q-new) 'waiting-fsm (map) 'rtag-map (map) 'rid-rtag (map)
+                           'running (map) 'run-order nil
+                           'free-slots (build-slot-list (fx- max-seqs 1) nil)
+                           'retired-slots nil
+                           'retired-unpins nil
+                           'retired-fsms nil
+                           'pending-fsm-unbinds nil
+                           'fsm (fsm-rec-new)
+                           'snaps (map) 'last-launched-step 0 'completed-step 0
+                           'preempt-cooldown nil
+                           'next-rid 1 'next-gen 1
+                           'total-reqs 0 'total-gen-toks 0 'preemptions 0
+                           'spec-verify-steps 0 'spec-draft-toks 0 'spec-accepted-toks 0
+                           'poisoned nil 'stop-flag nil)))
+        (engine-loop init-st)
+        (stop-http-srv srv)
+        (c-as-destroy eng)
+        0))))

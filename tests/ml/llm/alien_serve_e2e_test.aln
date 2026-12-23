@@ -1,7 +1,10 @@
-;;; tests/ml/alien_serve_e2e_test.aln -- End-to-End CPU Regression Suite for AlienServe
+;;; tests/ml/llm/alien_serve_e2e_test.aln -- End-to-End CPU Regression Suite for AlienServe
 ;;;
-;;; Compiles ext/ml/serve/alien_serve.aln against the real ext/ml/serve/alien_serve_cuda.cu
-;;; (via tests/ml/alien_serve_e2e_engine.cpp + tests/ml/alien_serve_cudart_mock.cpp) and
+;;; Builds the production Pure-Alien libalien_serve_cuda.{so,a} and the `server` target through ext/ml/serve/Makefile
+;;; (zero nvcc / libcudart / libcublas: the production alien-serve binary needs only libcuda.so.1), runs an HTTP smoke
+;;; against that binary over the strict mock libcuda.so.1 (tests/ml/llm/alien_serve_mock_libcuda.aln), then links
+;;; ext/ml/serve/alien_serve.aln + libalien_serve_cuda.a with a thin C interposer (`-Wl,--wrap` of five as_ffi_* exports,
+;;; generated from e2e-interposer-src below; public ABI only) and
 ;;; verifies strict CLI validation, default-flag startup, HTTP/JSON/BigInt/type hardening,
 ;;; exact 512 KiB message boundaries, temp/top_p rounding, SSE streaming, real server-PID
 ;;; idle CPU hygiene + busy-spin negative control, 24-way cascade-mode-2 concurrent batching,
@@ -11,6 +14,7 @@
 (import acr_http :as http)
 (import sh :as sh)
 (import str :as s)
+(import alien_serve_mock_libcuda :as mlc)
 
 ;; Builds a minimal valid HuggingFace tokenizer.json vocab string for E2E runs.
 (def- build-tok-entries ((b i64) (idx i64) (acc (list str))) -> str
@@ -344,6 +348,13 @@
       t
       (progn (print (cat "[FAIL] CLI check expected rc=" (str want-rc) " got " (str rc) " for args: " args)) nil))))
 
+;; Runs one bounded CLI check with timeout 5 and asserts its combined stdout / stderr contains want.
+(def- cli-expect-out ((bin str) (args str) (want str)) -> bool (!io !exec)
+  (let ((out (sh-out (cat "timeout 5 " bin " " args " 2>&1"))))
+    (if (fx>= (s/index-of out want) 0)
+      t
+      (progn (print (cat "[FAIL] CLI output for args: " args " lacks '" want "': " out)) nil))))
+
 ;; Verifies strict CLI validation (rejects bad flags with rc=2, accepts exact inner bounds/0/9 digits with rc=1 on missing model).
 (def- check-cli-validation ((bin str) (mdir str) (nomod str)) -> bool (!io !exec)
   (and
@@ -378,6 +389,13 @@
     (cli-expect-rc bin (cat "--model " mdir " --max-num-batched-tokens 4097") 2)
     (cli-expect-rc bin (cat "--model " mdir " --max-model-len 0") 2)
     (cli-expect-rc bin (cat "--model " mdir " --max-model-len 2147483648") 2)
+    ;; The Pure-Alien engine fails closed on tp_size != 1: --tp 2 (and 0 / 4) is a clear startup usage error (exit 2), never an
+    ;; opaque "CUDA engine init failed"; --tp 1 is accepted.
+    (cli-expect-rc bin (cat "--model " mdir " --tp 2") 2)
+    (cli-expect-rc bin (cat "--model " mdir " --tp 0") 2)
+    (cli-expect-rc bin (cat "--model " mdir " --tp 4 --tp-devices 0,1,2,3") 2)
+    (cli-expect-out bin (cat "--model " mdir " --tp 2") "the Pure-Alien engine currently supports --tp 1 only")
+    (cli-expect-rc bin (cat "--model " nomod " --tp 1") 1)
     ;; Inner range boundaries and 0/9 digit acceptance (valid CLI proceeds past parsing and returns rc=1 on missing model)
     (cli-expect-rc bin (cat "--model " nomod " --port 1 --gpu-mem-util-milli 1 --max-kv-blocks 0 --max-num-seqs 1 --max-num-batched-tokens 64 --max-model-len 1") 1)
     (cli-expect-rc bin (cat "--model " nomod " --port 65535 --gpu-mem-util-milli 1000 --max-kv-blocks 2147483647 --max-num-seqs 256 --max-num-batched-tokens 4096 --max-model-len 2147483647") 1)
@@ -430,7 +448,7 @@
 ;; chunked prefill, final-prefill my-out single-step completion, and constrained KV/no-graphs/no-prefix config.
 (def- check-multi-config-runs ((bin str) (mdir str) (pidf str) (logf str)) -> bool (!io !fs-ro !exec !actors)
   (let* ((port (pick-free-port))
-         (_ (start-server (cat "MOCK_CUDA_TOTAL=1073741824 MOCK_LOG_FILE=" logf) bin
+         (_ (start-server (cat "AS_MOCK_MEM_TOTAL=1073741824 MOCK_LOG_FILE=" logf) bin
                           (cat "--model " mdir " --port " (str port)) pidf))
          (up (wait-ready port pidf 30))
          ;; Single max_tokens=1 request must finish in 1 prefill step with 0 decode steps (pins final-prefill my-out!)
@@ -457,7 +475,7 @@
          (_ (stop-pidfile pidf))
          (ltxt (if ok-mc (read-file logf) ""))
          (ok-log (and ok-mc
-                      (fx>= (s/index-of ltxt "CREATE util_milli=900 max_kv=0 graphs=1") 0)
+                      (fx>= (s/index-of ltxt "CREATE util_milli=900 max_kv=0 graphs=0") 0)
                       (fx>= (s/index-of ltxt "STEP tokens=4096 dec=0 pref=1") 0)
                       (fx>= (s/index-of ltxt "CHUNKED_PREFILL") 0)
                       (fx< (s/index-of ltxt "BADPOS") 0)
@@ -509,7 +527,7 @@
 ;; require 48 * 501 = 24,048 deltas (> 8192), so head cleanly defers across steps (48/48 HTTP 200, 0 SLOT_BAD_LAUNCH).
 (def- check-delta-budget-e2e ((bin str) (mdir str) (pidf str) (logf str)) -> bool (!io !fs-ro !exec !actors)
   (let* ((port (pick-free-port))
-         (_ (start-server (cat "MOCK_CUDA_TOTAL=1073741824 MOCK_LAUNCH_DELAY_US=60000 MOCK_LOG_FILE=" logf) bin
+         (_ (start-server (cat "AS_MOCK_MEM_TOTAL=1073741824 MOCK_LAUNCH_DELAY_US=60000 MOCK_LOG_FILE=" logf) bin
                           (cat "--model " mdir " --port " (str port)) pidf))
          (up (wait-ready port pidf 30))
          (p8000 (repeat-str (repeat-str "a" 500 nil) 16 nil))
@@ -551,7 +569,7 @@
        "       'cold-leaders (map) 'cold-parked (map) 'parked-ids (map) 'parked-cancelled (map) 'parked-cnt 0\n"
        "       'cold-overflow-defers 0 'cold-bypass-admits 0 'waiting (q-new) 'waiting-fsm (map) 'rtag-map (map)\n"
        "       'rid-rtag (map) 'running (map) 'run-order nil 'free-slots (list 1 2 3) 'retired-slots nil\n"
-       "       'retired-fsms nil 'pending-fsm-unbinds nil\n"
+       "       'retired-fsms nil 'pending-fsm-unbinds nil 'fsm (fsm-rec-new)\n"
        "       'snaps (map) 'last-launched-step 1 'completed-step 0 'preempt-cooldown nil\n"
        "       'next-rid 2 'next-gen 2 'total-reqs 1 'total-gen-toks 0 'preemptions 0\n"
        "       'spec-verify-steps 0 'spec-draft-toks 0 'spec-accepted-toks 0 'stop-flag nil))\n"
@@ -594,10 +612,6 @@
 (def- whitebox-probe-tail-b () -> str
   (cat "(def- wb-fake-eng () -> i64 !actors\n"
        "  (recv-match\n"
-       "    ((list 'health reply rtag)\n"
-       "     (send reply (list 'health-ok (fx- rtag 1) \"STALE\" 99 99 99 0 0 0 0))\n"
-       "     (send reply (list 'health-ok rtag \"FRESH\" 0 0 0 0 0 0 0))\n"
-       "     (wb-fake-eng))\n"
        "    ((list 'metrics reply rtag)\n"
        "     (let ((ms (map 'total-reqs 999 'total-gen 0 'active 0 'waiting 0 'kv-free 0 'kv-total 0\n"
        "                    'kv-radix 0 'kv-active-priv 0 'kv-retired 0 'prefix-hits 0 'evictions 0\n"
@@ -612,12 +626,35 @@
        "(def- wb-mk-http ((path str)) -> http/HttpReq\n"
        "  (map ':method \"GET\" ':path path ':query \"\" ':version \"HTTP/1.1\" ':headers (map)\n"
        "       ':body \"\" ':fd -1 ':keep-alive nil ':write-timeout-ms 5000))\n"
-       "(def- wb-check-rtag () -> bool (!io !ffi !actors)\n"
+       ";; GET /health is answered lock-free from the status cell (published counters; a stale heartbeat or a poisoned cell is 503,\n"
+       ";; a re-published heartbeat is 200 again, no cell is 503), /metrics keeps its rtag-correlated engine round trip (a stale\n"
+       ";; reply is ignored), and failed tokenizer results map to 503 (poisoned / fsm-tmo / busy) or 400 (invalid, 503 if poisoned).\n"
+       "(def- wb-check-rtag ((mdir str)) -> bool (!io !ffi !actors)\n"
        "  (let* ((fe (spawn (lambda () (wb-fake-eng)) nil))\n"
-       "         (rh (dispatch-http (wb-mk-http \"/health\") fe fe \"m\" 1700000000))\n"
+       "         (eng (c-as-create mdir 800 64 0))\n"
+       "         (cell (scell-new eng))\n"
+       "         (_p (scell-publish! (put (put (put (wb-base-state eng) 'scell cell) 'running (map 7 t 8 t)) 'parked-cnt 3)))\n"
+       "         (rh (dispatch-http-ex (wb-mk-http \"/health\") fe cell fe \"m\" 1700000000))\n"
+       "         (_s (ffi-atomic-store-rel-i64! cell 32 (fx- (now-ms) 60000)))\n"
+       "         (rs (dispatch-http-ex (wb-mk-http \"/health\") fe cell fe \"m\" 1700000000))\n"
+       "         (_r (scell-publish! (put (wb-base-state eng) 'scell cell)))\n"
+       "         (rf (dispatch-http-ex (wb-mk-http \"/health\") fe cell fe \"m\" 1700000000))\n"
+       "         (st-codes (list (get (vr-error-resp (cons 'busy \"b\") cell) ':status) (get (vr-error-resp (cons 'fsm-tmo \"t\") cell) ':status)\n"
+       "                         (get (vr-error-resp (cons 'poisoned \"p\") cell) ':status) (get (vr-error-resp (cons 'err \"e\") cell) ':status)))\n"
+       "         (_q (scell-poison! (map 'scell cell)))\n"
+       "         (rp (dispatch-http-ex (wb-mk-http \"/health\") fe cell fe \"m\" 1700000000))\n"
+       "         (err-pois (get (vr-error-resp (cons 'err \"e\") cell) ':status))\n"
+       "         (rn (dispatch-http (wb-mk-http \"/health\") fe fe \"m\" 1700000000))\n"
        "         (rm (dispatch-http (wb-mk-http \"/metrics\") fe fe \"m\" 1700000000)))\n"
        "    (send fe (list 'stop))\n"
-       "    (and (fx>= (s/index-of (get rh ':body) \"FRESH\") 0)\n"
+       "    (c-free cell)\n"
+       "    (c-as-destroy eng)\n"
+       "    (and (fx= (get rh ':status) 200) (fx>= (s/index-of (get rh ':body) \"\\\"active\\\":2\") 0)\n"
+       "         (fx>= (s/index-of (get rh ':body) \"\\\"waiting\\\":3\") 0) (fx>= (s/index-of (get rh ':body) \"\\\"cold_parked\\\":3\") 0)\n"
+       "         (fx= (get rs ':status) 503) (fx>= (s/index-of (get rs ':body) \"engine loop stalled\") 0)\n"
+       "         (fx= (get rf ':status) 200) (equal st-codes (list 503 503 503 400)) (fx= err-pois 503)\n"
+       "         (fx= (get rp ':status) 503) (fx>= (s/index-of (get rp ':body) \"\\\"poisoned\\\":true\") 0)\n"
+       "         (fx= (get rn ':status) 503)\n"
        "         (fx>= (s/index-of (get rm ':body) \"alienserve_requests_total 7\\n\") 0))))\n"
        "(def- wb-check-ffi-stop ((mdir str)) -> bool (!io !ffi !actors)\n"
        "  (let* ((eng (c-as-create mdir 800 64 0))\n"
@@ -843,13 +880,14 @@
        "         (sid65 (if ok-cyc (c-as-compile-fsm eng1 \"{\\\"const\\\":\\\"s64\\\"}\") -99))\n"
        "         (_ (if (fx>= sid65 0) (c-as-fsm-release eng1 sid65) 0))\n"
        "         (_ (c-as-destroy eng1))\n"
-       "         ;; Negative control: 64 schemas compiled without release/sweep must fill all 64 slots -> 65th returns -2\n"
+       "         ;; Negative control: schemas compiled without release/sweep fill all 32 slots of the Pure-Alien engine\n"
+       "         ;; (AS_FSM_MAX_SCHEMAS = 32 in ext/ml/serve/as_cuda_ffi.aln) -> the 33rd compile returns -2\n"
        "         (eng2 (c-as-create mdir 800 64 0))\n"
        "         (st2 (wb-base-state eng2))\n"
-       "         (ok-pin (wb-fsm-cycle-go eng2 st2 0 64 nil))\n"
-       "         (sid65-ctrl (if ok-pin (c-as-compile-fsm eng2 \"{\\\"const\\\":\\\"s64\\\"}\") -99))\n"
+       "         (ok-pin (wb-fsm-cycle-go eng2 st2 0 32 nil))\n"
+       "         (sid33-ctrl (if ok-pin (c-as-compile-fsm eng2 \"{\\\"const\\\":\\\"s64\\\"}\") -99))\n"
        "         (_ (c-as-destroy eng2)))\n"
-       "    (and ok-cyc (fx>= sid65 0) ok-pin (fx= sid65-ctrl -2))))\n"
+       "    (and ok-cyc (fx>= sid65 0) ok-pin (fx= sid33-ctrl -2))))\n"
        "(def- wb-check-running-rtag-cleanup ((mdir str)) -> bool (!io !fs-ro !ffi !actors)\n"
        "  (let* ((eng (c-as-create mdir 800 64 0))\n"
        "         (tok (cdr (l3t/l3tok-load-hf (cat mdir \"/tokenizer.json\"))))\n"
@@ -926,7 +964,7 @@
        "                     (fx= (car s3b) 0) (fx= (car (cdr s3b)) 0)))\n"
        "         ;; 4. Delayed tok-abort-ack MUST be drained by await-tok-abort-cleanup (requires blocking drain past (:after 0))\n"
        "         (fb (spawn (lambda () (recv-match ((list 'tok-release-fsm _id) 0) ((:after 1000) 0))) nil))\n"
-       "         (_ (send me (list 'tok-res 7777 (cons 'ok (map 'fsm-sid 42)))))\n"
+       "         (_ (send me (list 'tok-res 7777 (cons 'ok (map 'fsm-sid 42 'fsm-lease 9)))))\n"
        "         (_ (spawn (lambda () (recv-match ((:after 80) nil)) (send me (list 'tok-abort-ack 7777 'client-owns)) 0) nil))\n"
        "         (c-rel (await-tok-abort-cleanup fb 7777))\n"
        "         (leaked (recv-match ((list 'tok-abort-ack t0 _ow) :when (fx= t0 7777) 1) ((:after 180) 0)))\n"
@@ -941,7 +979,13 @@
        "      ((equal mode \"decode-flush-keep\") (if (wb-check-flush-keep mdir t) 0 1))\n"
        "      ((equal mode \"prefill-flush-keep\") (if (wb-check-flush-keep mdir nil) 0 1))\n"
        "      ((equal mode \"abort-idle-sweep\") (if (wb-check-abort-idle-sweep mdir) 0 1))\n"
-       "      ((equal mode \"rtag\") (if (wb-check-rtag) 0 1))\n"
+       "      ((equal mode \"rtag\") (if (wb-check-rtag mdir) 0 1))\n"
+       "      ((equal mode \"fsm-cache\") (if (wb-check-fsm-cache mdir) 0 1))\n"
+       "      ((equal mode \"fsm-leases\") (if (wb-check-fsm-leases mdir) 0 1))\n"
+       "      ((equal mode \"launch-poison\") (if (wb-check-launch-poison mdir) 0 1))\n"
+       "      ((equal mode \"rpc-defer\") (if (wb-check-rpc-defer) 0 1))\n"
+       "      ((equal mode \"worker-order\") (if (wb-check-worker-order mdir) 0 1))\n"
+       "      ((equal mode \"fsm-pace\") (if (wb-check-fsm-pace mdir) 0 1))\n"
        "      ((equal mode \"ffi-stop\") (if (wb-check-ffi-stop mdir) 0 1))\n"
        "      ((equal mode \"out-cnt-cli\") (if (wb-check-out-cnt-and-cli mdir) 0 1))\n"
        "      ((equal mode \"prefill-delta-budget\") (if (wb-check-prefill-delta-budget mdir) 0 1))\n"
@@ -955,6 +999,242 @@
        "      ((equal mode \"broker-pq-and-ack\") (if (wb-check-broker-pq-and-ack) 0 1))\n"
        "      (t 2))))\n"))
 
+;; Sixth whitebox probe tail: engine-side schema cache / compile queue / leases, launch poison classes, and the compile RPC.
+(def- whitebox-probe-tail-f () -> str
+  (cat ";; Waits up to ms for the next `(fsm-compiled tag res)` answer and returns (tag res), or (-1 (none)) on a timeout.\n"
+       "(def- wb-fsm-ans-ms ((ms i64)) -> (list any) !actors\n"
+       "  (let ((m (recv-timeout ms)))\n"
+       "    (if (and (not (null m)) (pairp (cdr m)) (eq (car (cdr m)) 'fsm-compiled)) (cdr (cdr m)) (list -1 (list 'none)))))\n"
+       "(def- wb-fsm-ans () -> (list any) !actors (wb-fsm-ans-ms 2000))\n"
+       "(def- wb-sch ((k i64)) -> str (cat \"{\\\"const\\\":\\\"wb\" (str k) \"\\\"}\"))\n"
+       "(def- wb-fsm-ref ((st any) (sid i64)) -> i64 (let ((r (get (fsm-rec st) 'refs))) (if (has r sid) (get r sid) -1)))\n"
+       "(def- wb-fsm-one ((st any) (me pid) (k i64)) -> (pair any any) (!io !ffi !actors)\n"
+       "  (let ((s1 (fsm-tick! (fsm-on-compile! st (list 'fsm-compile me (fx+ 10000 k) (wb-sch k))))))\n"
+       "    (cons s1 (wb-fsm-ans))))\n"
+       "(def- wb-fsm-cycle ((st any) (me pid) (k i64) (end i64)) -> any (!io !ffi !actors)\n"
+       "  (if (fx>= k end)\n"
+       "    st\n"
+       "    (let* ((r (wb-fsm-one st me k))\n"
+       "           (res (nth 1 (cdr r))))\n"
+       "      (wb-fsm-cycle (if (eq (car res) 'ok) (fsm-lease-release! (car r) (nth 3 res)) (car r)) me (fx+ k 1) end))))\n"
+       "(def- wb-fsm-hold ((st any) (me pid) (k i64) (end i64)) -> any (!io !ffi !actors)\n"
+       "  (if (fx>= k end) st (wb-fsm-hold (car (wb-fsm-one st me k)) me (fx+ k 1) end)))\n"
+       ";; Schema cache: coalesced identical compiles, ONE compile per tick, cancel, O(1) hits, single-close leases, idle LRU bound,\n"
+       ";; eviction + real slot recycling, slot exhaustion -> 'busy, and the poisoned short-circuit ahead of cache hits.\n"
+       "(def- wb-check-fsm-cache ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (me (self))\n"
+       "         (s1 (fsm-on-compile! (fsm-on-compile! (fsm-on-compile! (wb-base-state eng) (list 'fsm-compile me 1 (wb-sch 1)))\n"
+       "                                               (list 'fsm-compile me 2 (wb-sch 1)))\n"
+       "                              (list 'fsm-compile me 3 (wb-sch 2))))\n"
+       "         (ok-q (fx= (q-size (get (fsm-rec s1) 'pend)) 2))\n"
+       "         (s2 (fsm-tick! s1))\n"
+       "         (a1 (wb-fsm-ans))\n"
+       "         (a2 (wb-fsm-ans))\n"
+       "         (sid1 (nth 1 (nth 1 a1)))\n"
+       "         (ok-t (and (fx= (car a1) 1) (fx= (car a2) 2) (eq (car (nth 1 a1)) 'ok) (fx= (nth 1 (nth 1 a2)) sid1)\n"
+       "                    (fx= (q-size (get (fsm-rec s2) 'pend)) 1) (fx= (wb-fsm-ref s2 sid1) 2)))\n"
+       "         (s3 (fsm-tick! (fsm-on-cancel s2 (list 'fsm-compile-cancel me 3))))\n"
+       "         (ok-c (and (q-empty-p (get (fsm-rec s3) 'pend)) (fx= (car (wb-fsm-ans-ms 200)) -1)))\n"
+       "         (s4 (fsm-on-compile! s3 (list 'fsm-compile me 4 (wb-sch 1))))\n"
+       "         (a4 (wb-fsm-ans))\n"
+       "         (ok-h (and (fx= (car a4) 4) (fx= (nth 1 (nth 1 a4)) sid1) (fx= (wb-fsm-ref s4 sid1) 3)))\n"
+       "         (l1 (nth 3 (nth 1 a1)))\n"
+       "         (l2 (nth 3 (nth 1 a2)))\n"
+       "         (l4 (nth 3 (nth 1 a4)))\n"
+       "         (s5 (fsm-lease-release! (fsm-lease-release! s4 l1) l1))\n"
+       "         (c2 (fsm-lease-claim s5 l2 sid1))\n"
+       "         (c2b (fsm-lease-claim (cdr c2) l2 sid1))\n"
+       "         (ok-l (and (fx= (wb-fsm-ref s5 sid1) 2) (car c2) (not (car c2b)) (not (car (fsm-lease-claim (cdr c2) l4 (fx+ sid1 1))))))\n"
+       "         (s6 (fsm-unref! (fsm-lease-release! (cdr c2) l4) sid1))\n"
+       "         (ok-i (and (fx= (wb-fsm-ref s6 sid1) 0) (fx= (q-size (get (fsm-rec s6) 'idle)) 1)\n"
+       "                    (has (get (fsm-rec s6) 'cache) (wb-sch 1))))\n"
+       "         (s7 (fsm-on-compile! s6 (list 'fsm-compile me 5 (wb-sch 1))))\n"
+       "         (a5 (wb-fsm-ans))\n"
+       "         (ok-r (and (fx= (nth 1 (nth 1 a5)) sid1) (fx= (q-size (get (fsm-rec s7) 'idle)) 0)))\n"
+       "         (s9 (wb-fsm-cycle (fsm-lease-release! s7 (nth 3 (nth 1 a5))) me 100 120))\n"
+       "         (r9 (fsm-rec s9))\n"
+       "         (ok-e (and (fx= (q-size (get r9 'idle)) 16) (fx= (len (get r9 'cache)) 16) (fx= (len (get r9 'text)) 16)\n"
+       "                    (not (has (get r9 'cache) (wb-sch 1))) (has (get r9 'cache) (wb-sch 119))))\n"
+       "         (s10 (wb-fsm-hold s9 me 200 232))\n"
+       "         (r10 (fsm-rec s10))\n"
+       "         (s11 (fsm-tick! (fsm-on-compile! s10 (list 'fsm-compile me 9 (wb-sch 999)))))\n"
+       "         (a9 (wb-fsm-ans))\n"
+       "         (ok-x (and (fx= (len (get r10 'text)) 32) (fx= (q-size (get r10 'idle)) 0) (eq (car (nth 1 a9)) 'busy)))\n"
+       "         (_p (fsm-on-compile! (put s11 'poisoned t) (list 'fsm-compile me 11 (wb-sch 200))))\n"
+       "         (a11 (wb-fsm-ans))\n"
+       "         (ok-p (eq (car (nth 1 a11)) 'poisoned)))\n"
+       "    (c-as-destroy eng)\n"
+       "    (if (and ok-q ok-t ok-c ok-h ok-l ok-i ok-r ok-e ok-x ok-p) t\n"
+       "      (progn (print (cat \"WB_FSM_CACHE q=\" (str ok-q) \" t=\" (str ok-t) \" c=\" (str ok-c) \" h=\" (str ok-h) \" l=\" (str ok-l)\n"
+       "                         \" i=\" (str ok-i) \" r=\" (str ok-r) \" e=\" (str ok-e) \" x=\" (str ok-x) \" p=\" (str ok-p))) nil))))\n"
+       ";; Schema leases: worker-exit reclaim of UNACKNOWLEDGED leases only, FIFO expiry, and the submit claim (an expired lease is\n"
+       ";; refused 'submit-busy, a live one moves its reference into the request). Every close (reclaim, expiry, release, claim)\n"
+       ";; also drops the lease's expiry entry at once, so 'lease-q holds exactly the open leases (Sol R2 L1).\n"
+       "(def- wb-lq ((st any)) -> i64 (q-size (get (fsm-rec st) 'lease-q)))\n"
+       "(def- wb-check-fsm-leases ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (me (self))\n"
+       "         (w1 (spawn (lambda () (recv-match ((:after 3000) 0))) nil))\n"
+       "         (s2 (fsm-on-compile! (fsm-tick! (fsm-on-compile! (wb-base-state eng) (list 'fsm-compile w1 1 (wb-sch 1))))\n"
+       "                              (list 'fsm-compile w1 2 (wb-sch 1))))\n"
+       "         (r2 (fsm-rec s2))\n"
+       "         (ids (map-keys (get r2 'leases)))\n"
+       "         (sid (get (get r2 'cache) (wb-sch 1)))\n"
+       "         (s4 (fsm-owner-down! (fsm-lease-ack s2 (car ids)) w1))\n"
+       "         (ok-d (and (fx= (len ids) 2) (fx= (wb-fsm-ref s2 sid) 2) (fx= (wb-fsm-ref s4 sid) 1)\n"
+       "                    (has (get (fsm-rec s4) 'leases) (car ids)) (not (has (get (fsm-rec s4) 'leases) (car (cdr ids))))))\n"
+       "         (s5 (fsm-expire-leases! s4 (fx+ (now-ms) 1000)))\n"
+       "         (s6 (fsm-expire-leases! s5 (fx+ (now-ms) (fx+ (FSM_LEASE_MS) 1000))))\n"
+       "         (ok-x (and (has (get (fsm-rec s5) 'leases) (car ids)) (fx= (len (get (fsm-rec s6) 'leases)) 0)\n"
+       "                    (fx= (wb-fsm-ref s6 sid) 0)))\n"
+       "         (spec (map 'ids (pvec-push (pvec-empty) 1) 'plen 1 'max-tokens 1 'temp-milli 0 'top-p-milli 1000 'top-k 0 'seed 1\n"
+       "                    'ignore-eos nil 'ret-tok-ids nil 'stops nil 'fsm-sid sid 'fsm-start 0 'fsm-lease (car ids)))\n"
+       "         (s7 (handle-engine-msg! s6 (list 'submit me spec 901)))\n"
+       "         (b7 (recv-timeout 1000))\n"
+       "         (ok-s (and (not (null b7)) (eq (car (cdr b7)) 'submit-busy) (fx= (len (get s7 'rtag-map)) 0)))\n"
+       "         (s8 (fsm-on-compile! s7 (list 'fsm-compile me 3 (wb-sch 1))))\n"
+       "         (a8 (wb-fsm-ans))\n"
+       "         (spec8 (put (put spec 'fsm-lease (nth 3 (nth 1 a8))) 'fsm-sid (nth 1 (nth 1 a8))))\n"
+       "         (s9 (handle-engine-msg! s8 (list 'submit me spec8 902)))\n"
+       "         (b9 (recv-timeout 1000))\n"
+       "         (ok-c (and (not (null b9)) (eq (car (cdr b9)) 'submit-ok) (fx= (len (get (fsm-rec s9) 'leases)) 0)\n"
+       "                    (fx= (wb-fsm-ref s9 (nth 1 (nth 1 a8))) 1) (has (get s9 'waiting-fsm) (get (get s9 'rtag-map) 902))))\n"
+       "         (s10 (fsm-on-compile! s9 (list 'fsm-compile me 4 (wb-sch 1))))\n"
+       "         (a10 (wb-fsm-ans))\n"
+       "         (s11 (fsm-lease-release! s10 (nth 3 (nth 1 a10))))\n"
+       "         (ok-q (and (fx= (wb-lq s2) 2) (fx= (wb-lq s4) 1) (fx= (wb-lq s5) 1) (fx= (wb-lq s6) 0) (fx= (wb-lq s8) 1)\n"
+       "                    (fx= (wb-lq s9) 0) (fx= (wb-lq s10) 1) (fx= (wb-lq s11) 0))))\n"
+       "    (c-as-destroy eng)\n"
+       "    (if (and ok-d ok-x ok-s ok-c ok-q) t\n"
+       "      (progn (print (cat \"WB_FSM_LEASES d=\" (str ok-d) \" x=\" (str ok-x) \" s=\" (str ok-s) \" c=\" (str ok-c) \" q=\" (str ok-q))) nil))))\n"
+       ";; Launch poison classification (only tp_info.poisoned, rc <= -300, -23 / -22 / -12, -91 / -92) and the compile error classes.\n"
+       "(def- wb-check-launch-poison ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (ok (and (not (launch-rc-poisons? eng -1)) (not (launch-rc-poisons? eng -11)) (not (launch-rc-poisons? eng -13))\n"
+       "                  (not (launch-rc-poisons? eng -16)) (not (launch-rc-poisons? eng -20))\n"
+       "                  (not (launch-rc-poisons? eng -21)) (not (launch-rc-poisons? eng -24)) (not (launch-rc-poisons? eng -33))\n"
+       "                  (not (launch-rc-poisons? eng -34))\n"
+       "                  (not (launch-rc-poisons? eng -42)) (not (launch-rc-poisons? eng -299)) (not (launch-rc-poisons? eng -90))\n"
+       "                  (not (launch-rc-poisons? eng -93))\n"
+       "                  (launch-rc-poisons? eng -12) (launch-rc-poisons? eng -22) (launch-rc-poisons? eng -23)\n"
+       "                  (launch-rc-poisons? eng -300) (launch-rc-poisons? eng -301) (launch-rc-poisons? eng -500)\n"
+       "                  (launch-rc-poisons? eng -91) (launch-rc-poisons? eng -92)\n"
+       "                  (eq (fsm-err-class -1) 'invalid) (eq (fsm-err-class -4) 'invalid) (eq (fsm-err-class -5) 'invalid)\n"
+       "                  (eq (fsm-err-class -2) 'busy) (eq (fsm-err-class -3) 'busy) (eq (fsm-err-class -6) 'busy)\n"
+       "                  (eq (fsm-err-class -7) 'busy) (eq (fsm-err-class -22) 'busy)\n"
+       "                  (eq (fsm-err-class -301) 'poisoned) (eq (fsm-err-class -24) 'poisoned) (eq (fsm-err-class -25) 'poisoned))))\n"
+       "    (c-as-destroy eng)\n"
+       "    ok))\n"
+       ";; Compile pacing against decoding (Opus R2 H1): an idle engine compiles at once and records next-ms = end + duration; while\n"
+       ";; decoding (a running request or a step in flight) a queued compile waits until next-ms, then runs; idle again, it runs at\n"
+       ";; once even before next-ms.\n"
+       "(def- wb-check-fsm-pace ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (me (self))\n"
+       "         (t0 (now-ms))\n"
+       "         (s1 (fsm-tick! (fsm-on-compile! (wb-base-state eng) (list 'fsm-compile me 1 (wb-sch 1)))))\n"
+       "         (a1 (wb-fsm-ans))\n"
+       "         (nm1 (get (fsm-rec s1) 'next-ms))\n"
+       "         (t1 (now-ms))\n"
+       "         (ok-i (and (fx= (car a1) 1) (eq (car (nth 1 a1)) 'ok) (fx>= nm1 t0) (fx<= nm1 (fx+ t1 (fx- t1 t0)))))\n"
+       "         (s2 (fsm-on-compile! s1 (list 'fsm-compile me 2 (wb-sch 2))))\n"
+       "         (s2f (put s2 'fsm (put (fsm-rec s2) 'next-ms (fx+ (now-ms) 60000))))\n"
+       "         (s3 (fsm-tick! (put s2f 'run-order (list 1))))\n"
+       "         (s3b (fsm-tick! (put s2f 'snaps (map 0 (map 'step 1)))))\n"
+       "         (ok-w (and (fx= (q-size (get (fsm-rec s3) 'pend)) 1) (fx= (q-size (get (fsm-rec s3b) 'pend)) 1)\n"
+       "                    (fx= (car (wb-fsm-ans-ms 100)) -1)))\n"
+       "         (s4 (fsm-tick! (put s3 'run-order nil)))\n"
+       "         (a4 (wb-fsm-ans))\n"
+       "         (ok-r (and (fx= (car a4) 2) (eq (car (nth 1 a4)) 'ok) (q-empty-p (get (fsm-rec s4) 'pend))))\n"
+       "         (s5 (fsm-on-compile! s4 (list 'fsm-compile me 3 (wb-sch 3))))\n"
+       "         (s6 (fsm-tick! (put (put s5 'fsm (put (fsm-rec s5) 'next-ms (fx- (now-ms) 1))) 'run-order (list 1))))\n"
+       "         (a6 (wb-fsm-ans))\n"
+       "         (ok-d (and (fx= (car a6) 3) (eq (car (nth 1 a6)) 'ok) (q-empty-p (get (fsm-rec s6) 'pend)))))\n"
+       "    (c-as-destroy eng)\n"
+       "    (if (and ok-i ok-w ok-r ok-d) t\n"
+       "      (progn (print (cat \"WB_FSM_PACE i=\" (str ok-i) \" w=\" (str ok-w) \" r=\" (str ok-r) \" d=\" (str ok-d))) nil))))\n"
+       ";; Compile RPC with the worker-local FIFO (Sol R2 M1): messages that arrive before the answer are appended to dq behind the\n"
+       ";; ones it already held, in arrival order, and nothing is re-sent to the mailbox; on a timeout the engine is told to cancel,\n"
+       ";; 'fsm-tmo is returned and the held message stays in dq.\n"
+       "(def- wb-check-rpc-defer () -> bool (!io !actors)\n"
+       "  (let* ((me (self))\n"
+       "         (fe (spawn (lambda ()\n"
+       "                      (recv-match\n"
+       "                        ((list 'fsm-compile r t0 _s)\n"
+       "                         (send r (list 'job 1)) (send r (list 'job 2)) (send r (list 'fsm-compiled t0 (list 'ok 3 4 5))) 0)\n"
+       "                        ((:after 2000) 0)))\n"
+       "                    nil))\n"
+       "         (r1 (fsm-compile-rpc fe \"{}\" (fsm-rpc-tag 2 1) (dq-push (cons nil nil) (list 'job 0))))\n"
+       "         (n1 (dq-next (cdr r1)))\n"
+       "         (n2 (dq-next (cdr n1)))\n"
+       "         (n3 (dq-next (cdr n2)))\n"
+       "         (m0 (recv-timeout 100))\n"
+       "         (ce (spawn (lambda () (recv-match ((list 'fsm-compile-cancel _r t0) (send me (list 'cancelled t0)) 0) ((:after 2000) 0)))\n"
+       "                    nil))\n"
+       "         (_j (send me (list 'job 9)))\n"
+       "         (rt (fsm-rpc-await ce 77 (fx+ (now-ms) 150) (cons nil nil)))\n"
+       "         (c (recv-timeout 1000))\n"
+       "         (n9 (dq-next (cdr rt))))\n"
+       "    (and (equal (car r1) (list 'ok 3 4 5)) (equal (car n1) (list 'job 0)) (equal (car n2) (list 'job 1))\n"
+       "         (equal (car n3) (list 'job 2)) (null (car (cdr n3))) (null (cdr (cdr n3))) (null m0)\n"
+       "         (eq (car (car rt)) 'fsm-tmo) (not (null c)) (equal (cdr c) (list 'cancelled 77)) (equal (car n9) (list 'job 9))\n"
+       "         (fx= (fsm-rpc-tag 2 1) (fx+ (TOK_WORKERS_MAX) 2)) (fx!= (fsm-rpc-tag 2 1) (fsm-rpc-tag 3 1))\n"
+       "         (fx!= (fsm-rpc-tag 2 1) (fsm-rpc-tag 2 2)))))\n"
+       ";; Fake engine of wb-check-worker-order: reports each compile RPC tag of the worker to me; for the first RPC it queues\n"
+       ";; [expired job 11, the compile answer, expired job 12] on the worker, later ones are just answered (schema 4, lease 78).\n"
+       ";; Lease acknowledgements are forwarded to me.\n"
+       "(def- wb-order-eng ((me pid) (k i64)) -> i64 !actors\n"
+       "  (let ((m (recv-timeout 5000)))\n"
+       "    (cond\n"
+       "      ((null m) 0)\n"
+       "      ((and (pairp (cdr m)) (eq (car (cdr m)) 'fsm-compile))\n"
+       "       (let ((r (nth 1 (cdr m))) (t0 (nth 2 (cdr m))))\n"
+       "         (send me (list 'rpc-tag t0))\n"
+       "         (if (fx= k 0)\n"
+       "           (progn (send r (list 'tok-s me 101 11 \"{}\" nil 0))\n"
+       "                  (send r (list 'fsm-compiled t0 (list 'ok 3 0 77)))\n"
+       "                  (send r (list 'tok-s me 102 12 \"{}\" nil 0)))\n"
+       "           (send r (list 'fsm-compiled t0 (list 'ok 4 0 78))))\n"
+       "         (wb-order-eng me (fx+ k 1))))\n"
+       "      ((and (pairp (cdr m)) (eq (car (cdr m)) 'fsm-lease-ack)) (progn (send me (list 'acked (nth 1 (cdr m)))) (wb-order-eng me k)))\n"
+       "      (t (wb-order-eng me k)))))\n"
+       ";; The next n messages of the calling actor (5 s each, arrival order).\n"
+       "(def- wb-collect ((n i64) (acc (list any))) -> (list any) !actors\n"
+       "  (if (fx<= n 0) (reverse acc)\n"
+       "    (let ((m (recv-timeout 5000))) (if (null m) (reverse acc) (wb-collect (fx- n 1) (cons (cdr m) acc))))))\n"
+       ";; Payloads of the messages ms tagged k, in order.\n"
+       "(def- wb-pick ((ms (list any)) (k sym)) -> (list any)\n"
+       "  (cond ((null ms) nil)\n"
+       "        ((and (pairp (car ms)) (eq (car (car ms)) k)) (cons (cdr (car ms)) (wb-pick (cdr ms) k)))\n"
+       "        (t (wb-pick (cdr ms) k))))\n"
+       ";; Real tokenizer worker order (Sol R2 M1, production `--acr -O2 --out-obj` build): while the compile RPC of job 10 waits,\n"
+       ";; [job 11, the compile answer, job 12] are queued on the worker; it must finish 10, then the deferred 11, then 12 (11 is never\n"
+       ";; re-queued behind 12) and answer job 10 with the schema lease; its RPCs are tagged (fsm-rpc-tag 3 1), then (fsm-rpc-tag 3 2).\n"
+       "(def- wb-check-worker-order ((mdir str)) -> bool (!io !fs-ro !ffi !actors)\n"
+       "  (let* ((me (self))\n"
+       "         (tok (cdr (l3t/l3tok-load-hf (cat mdir \"/tokenizer.json\"))))\n"
+       "         (fe (spawn (lambda () (wb-order-eng me 0)) nil))\n"
+       "         (w (spawn (lambda () (tok-worker-loop me 3 fe tok 1 4096 \"m\")) nil))\n"
+       "         (body (cat \"{\\\"prompt\\\":\\\"hi\\\",\\\"max_tokens\\\":2,\\\"response_format\\\":{\\\"type\\\":\\\"json_schema\\\",\\\"json_schema\\\":{\\\"name\\\":\\\"s\\\",\"\n"
+       "                    \"\\\"schema\\\":{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"k1\\\":{\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"k1\\\"]}}}}\"))\n"
+       "         (_s (send w (list 'tok-s me 100 10 body nil (fx+ (now-ms) 60000))))\n"
+       "         (ms (wb-collect 6 nil))\n"
+       "         (tags (wb-pick ms 'rpc-tag))\n"
+       "         (done (wb-pick ms 'tok-done))\n"
+       "         (res (wb-pick ms 'tok-res))\n"
+       "         (acks (wb-pick ms 'acked))\n"
+       "         (vr (if (null res) nil (nth 1 (car res))))\n"
+       "         (_s2 (send w (list 'tok-s me 103 13 body nil (fx+ (now-ms) 60000))))\n"
+       "         (ms2 (wb-collect 4 nil))\n"
+       "         (ok2 (and (equal (wb-pick ms2 'rpc-tag) (list (list (fsm-rpc-tag 3 2)))) (equal (wb-pick ms2 'tok-done) (list (list 13)))\n"
+       "                   (equal (wb-pick ms2 'acked) (list (list 78))) (fx= (len (wb-pick ms2 'tok-res)) 1)))\n"
+       "         (ok (and ok2 (equal tags (list (list (fsm-rpc-tag 3 1)))) (equal done (list (list 10) (list 11) (list 12)))\n"
+       "                  (equal acks (list (list 77))) (fx= (len res) 1) (fx= (car (car res)) 100)\n"
+       "                  (pairp vr) (eq (car vr) 'ok) (fx= (get (cdr vr) 'fsm-sid) 3) (fx= (get (cdr vr) 'fsm-start) 0)\n"
+       "                  (fx= (get (cdr vr) 'fsm-lease) 77) (not (has (cdr vr) 'fsm-schema)))))\n"
+       "    (if ok t (progn (print (cat \"WB_WORKER_ORDER \" (str ms) \" \" (str ms2))) nil))))\n"))
+
 ;; Replaces the first occurrence of needle in hay with repl.
 (def- replace-first ((hay str) (needle str) (repl str)) -> str
   (let ((p (s/index-of hay needle)))
@@ -962,8 +1242,10 @@
       hay
       (cat (sub hay 0 p) repl (sub hay (fx+ p (len needle)) (len hay))))))
 
-;; Compiles and runs the whitebox scheduler probes against verbatim alien_serve.aln + real alien_serve_cuda.cu.
-(def- run-whitebox-probes ((wdir str) (mdir str) (eng-o str) (rt-o str) (fsm-o str)) -> bool (!io !fs !exec)
+;; Compiles and runs the whitebox scheduler probes against verbatim alien_serve.aln + the production libalien_serve_cuda.a
+;; (link-tail = interposer object, archive, --wrap flags and the mock libcuda.so.1), built exactly like the production
+;; server object (`--acr -O2 --out-obj`).
+(def- run-whitebox-probes ((wdir str) (mdir str) (link-tail str)) -> bool (!io !fs !exec)
   (let* ((orig (read-file "ext/ml/serve/alien_serve.aln"))
          (s1 (replace-first orig "(def main ()" "(def _orig_main ()"))
          (s2 (replace-first s1 "(http/acr-http-start " "(wb-spy-http-start "))
@@ -973,9 +1255,9 @@
          (pobj (cat wdir "/wb_probe.o"))
          (pbin (cat wdir "/wb_probe")))
     (write-file psrc (cat renamed (whitebox-probe-tail-a) (whitebox-probe-tail-b) (whitebox-probe-tail-c)
-                          (whitebox-probe-tail-d) (whitebox-probe-tail-e)))
-    (let ((brc (sh-rc (cat "./build/alien --acr --lib-dir lib --file " psrc " -O1 --out-obj " pobj
-                           " && clang++ -O2 " pobj " " eng-o " " rt-o " " fsm-o " -lstdc++ -lm -lpthread -o " pbin))))
+                          (whitebox-probe-tail-d) (whitebox-probe-tail-f) (whitebox-probe-tail-e)))
+    (let ((brc (sh-rc (cat "./build/alien --acr --lib-dir lib --file " psrc " -O2 --out-obj " pobj
+                           " && cc -O2 " pobj " " link-tail " -o " pbin))))
       (if (not (fx= brc 0))
         (progn (print "[FAIL] failed to compile whitebox probe") nil)
         (let* ((ok-sf (fx= (sh-rc (cat "timeout 10 env MOCK_FAIL_LAUNCH_AT=1 " pbin " sweep-fence " mdir)) 0))
@@ -994,10 +1276,16 @@
                (ok-rr (fx= (sh-rc (cat "timeout 10 " pbin " fsm-real-release " mdir)) 0))
                (ok-rc (fx= (sh-rc (cat "timeout 10 " pbin " running-rtag-cleanup " mdir)) 0))
                (ok-bp (fx= (sh-rc (cat "timeout 10 " pbin " broker-pq-and-ack " mdir)) 0))
-               (def-out (sh-out (cat "timeout 10 env MOCK_CUDA_TOTAL=1073741824 " pbin " --wb-mode defaults --model " mdir)))
+               (ok-fc (fx= (sh-rc (cat "timeout 30 " pbin " fsm-cache " mdir)) 0))
+               (ok-fl (fx= (sh-rc (cat "timeout 10 " pbin " fsm-leases " mdir)) 0))
+               (ok-lp (fx= (sh-rc (cat "timeout 10 " pbin " launch-poison " mdir)) 0))
+               (ok-rd (fx= (sh-rc (cat "timeout 10 " pbin " rpc-defer " mdir)) 0))
+               (ok-wo (fx= (sh-rc (cat "timeout 30 " pbin " worker-order " mdir)) 0))
+               (ok-pc (fx= (sh-rc (cat "timeout 30 " pbin " fsm-pace " mdir)) 0))
+               (def-out (sh-out (cat "timeout 10 env AS_MOCK_MEM_TOTAL=1073741824 " pbin " --wb-mode defaults --model " mdir)))
                (ok-def (and (fx>= (s/index-of def-out "WB_BIND_PORT=8000") 0)
                             (fx>= (s/index-of def-out "WB_DEFAULTS max_seqs=256 free_slots=256 budget=4096 max_ctx=8192") 0)))
-               (ba-out (sh-out (cat "timeout 10 env MOCK_CUDA_TOTAL=1073741824 " pbin " --wb-mode defaults --model " mdir " --bind-all")))
+               (ba-out (sh-out (cat "timeout 10 env AS_MOCK_MEM_TOTAL=1073741824 " pbin " --wb-mode defaults --model " mdir " --bind-all")))
                (ok-ba (fx>= (s/index-of ba-out "WB_BIND_PORT=-8000") 0)))
           (if (not ok-sf) (print "[FAIL] whitebox completed-step sweep fence failed") nil)
           (if (not ok-df) (print "[FAIL] whitebox decode flush-failure state preservation failed") nil)
@@ -1015,10 +1303,16 @@
           (if (not ok-rr) (print "[FAIL] whitebox real FSM compile/release 64+1 lifecycle failed") nil)
           (if (not ok-rc) (print "[FAIL] whitebox running-request rtag-map/rid-rtag cleanup failed") nil)
           (if (not ok-bp) (print "[FAIL] whitebox broker pend-q ('down/'tok-cancel-wait) & delayed ack drain failed") nil)
+          (if (not ok-fc) (print "[FAIL] whitebox schema cache / one-compile-per-tick / eviction / slot exhaustion failed") nil)
+          (if (not ok-fl) (print "[FAIL] whitebox schema lease owner-exit / expiry / submit claim failed") nil)
+          (if (not ok-lp) (print "[FAIL] whitebox launch poison classification / compile error classes failed") nil)
+          (if (not ok-rd) (print "[FAIL] whitebox compile RPC worker-local FIFO / timeout cancel / tags failed") nil)
+          (if (not ok-wo) (print "[FAIL] whitebox tokenizer worker deferred-message order (job 1 before job 2) failed") nil)
+          (if (not ok-pc) (print "[FAIL] whitebox compile pacing against decoding failed") nil)
           (if (not ok-def) (print (cat "[FAIL] whitebox main defaults (port=8000, max_seqs=256) failed:\n" def-out)) nil)
           (if (not ok-ba) (print (cat "[FAIL] whitebox --bind-all negative port failed:\n" ba-out)) nil)
           (and ok-sf ok-df ok-pf ok-as ok-rt ok-fs ok-oc ok-db ok-ff ok-fu ok-rp
-               ok-hf ok-lf ok-rr ok-rc ok-bp ok-def ok-ba))))))
+               ok-hf ok-lf ok-rr ok-rc ok-bp ok-fc ok-fl ok-lp ok-rd ok-wo ok-pc ok-def ok-ba))))))
 
 ;; Runs the primary HTTP + 24-way cascade-mode-2 batch + metrics + idle-CPU E2E session.
 (def- run-main-server-suite ((bin str) (mdir str) (pidf str) (logf str)) -> bool (!io !fs-ro !exec !actors)
@@ -1061,29 +1355,375 @@
       (stop-pidfile (car pids))
       (stop-pidfiles (cdr pids)))))
 
-;; Stops all pidfiles in a list and removes the temporary scratch directory.
+;; Stops all pidfiles in a list and removes the temporary scratch directory (kept and printed for debugging when
+;; ALIEN_SERVE_E2E_KEEP=1).
 (def- cleanup-e2e ((wdir str) (pids (list str))) -> i64 (!io !exec)
   (stop-pidfiles pids)
-  (sh-rc (cat "rm -rf " wdir)))
+  (if (equal (sh/getenv-or "ALIEN_SERVE_E2E_KEEP" "") "1")
+    (progn (print (cat "[alien_serve_e2e_test] kept scratch dir " wdir)) 0)
+    (sh-rc (cat "rm -rf " wdir))))
 
-;; Entry point: compiles alien_serve.aln with real alien_serve_cuda.cu + CPU cudart mock and runs all E2E & whitebox checks.
+;; C11 interposer linked into the E2E server with -Wl,--wrap=as_ffi_{create,destroy,add_block_delta,launch,wait} (public ABI
+;; only: as_engine_get_desc_buf / as_engine_get_result_buf). Environment knobs: MOCK_LOG_FILE (append one line per event),
+;; MOCK_FAIL_LAUNCH_AT / MOCK_FAIL_BDELTA_AT (fail the Nth launch with -20, a non-poisoning validation reject, / block delta
+;; with -1 before the engine sees it),
+;; MOCK_LAUNCH_DELAY_US (sleep after every accepted launch). After a successful real launch it enforces per-sequence position
+;; continuity (BADPOS -> -91) and logits-row attribution (BADLOGIT -> -92; the in-flight step is drained first), and after every
+;; successful wait it pins each sampled token to 32 ('A' in the synthetic tokenizer) so HTTP outputs are deterministic.
+(def- e2e-interposer-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n"
+    "#include <pthread.h>\n#include <unistd.h>\n#include \"alien_serve_cuda.h\"\n"
+    "int64_t __real_as_ffi_create(const char*,int64_t,int64_t,int64_t); void __real_as_ffi_destroy(int64_t);\n"
+    "int64_t __real_as_ffi_add_block_delta(int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+    "int64_t __real_as_ffi_launch(int64_t,int64_t); int64_t __real_as_ffi_wait(int64_t,int64_t);\n"
+    "typedef struct { int64_t h, launches, bdeltas, fail_launch_at, fail_bdelta_at, delay_us; int32_t nlog[2];\n"
+    "  uint8_t has_pos[AS_MAX_BATCH]; int32_t next_pos[AS_MAX_BATCH]; } E2eEng;\n"
+    "#define E2E_MAX 64\nstatic E2eEng g_eng[E2E_MAX]; static pthread_mutex_t g_mu=PTHREAD_MUTEX_INITIALIZER;\n"
+    "static int64_t env_i64(const char *n,int64_t fb){const char *s=getenv(n);if(!s||!s[0])return fb;char *e=NULL;long long v=strtoll(s,&e,10);return(e&&!*e)?(int64_t)v:fb;}\n"
+    "static void e2e_log(const char *line){const char *p=getenv(\"MOCK_LOG_FILE\");if(!p||!p[0])return;FILE *f=fopen(p,\"a\");if(!f)return;fprintf(f,\"%s\\n\",line);fclose(f);}\n"
+    "static E2eEng *find_eng(int64_t h){for(int i=0;i<E2E_MAX;++i)if(g_eng[i].h==h)return &g_eng[i];return NULL;}\n"
+    "int64_t __wrap_as_ffi_create(const char *d,int64_t u,int64_t mkb,int64_t eg){\n"
+    "  int64_t h=__real_as_ffi_create(d,u,mkb,eg); if(!h) return h; char b[128];\n"
+    "  snprintf(b,sizeof b,\"CREATE util_milli=%lld max_kv=%lld graphs=%lld\",(long long)u,(long long)mkb,(long long)eg); e2e_log(b);\n"
+    "  pthread_mutex_lock(&g_mu); E2eEng *e=find_eng(0);\n"
+    "  if(e){memset(e,0,sizeof *e);e->h=h;e->fail_launch_at=env_i64(\"MOCK_FAIL_LAUNCH_AT\",0);e->fail_bdelta_at=env_i64(\"MOCK_FAIL_BDELTA_AT\",0);e->delay_us=env_i64(\"MOCK_LAUNCH_DELAY_US\",0);}\n"
+    "  pthread_mutex_unlock(&g_mu); return h;\n}\n"
+    "void __wrap_as_ffi_destroy(int64_t h){pthread_mutex_lock(&g_mu);E2eEng *e=h?find_eng(h):NULL;if(e)memset(e,0,sizeof *e);pthread_mutex_unlock(&g_mu);__real_as_ffi_destroy(h);}\n"
+    "int64_t __wrap_as_ffi_add_block_delta(int64_t h,int64_t sl,int64_t ss,int64_t lb,int64_t pb){\n"
+    "  pthread_mutex_lock(&g_mu); E2eEng *e=h?find_eng(h):NULL; int fail=0;\n"
+    "  if(e){e->bdeltas++; fail=(e->fail_bdelta_at>0&&e->bdeltas==e->fail_bdelta_at);} pthread_mutex_unlock(&g_mu);\n"
+    "  return fail?-1:__real_as_ffi_add_block_delta(h,sl,ss,lb,pb);\n}\n"
+    (e2e-interposer-check-src)
+    "int64_t __wrap_as_ffi_launch(int64_t h,int64_t slot){\n"
+    "  int64_t delay=0; pthread_mutex_lock(&g_mu); E2eEng *e=h?find_eng(h):NULL;\n"
+    "  if(e){e->launches++; if(e->fail_launch_at>0&&e->launches==e->fail_launch_at){pthread_mutex_unlock(&g_mu);e2e_log(\"LAUNCH_INJECT_FAIL\");return -20;} delay=e->delay_us;}\n"
+    "  pthread_mutex_unlock(&g_mu);\n"
+    "  int64_t rc=__real_as_ffi_launch(h,slot); char b[128];\n"
+    "  if(rc==-16){e2e_log(\"SLOT_BAD_LAUNCH\");return rc;}\n"
+    "  if(rc!=0){snprintf(b,sizeof b,\"LAUNCH_REJECT rc=%lld\",(long long)rc);e2e_log(b);return rc;}\n"
+    "  const AsStepDesc *d=as_engine_get_desc_buf((AsEngine*)(uintptr_t)h,(int32_t)slot);\n"
+    "  pthread_mutex_lock(&g_mu); e=find_eng(h); int bad=(e&&d)?e2e_check_step(e,d,(int)(slot&1)):0; pthread_mutex_unlock(&g_mu);\n"
+    "  if(bad){(void)__real_as_ffi_wait(h,slot);return bad;}\n"
+    "  if(delay>0)usleep((useconds_t)delay);\n  return 0;\n}\n"
+    "int64_t __wrap_as_ffi_wait(int64_t h,int64_t slot){\n"
+    "  int64_t rc=__real_as_ffi_wait(h,slot); if(rc!=0||slot<0||slot>1) return rc;\n"
+    "  AsStepResult *r=as_engine_get_result_buf((AsEngine*)(uintptr_t)h,(int32_t)slot);\n"
+    "  pthread_mutex_lock(&g_mu); E2eEng *e=find_eng(h); int n=e?e->nlog[slot]:0; pthread_mutex_unlock(&g_mu);\n"
+    "  for(int i=0;r&&i<n&&i<AS_MAX_BATCH;++i) r->sampled_tokens[i]=32;\n  return rc;\n}\n"))
+
+;; BADPOS / BADLOGIT invariant checks plus the STEP / MULTI_DECODE / CASCADE_MODE2 / MIXED_STEP / CHUNKED_PREFILL / PREV_OUT /
+;; LOGITS event lines of the interposer (C, called under its mutex for a step the engine accepted); returns 0 or -91 / -92.
+(def- e2e-interposer-check-src () -> str
+  (cat
+    "static int e2e_check_step(E2eEng *st,const AsStepDesc *h,int slot){\n"
+    "  char b[256];\n"
+    "  for(int i=0;i<h->num_decode_rows;++i){int32_t ss=h->decode_seq_slot[i],pos=h->token_pos[i];\n"
+    "    if(!st->has_pos[ss]||pos!=st->next_pos[ss]){snprintf(b,sizeof b,\"BADPOS seq=%d got=%d want=%d has=%d\",ss,pos,st->next_pos[ss],(int)st->has_pos[ss]);e2e_log(b);return -91;}}\n"
+    "  static uint8_t seen[AS_MAX_TOKENS]; memset(seen,0,(size_t)h->num_tokens);\n"
+    "  for(int lr=0;lr<h->num_logits_rows;++lr){int32_t t=h->logits_tok_idx[lr],ap=h->sample_abs_pos[lr];\n"
+    "    if(seen[t]){snprintf(b,sizeof b,\"BADLOGIT dup_tok=%d\",t);e2e_log(b);return -92;} seen[t]=1;\n"
+    "    if(t<h->num_decode_rows){if(ap!=h->token_pos[t]){snprintf(b,sizeof b,\"BADLOGIT dec_pos tidx=%d apos=%d tok_pos=%d\",t,ap,h->token_pos[t]);e2e_log(b);return -92;}}\n"
+    "    else{int ok=0;for(int p=0;p<h->num_prefill_seqs;++p)if(t==h->prefill_tok_off[p]+h->prefill_tok_len[p]-1&&ap==h->prefill_kv_len[p]-1){ok=1;break;}\n"
+    "      if(!ok){snprintf(b,sizeof b,\"BADLOGIT pref_tok=%d apos=%d\",t,ap);e2e_log(b);return -92;}}}\n"
+    "  for(int i=0;i<h->num_decode_rows;++i){st->has_pos[h->decode_seq_slot[i]]=1;st->next_pos[h->decode_seq_slot[i]]=h->decode_kv_len[i];}\n"
+    "  int chunked=0; for(int p=0;p<h->num_prefill_seqs;++p){int32_t ss=h->prefill_seq_slot[p];if(h->prefill_kv_len[p]>h->prefill_tok_len[p])chunked=1;st->has_pos[ss]=1;st->next_pos[ss]=h->prefill_kv_len[p];}\n"
+    "  st->nlog[slot]=h->num_logits_rows;\n"
+    "  snprintf(b,sizeof b,\"STEP tokens=%d dec=%d pref=%d logits=%d pure=%d\",h->num_tokens,h->num_decode_rows,h->num_prefill_seqs,h->num_logits_rows,h->is_pure_decode); e2e_log(b);\n"
+    "  if(h->num_decode_rows>=2){snprintf(b,sizeof b,\"MULTI_DECODE rows=%d\",h->num_decode_rows);e2e_log(b);}\n"
+    "  if(h->is_pure_decode==2&&h->num_decode_rows>=16){snprintf(b,sizeof b,\"CASCADE_MODE2 rows=%d\",h->num_decode_rows);e2e_log(b);}\n"
+    "  if(h->num_decode_rows>0&&h->num_prefill_seqs>0)e2e_log(\"MIXED_STEP\");\n"
+    "  if(chunked)e2e_log(\"CHUNKED_PREFILL\");\n"
+    "  for(int i=0;i<h->num_tokens;++i)if(h->token_prev_out[i]>=0){e2e_log(\"PREV_OUT\");break;}\n"
+    "  for(int lr=0;lr<h->num_logits_rows;++lr){\n"
+    "    snprintf(b,sizeof b,\"LOGITS temp_milli=%lld top_p_milli=%lld top_k=%d abs_pos=%d\",(long long)llround((double)h->sample_temp[lr]*1000.0),\n"
+    "             (long long)llround((double)h->sample_top_p[lr]*1000.0),h->sample_top_k[lr],h->sample_abs_pos[lr]); e2e_log(b);}\n"
+    "  return 0;\n}\n"))
+
+;; Builds the production libraries + server through ext/ml/serve/Makefile, the mock libcuda.so.1, the interposer and the
+;; interposed E2E server binary; returns "" on success or a failure description.
+(def- build-e2e! ((wdir str) (bin str) (link-tail str)) -> str (!io !fs !exec)
+  (let* ((ldir (cat wdir "/lib"))
+         (mock-c (cat wdir "/libcuda_mock.c"))
+         (icpt-c (cat wdir "/e2e_icpt.c")))
+    (write-file mock-c (mlc/mock-libcuda-src))
+    (write-file icpt-c (e2e-interposer-src))
+    (if (not (fx= (sh-rc (cat "make -C ext/ml/serve BUILD_DIR=" ldir " CUDA_LIBS= lib > " wdir "/make_lib.log 2>&1"
+                              " && cc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-soname,libcuda.so.1 " mock-c " -lm -lpthread -ldl -o " wdir "/libcuda.so.1"
+                              " && ln -sf libcuda.so.1 " wdir "/libcuda.so"
+                              " && make -C ext/ml/serve BUILD_DIR=" ldir " CUDA_STUBS=" wdir " server > " wdir "/make_server.log 2>&1"
+                              " && cc -std=c11 -O2 -Wall -Wextra -Werror -Iext/ml/serve -c " icpt-c " -o " wdir "/e2e_icpt.o"
+                              " && cc -O2 " ldir "/alien_serve.o " link-tail " -o " bin)) 0))
+      (cat "failed to build the Pure-Alien libraries / server / interposed E2E binary (see " wdir "/make_*.log)")
+      (let ((nd (sh-out (cat "readelf -d " ldir "/alien-serve-stripped"))))
+        (cond
+          ((fx< (s/index-of nd "[libcuda.so.1]") 0) "production alien-serve must need libcuda.so.1")
+          ((or (fx>= (s/index-of nd "libcudart") 0) (fx>= (s/index-of nd "libcublas") 0) (fx>= (s/index-of nd "libstdc++") 0))
+           (cat "production alien-serve must not need libcudart / libcublas / libstdc++:\n" nd))
+          ((not (fx= (sh-rc (cat "LD_LIBRARY_PATH=" wdir " timeout 10 " ldir "/alien-serve-stripped --selftest-broker >/dev/null 2>&1")) 0))
+           "production alien-serve --selftest-broker failed")
+          (t ""))))))
+
+;; A json_schema response_format request body whose schema has the distinct required string property k<i>.
+(def- rf-schema-body ((i i64)) -> str
+  (cat "{\"prompt\":\"hi\",\"max_tokens\":2,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\","
+       "\"schema\":{\"type\":\"object\",\"properties\":{\"k" (str i) "\":{\"type\":\"string\"}},\"required\":[\"k" (str i) "\"]}}}}"))
+
+;; Spawns n concurrent response_format requests (schema k<base + i>, or k<base> for all of them when same is true); each
+;; sends (cons i ok) to me.
+(def- spawn-rf-batch ((port i64) (base i64) (same bool) (n i64) (me (pid (pair i64 bool))) (i i64)) -> i64 (!io !actors)
+  (if (fx>= i n)
+    0
+    (progn
+      (spawn (lambda ()
+               (send me (cons i (check-post port "/v1/completions" (rf-schema-body (if same base (fx+ base i)))
+                                            200 "\"text\"" (cat "response_format " (str (fx+ base i)))))))
+             nil)
+      (spawn-rf-batch port base same n me (fx+ i 1)))))
+
+;; Sends the response_format requests k<i> for i in [i, end) one at a time; t iff every one answers HTTP 200.
+(def- rf-sequential ((port i64) (i i64) (end i64)) -> bool !io
+  (or (fx>= i end)
+      (and (check-post port "/v1/completions" (rf-schema-body i) 200 "\"text\"" (cat "sequential response_format " (str i)))
+           (rf-sequential port (fx+ i 1) end))))
+
+;; Live structured-output checks against the PRODUCTION binary: 8 concurrent distinct schemas (more than the 2 response_format
+;; tokenizer workers, so jobs queue behind every compile RPC; the recv-match stash of `--acr --out-obj` programs used to lose
+;; them, timing 5 or 6 of 8 out with HTTP 503), 8 concurrent identical schemas (schema cache + coalesced compile),
+;; json_object, an unsupported schema (HTTP 400) and 40 sequential distinct schemas (more than the 32 library schema slots,
+;; so idle cached schemas are evicted and their slots recycled), then KV conservation.
+(def- check-rf-production ((port i64)) -> bool (!io !actors)
+  (let* ((_ (spawn-rf-batch port 0 nil 8 (self) 0))
+         (ok-distinct (collect-batch 8 t))
+         (_ (if ok-distinct (spawn-rf-batch port 500 t 8 (self) 0) 0))
+         (ok-same (if ok-distinct (collect-batch 8 t) nil)))
+    (and ok-distinct ok-same
+         (check-post port "/v1/completions" "{\"prompt\":\"hi\",\"max_tokens\":2,\"response_format\":{\"type\":\"json_object\"}}"
+                     200 "\"text\"" "response_format json_object")
+         (check-post port "/v1/completions"
+                     (cat "{\"prompt\":\"hi\",\"max_tokens\":2,\"response_format\":{\"type\":\"json_schema\","
+                          "\"json_schema\":{\"schema\":{\"type\":\"foo\"}}}}")
+                     400 "invalid, unsupported, or oversized response_format schema" "unsupported schema returns 400")
+         (rf-sequential port 100 140)
+         (check-metrics-conserved port 128))))
+
+;; HTTP smoke against the PRODUCTION alien-serve binary from `make server` (no interposer): health, one completion and the
+;; live structured-output checks of check-rf-production.
+(def- check-production-smoke ((wdir str) (mdir str) (pidf str)) -> bool (!io !exec !actors)
+  (let* ((port (pick-free-port))
+         (_ (start-server (cat "LD_LIBRARY_PATH=" wdir) (cat wdir "/lib/alien-serve-stripped")
+                          (cat "--model " mdir " --port " (str port) " --max-kv-blocks 128") pidf))
+         (up (wait-ready port pidf 30))
+         (ok (if up
+               (and (check-post port "/v1/completions" "{\"prompt\":\"hello\",\"max_tokens\":2}" 200 "\"text\"" "production binary completion")
+                    (check-rf-production port)
+                    ;; A second server on the SAME port fails to bind AFTER creating its engine and status cell: it must
+                    ;; free both and exit 1 cleanly (never crash or hang).
+                    (cli-expect-rc (cat "env LD_LIBRARY_PATH=" wdir " " wdir "/lib/alien-serve-stripped")
+                                   (cat "--model " mdir " --port " (str port) " --max-kv-blocks 128") 1)
+                    (cli-expect-out (cat "env LD_LIBRARY_PATH=" wdir " " wdir "/lib/alien-serve-stripped")
+                                    (cat "--model " mdir " --port " (str port) " --max-kv-blocks 128")
+                                    (cat "Failed to bind port " (str port))))
+               nil))
+         (_ (stop-pidfile pidf)))
+    (if (not up) (print "[FAIL] production alien-serve (make server) did not become healthy") nil)
+    (and up ok)))
+
+;; JSON key of GPT-2 byte-level symbol cp (a \uXXXX escape, valid for every code point below 0x10000).
+(def- u-esc ((cp i64)) -> str
+  (let ((h "0123456789abcdef"))
+    (cat "\\u" (sub h (fxand (fxshr cp 12) 15) (fx+ (fxand (fxshr cp 12) 15) 1)) (sub h (fxand (fxshr cp 8) 15) (fx+ (fxand (fxshr cp 8) 15) 1))
+         (sub h (fxand (fxshr cp 4) 15) (fx+ (fxand (fxshr cp 4) 15) 1)) (sub h (fxand cp 15) (fx+ (fxand cp 15) 1)))))
+
+;; True iff byte b maps to itself in GPT-2's bytes_to_unicode (printable Latin-1 except space and the soft hyphen).
+(def- gpt2-printable? ((b i64)) -> bool
+  (or (and (fx>= b 33) (fx<= b 126)) (and (fx>= b 161) (fx<= b 172)) (and (fx>= b 174) (fx<= b 255))))
+
+;; The 256 GPT-2 byte-level vocabulary entries (ids 0..255: the printable bytes in order, then the remapped 256 + n ones).
+(def- gpt2-byte-entries ((b i64) (pass i64) (id i64) (extra i64) (acc (list str))) -> (pair (list str) i64)
+  (cond
+    ((and (fx>= b 256) (fx= pass 0)) (gpt2-byte-entries 0 1 id extra acc))
+    ((fx>= b 256) (cons acc id))
+    ((and (fx= pass 0) (gpt2-printable? b))
+     (gpt2-byte-entries (fx+ b 1) pass (fx+ id 1) extra (cons (cat "\"" (u-esc b) "\":" (str id)) acc)))
+    ((and (fx= pass 1) (not (gpt2-printable? b)))
+     (gpt2-byte-entries (fx+ b 1) pass (fx+ id 1) (fx+ extra 1) (cons (cat "\"" (u-esc (fx+ 256 extra)) "\":" (str id)) acc)))
+    (t (gpt2-byte-entries (fx+ b 1) pass id extra acc))))
+
+;; Letter k (0..52) of the synthetic words: a-z, A-Z, or the GPT-2 space marker U+0120.
+(def- word-letter ((k i64)) -> str
+  (cond ((fx< k 26) (bytes-byte (fx+ 97 k))) ((fx< k 52) (bytes-byte (fx+ 39 k))) (t "\\u0120")))
+
+;; A pseudo-random word of 2..9 letters from LCG state x; returns (word . x').
+(def- lcg-word ((x i64) (n i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= n 0)
+    (cons (bytes-concat acc) x)
+    (let ((x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (lcg-word x1 (fx- n 1) (cons (word-letter (fxmod (fxshr x1 8) 53)) acc)))))
+
+;; Distinct pseudo-random word entries for ids id..127999 (deterministic LCG seed x, duplicates skipped).
+(def- word-entries ((id i64) (x i64) (seen any) (acc (list str))) -> (list str)
+  (if (fx>= id 128000)
+    acc
+    (let* ((x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+           (wr (lcg-word x1 (fx+ 2 (fxmod (fxshr x1 8) 8)) nil))
+           (w (car wr)))
+      (if (has seen w)
+        (word-entries id (cdr wr) seen acc)
+        (word-entries (fx+ id 1) (cdr wr) (put seen w t) (cons (cat "\"" w "\":" (str id)) acc))))))
+
+;; Writes a Qwen3-shaped model whose tokenizer.json has a Llama-3-sized 128,256-entry GPT-2 byte-level BPE vocabulary (the
+;; 256 byte symbols, 127,744 deterministic pseudo-random words, specials at 128000..), so a schema compile costs what it
+;; costs in production (hundreds of ms for a few required properties); the weights are sparse zeros.
+(def- write-big-vocab-model ((mdir str)) -> i64 (!io !fs !exec)
+  (let* ((v 128256)
+         (cfg (cat "{\"model_type\":\"qwen3\",\"hidden_size\":128,\"intermediate_size\":128,"
+                   "\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,"
+                   "\"head_dim\":128,\"vocab_size\":" (str v) ",\"max_position_embeddings\":16384,"
+                   "\"rope_theta\":1000000,\"eos_token_id\":[128001,128009]}\n"))
+         (specs (list (vec "model.embed_tokens.weight" v 128)
+                      (vec "model.norm.weight" 128 0)
+                      (vec "lm_head.weight" v 128)
+                      (vec "model.layers.0.input_layernorm.weight" 128 0)
+                      (vec "model.layers.0.post_attention_layernorm.weight" 128 0)
+                      (vec "model.layers.0.self_attn.q_norm.weight" 128 0)
+                      (vec "model.layers.0.self_attn.k_norm.weight" 128 0)
+                      (vec "model.layers.0.self_attn.q_proj.weight" 128 128)
+                      (vec "model.layers.0.self_attn.k_proj.weight" 128 128)
+                      (vec "model.layers.0.self_attn.v_proj.weight" 128 128)
+                      (vec "model.layers.0.self_attn.o_proj.weight" 128 128)
+                      (vec "model.layers.0.mlp.gate_proj.weight" 128 128)
+                      (vec "model.layers.0.mlp.up_proj.weight" 128 128)
+                      (vec "model.layers.0.mlp.down_proj.weight" 128 128)))
+         (st (build-st-entries specs 0 t nil))
+         (hdr (car st))
+         (be (gpt2-byte-entries 33 0 0 0 nil))
+         (ents (word-entries 256 12345 (map) (car be)))
+         (tok (cat "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{" (s/join-nonempty (reverse ents) ",")
+                   "},\"merges\":[]},\"added_tokens\":["
+                   "{\"id\":128000,\"content\":\"<|begin_of_text|>\",\"special\":true},"
+                   "{\"id\":128001,\"content\":\"<|end_of_text|>\",\"special\":true},"
+                   "{\"id\":128006,\"content\":\"<|start_header_id|>\",\"special\":true},"
+                   "{\"id\":128007,\"content\":\"<|end_header_id|>\",\"special\":true},"
+                   "{\"id\":128009,\"content\":\"<|eot_id|>\",\"special\":true}]}"))
+         (path (cat mdir "/model.safetensors")))
+    (sh-rc (cat "mkdir -p " mdir))
+    (write-file (cat mdir "/config.json") cfg)
+    (write-file (cat mdir "/tokenizer.json") tok)
+    (write-file path (cat (u64-le-bytes (len hdr) 0 nil) hdr))
+    (sh-rc (cat "truncate -s " (str (fx+ (fx+ 8 (len hdr)) (cdr st))) " " path))))
+
+;; The comma-joined property objects (props true) or required names (props nil) <p>0 .. <p><n-1> of rf-wide-body.
+(def- rf-wide-items ((p str) (k i64) (n i64) (props bool) (acc (list str))) -> str
+  (if (fx>= k n)
+    (s/join-nonempty (reverse acc) ",")
+    (rf-wide-items p (fx+ k 1) n props
+                   (cons (if props (cat "\"" p (str k) "\":{\"type\":\"string\"}") (cat "\"" p (str k) "\"")) acc))))
+
+;; A json_schema response_format body whose schema requires 8 distinct string properties k<i>_0..k<i>_7 (about half a
+;; second to compile against the 128K vocabulary).
+(def- rf-wide-body ((i i64)) -> str
+  (let ((p (cat "k" (str i) "_")))
+    (cat "{\"prompt\":\"hi\",\"max_tokens\":2,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\","
+         "\"schema\":{\"type\":\"object\",\"properties\":{" (rf-wide-items p 0 8 t nil) "},\"required\":["
+         (rf-wide-items p 0 8 nil nil) "]}}}}")))
+
+;; Decode rate (tokens / s) of one ignore_eos completion of n tokens (60 s client timeout); 0 when it fails.
+(def- timed-decode-rate ((port i64) (n i64)) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (r (http/acr-http-request "127.0.0.1" port "POST" "/v1/completions" (map "content-type" "application/json")
+                                   (cat "{\"prompt\":\"hello\",\"max_tokens\":" (str n) ",\"ignore_eos\":true}") 60000))
+         (ms (fx+ (fx/ (fx- (sys-time-ns) t0) 1000000) 1)))
+    (if (and (not (null r)) (fx= (get r ':status) 200)) (fx/ (fx* n 1000) ms) 0)))
+
+;; True iff POST /v1/completions of body answers HTTP 200 with a completion text within 60 s (printing any failure).
+(def- rf-post-ok? ((port i64) (body str) (label str)) -> bool !io
+  (let ((r (http/acr-http-request "127.0.0.1" port "POST" "/v1/completions" (map "content-type" "application/json") body 60000)))
+    (if (and (not (null r)) (fx= (get r ':status) 200) (fx>= (s/index-of (get r ':body) "\"text\"") 0))
+      t
+      (progn (print (cat "[FAIL] " label ": " (if (null r) "no response" (cat (str (get r ':status)) " " (get r ':body))))) nil))))
+
+;; A response_format client: sends the distinct-schema requests rf-wide-body(base + i) one after another until it is sent a
+;; message, then reports (cons completed all-ok) to me.
+(def- rf-lane ((port i64) (base i64) (i i64) (ok bool) (me (pid (pair i64 bool)))) -> i64 (!io !actors)
+  (if (not (null (recv-timeout 0)))
+    (progn (send me (cons i ok)) 0)
+    (let ((r (rf-post-ok? port (rf-wide-body (fx+ base i)) (cat "rf lane " (str (fx+ base i))))))
+      (rf-lane port base (fx+ i 1) (and ok r) me))))
+
+;; Collects the reports of n stopped lanes: (cons total-completed all-ok).
+(def- collect-lanes ((n i64) (tot i64) (ok bool)) -> (pair i64 bool) (!io !actors)
+  (if (fx<= n 0)
+    (cons tot ok)
+    (recv-match
+      ((cons c o) (collect-lanes (fx- n 1) (fx+ tot c) (and ok o)))
+      ((:after 60000) (cons tot nil)))))
+
+;; One decode-share measurement: the decode rate of an ignore_eos completion of n tokens alone, then with two
+;; response_format lanes compiling distinct schemas (from base + 100000 / base + 200000) back to back; returns
+;; (list rate-alone rate-loaded lane-requests-completed lanes-all-ok).
+(def- rf-share-once ((port i64) (n i64) (base i64)) -> (list any) (!io !actors)
+  (let* ((alone (timed-decode-rate port n))
+         (me (self))
+         (l1 (spawn (lambda () (rf-lane port (fx+ base 100000) 0 t me)) nil))
+         (l2 (spawn (lambda () (rf-lane port (fx+ base 200000) 0 t me)) nil))
+         (_w (recv-match ((:after 500) nil)))
+         (loaded (timed-decode-rate port n))
+         (_s (progn (send l1 'stop) (send l2 'stop)))
+         (lanes (collect-lanes 2 0 t)))
+    (list alone loaded (car lanes) (cdr lanes))))
+
+;; Decode throughput under sustained distinct-schema load (Opus R2 H1): with two response_format lanes compiling distinct
+;; 128K-vocabulary schemas back to back, an ignore_eos completion of n tokens must keep >= min-pct% of the decode rate it
+;; has alone (paced compiles leave decoding about half of the engine loop; the unpaced one-compile-per-tick loop left 0-1%
+;; at mock speed and well under 25% at 20 ms steps), and both lanes must keep completing their requests (HTTP 200). A miss
+;; is re-measured with fresh schemas up to tries times, so a host-load spike cannot fail a paced engine while an unpaced
+;; one misses every time. Prints the measured rates.
+(def- check-rf-decode-share ((port i64) (n i64) (min-pct i64) (tries i64) (label str)) -> bool (!io !actors)
+  (let* ((warm (check-post port "/v1/completions" (rf-wide-body 900000) 200 "\"text\"" (cat label ": warm-up schema")))
+         (r (if warm (rf-share-once port n (fx* tries 1000000)) (list 0 0 0 nil)))
+         (alone (nth 0 r))
+         (loaded (nth 1 r))
+         (pct (if (fx> alone 0) (fx/ (fx* loaded 100) alone) 0))
+         (ok (and warm (fx> alone 0) (fx>= pct min-pct) (nth 3 r) (fx>= (nth 2 r) 2)))
+         (last (or ok (not warm) (fx<= tries 1))))
+    (print (cat "[" (cond (ok "PASS") (last "FAIL") (t "MISS, re-measuring")) "] " label ": decode " (str alone) " tok/s alone, "
+                (str loaded) " tok/s with 2 distinct-schema response_format lanes (" (str pct) "%, need >= " (str min-pct)
+                "%); lanes completed " (str (nth 2 r)) " requests, all ok=" (str (nth 3 r))))
+    (if last ok (check-rf-decode-share port n min-pct (fx- tries 1) label))))
+
+;; Starts bin (env prefix env) on the 128K-vocabulary model bmdir and runs check-rf-decode-share with n tokens.
+(def- run-rf-decode-share ((env str) (bin str) (bmdir str) (pidf str) (n i64) (min-pct i64) (label str)) -> bool (!io !exec !actors)
+  (let* ((port (pick-free-port))
+         (_ (start-server env bin (cat "--model " bmdir " --port " (str port) " --max-kv-blocks 1024") pidf))
+         (up (wait-ready port pidf 300))
+         (ok (if up (check-rf-decode-share port n min-pct 3 label) nil))
+         (_ (stop-pidfile pidf)))
+    (if (not up) (print (cat "[FAIL] " label ": server did not become healthy")) nil)
+    (and up ok)))
+
+;; Entry point: builds the production Pure-Alien libalien_serve_cuda + server, then the interposed E2E server, and runs all
+;; E2E & whitebox checks over the strict mock libcuda.so.1.
 (def main () -> i64 (!io !fs !exec !actors !try)
   (let* ((tbase (sh/getenv-or "TMPDIR" "/tmp"))
          (wdir (sh-out (cat "mktemp -d " tbase "/as_e2e.XXXXXX")))
          (mdir (cat wdir "/model"))
          (nomod (cat wdir "/no_such_model"))
          (bin (cat wdir "/alien_serve_real_e2e"))
-         (eng-o (cat wdir "/e2e_engine.o"))
-         (rt-cpp-o (cat wdir "/cudart_mock.o"))
-         (rt-aln-o (cat wdir "/cudart_mock_aln.o"))
-         (rt-o (cat rt-cpp-o " " rt-aln-o))
+         (link-tail (cat wdir "/e2e_icpt.o " wdir "/lib/libalien_serve_cuda.a"
+                         " -Wl,--wrap=as_ffi_create -Wl,--wrap=as_ffi_destroy -Wl,--wrap=as_ffi_add_block_delta"
+                         " -Wl,--wrap=as_ffi_launch -Wl,--wrap=as_ffi_wait"
+                         " -L" wdir " -l:libcuda.so.1 -Wl,-rpath," wdir " -lpthread -ldl -lm"))
          (pidf (cat wdir "/srv.pid"))
          (pidf2 (cat wdir "/srv2.pid"))
          (pidf3 (cat wdir "/srv3.pid"))
          (pidf4 (cat wdir "/srv4.pid"))
          (pidf5 (cat wdir "/srv5.pid"))
          (pidf6 (cat wdir "/srv6.pid"))
-         (all-pids (list pidf pidf2 pidf3 pidf4 pidf5 pidf6))
+         (pidf7 (cat wdir "/srv7.pid"))
+         (pidf8 (cat wdir "/srv8.pid"))
+         (bmdir (cat wdir "/model_big"))
+         (all-pids (list pidf pidf2 pidf3 pidf4 pidf5 pidf6 pidf7 pidf8))
          (logf (cat wdir "/e2e.log"))
          (logf2 (cat wdir "/e2e_oob.log"))
          (logf3 (cat wdir "/e2e_cfg.log"))
@@ -1091,21 +1731,20 @@
          (tr (xa-try
                (lambda () -> (pair bool str)
                  (write-synth-model mdir)
-                 (let* ((fsm-o (cat wdir "/as_fsm_leaves.o"))
-                        (build-rc (sh-rc (cat "./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln"
-                                              " --src ext/ml/serve/as_fsm_leaves.aln --quoted-def xa-as-fsm-leaves-src"
-                                              " --out " fsm-o " --alien build/alien --verifier build/alien-ir-verify"
-                                              " && ./build/alien --acr --lib-dir lib --file ext/ml/serve/alien_serve.aln -O2 --out-obj "
-                                              wdir "/as.o"
-                                              " && clang++ -x cuda --cuda-host-only -nocudainc -nocudalib -std=c++17 -O2 -ftrivial-auto-var-init=pattern"
-                                              " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_e2e_engine.cpp -o " eng-o
-                                              " && ./build/alien --lib --lib-prefix cm_ --lib-dir lib --file tests/ml/alien_serve_cudart_mock.aln -O2 --out-obj " rt-aln-o
-                                              " && clang++ -std=c++17 -O2 -ftrivial-auto-var-init=pattern -DAS_ALN_CUDART_MOCK"
-                                              " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_cudart_mock.cpp -o " rt-cpp-o
-                                              " && clang++ -O2 " wdir "/as.o " eng-o " " rt-o " " fsm-o " -lstdc++ -lm -lpthread -o " bin))))
-                   (if (not (fx= build-rc 0))
-                     (cons nil "failed to compile alien_serve real-engine e2e binary")
-                     (let* ((cli-ok (check-cli-validation bin mdir nomod))
+                 (write-big-vocab-model bmdir)
+                 (let ((berr (build-e2e! wdir bin link-tail)))
+                   (if (fx> (len berr) 0)
+                     (cons nil berr)
+                     (let* ((prod-ok (check-production-smoke wdir mdir pidf7))
+                            (share-ok (if prod-ok
+                                        (run-rf-decode-share (cat "LD_LIBRARY_PATH=" wdir) (cat wdir "/lib/alien-serve-stripped")
+                                                             bmdir pidf8 6000 10 "production binary, mock-speed steps")
+                                        nil))
+                            (share20-ok (if share-ok
+                                          (run-rf-decode-share "MOCK_LAUNCH_DELAY_US=20000" bin bmdir pidf8 150 25
+                                                               "interposed binary, 20 ms steps")
+                                          nil))
+                            (cli-ok (if share20-ok (check-cli-validation bin mdir nomod) nil))
                             (ctrl-ok (if cli-ok (check-idle-cpu-busy-control wdir) nil))
                             (main-ok (if ctrl-ok (run-main-server-suite bin mdir pidf logf) nil))
                             (cfg-ok (if main-ok (check-multi-config-runs bin mdir pidf5 logf3) nil))
@@ -1113,14 +1752,14 @@
                             (lf1-ok (if db-ok (check-launch-fail bin mdir pidf2 1) nil))
                             (lf2-ok (if lf1-ok (check-launch-fail bin mdir pidf3 2) nil))
                             (oob-ok (if lf2-ok (check-oob-vocab-reject bin mdir pidf4 logf2) nil))
-                            (wb-ok (if oob-ok (run-whitebox-probes wdir mdir eng-o rt-o fsm-o) nil)))
-                       (if (and cli-ok ctrl-ok main-ok cfg-ok db-ok lf1-ok lf2-ok oob-ok wb-ok)
+                            (wb-ok (if oob-ok (run-whitebox-probes wdir mdir link-tail) nil)))
+                       (if (and prod-ok share-ok share20-ok cli-ok ctrl-ok main-ok cfg-ok db-ok lf1-ok lf2-ok oob-ok wb-ok)
                          (cons t "")
                          (cons nil "alien_serve_e2e_test failed")))))))))
     (cleanup-e2e wdir all-pids)
     (if (and (eq (at tr 0) 'ok) (car (at tr 1)))
       (progn
-        (print "[PASS] alien_serve_e2e_test: real alien_serve_cuda.cu + CLI + HTTP + BigInt + 512KiB + rounding + SSE + real-PID idle-CPU + 24-way cascade-mode-2 + multi-config + delta-budget + launch-fail 1/2 + FFI -16 + whitebox passed!")
+        (print "[PASS] alien_serve_e2e_test: Pure-Alien libalien_serve_cuda (make lib + make server, libcuda only) + production-binary HTTP smoke + CLI + HTTP + BigInt + 512KiB + rounding + SSE + real-PID idle-CPU + 24-way cascade-mode-2 + multi-config + delta-budget + launch-fail 1/2 + FFI -16 + whitebox passed!")
         (print "ALIEN_SERVE_E2E_PASSED")
         0)
       (error (if (eq (at tr 0) 'ok) (cdr (at tr 1)) (str (at tr 1)))))))

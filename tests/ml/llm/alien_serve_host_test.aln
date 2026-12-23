@@ -1,0 +1,113 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/llm/alien_serve_host_test.aln -- Builds and runs the Pure-Alien AlienServe public-ABI host suite
+;;; (tests/ml/llm/alien_serve_host_core.aln) against the production libalien_serve_cuda.so and the strict mock libcuda.so.1
+;;; (tests/ml/llm/alien_serve_mock_libcuda.aln), natively and under Valgrind Memcheck (0 errors, 0 definite / indirect leaks).
+;;;
+;;; Usage (repo root): alien-run --lib-dir lib tests/ml/llm/alien_serve_host_test.aln [<path/to/libalien_serve_cuda.so>]
+;;; `make -C ext/ml/serve test-host` passes the host-only DSO it just linked with CUDA_LIBS=; without an argument the
+;;; suite builds one itself through `make -C ext/ml/serve BUILD_DIR=<tmp> CUDA_LIBS= lib`. Before anything runs the DSO
+;;; must carry SONAME libalien_serve_cuda.so, DF_1_NODELETE, exactly 48 `T as_*` exports and NEED neither libcudart,
+;;; libcublas nor libcuda (the mock driver is supplied at load time).
+
+(import sh :as sh)
+(import str :as s)
+(import alien_serve_mock_libcuda :as mlc)
+
+;; Executes argv in the repo root with env, returning stdout; fails the suite with the full output otherwise.
+(def- run-ok! ((label str) (env (list (pair str str))) (argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-in-dir "." env argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "alien_serve_host_test FAILED (" label ", rc=" (str (at r 0)) "):\n" (at r 1) "\n" (at r 2))))))
+
+;; Counts non-overlapping occurrences of sub in s starting at pos.
+(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find s sub pos)))
+    (if (fx< idx 0) acc (count-sub s sub (fx+ idx (len sub)) (fx+ acc 1)))))
+
+;; The tool at env-k when it names an executable, else the repo build/ default, else the bare name on PATH.
+(def- tool ((env-k str) (dflt str) (name str)) -> str (!fs-ro !exec)
+  (let ((ev (sh/getenv env-k)))
+    (cond ((and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev)) ev)
+          ((sh/exec-p dflt) dflt)
+          (t name))))
+
+;; Checks the production DSO invariants of so (SONAME, NODELETE, 48 exports, no CUDA runtime / driver in NEEDED).
+(def- check-dso! ((so str)) -> i64 (!io !exec)
+  (let* ((dyn (run-ok! "readelf -d" nil (list "readelf" "-d" so)))
+         (syms (run-ok! "nm -D" nil (list "nm" "-D" "--defined-only" so))))
+    (if (and (fx>= (string-find dyn "Library soname: [libalien_serve_cuda.so]" 0) 0)
+             (fx>= (string-find dyn "NODELETE" 0) 0)
+             (fx= (count-sub syms " T as_" 0 0) 48)
+             (fx< (string-find dyn "libcudart" 0) 0) (fx< (string-find dyn "libcublas" 0) 0)
+             (fx< (string-find dyn "libcuda" 0) 0))
+      (progn (print (cat "[PASS] " so ": SONAME libalien_serve_cuda.so, NODELETE, 48 `T as_*` exports, no libcudart / libcublas / libcuda in NEEDED")) 0)
+      (error (cat "alien_serve_host_test FAILED: " so " is not the host-only production DSO:\n" dyn)))))
+
+;; C probe printing `<field-id> <offsetof(AsStepDesc, field)>` for the 21 descriptor fields the suite writes directly
+;; (field ids of alien_serve_host_helpers.aln desc-field-off).
+(def- offsets-probe-src () -> str
+  (cat "#include <stdio.h>\n#include <stddef.h>\n#include \"alien_serve_cuda.h\"\n"
+       "#define P(i,f) printf(\"%d %zu\\n\",i,offsetof(AsStepDesc,f))\n"
+       "int main(void){P(0,token_pos);P(1,decode_kv_len);P(2,decode_seq_slot);P(3,token_seq_slot);P(4,prefill_kv_len);\n"
+       "P(5,prefill_seq_slot);P(6,prefill_tok_len);P(7,prefill_tok_off);P(8,logits_tok_idx);P(9,spec_k);P(10,num_tokens);\n"
+       "P(11,num_logits_rows);P(12,num_decode_rows);P(13,num_prefill_seqs);P(14,token_prev_out);P(15,token_ids);\n"
+       "P(16,spec_draft_tokens);P(17,sample_top_k);P(18,is_pure_decode);P(20,sample_top_p);P(21,sample_temp);\n"
+       "return offsetof(AsStepResult,sampled_tokens)==4 && offsetof(AsStepDesc,spec_draft_probs)==76 ? 0 : 1;}\n"))
+
+;; Builds the mock driver, the descriptor-offset table and the host suite binary in dir; returns the binary path.
+(def- build-suite! ((dir str) (so str) (alien str) (cc str)) -> str (!io !fs !exec)
+  (let ((mock-c (sh/path-join dir "libcuda_mock.c")) (mock-so (sh/path-join dir "libcuda.so.1"))
+        (off-c (sh/path-join dir "desc_off.c")) (off-bin (sh/path-join dir "desc_off"))
+        (core-o (sh/path-join dir "host_core.o")) (exe (sh/path-join dir "alien_serve_host_test")))
+    (write-file mock-c (mlc/mock-libcuda-src))
+    (run-ok! "build strict mock libcuda.so.1" nil
+      (list cc "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,-soname,libcuda.so.1" mock-c
+            "-lm" "-lpthread" "-ldl" "-o" mock-so))
+    (write-file off-c (offsets-probe-src))
+    (run-ok! "build AsStepDesc offset probe" nil (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve" off-c "-o" off-bin))
+    (write-file (sh/path-join dir "desc_offsets.txt") (run-ok! "run AsStepDesc offset probe" nil (list off-bin)))
+    (run-ok! "build host_core.o" nil
+      (list alien "--lib-dir" "lib" "--caps" "ffi,io,fs-ro" "-O2" "--file" "tests/ml/llm/alien_serve_host_core.aln" "--out-obj" core-o))
+    (run-ok! "link alien_serve_host_test" nil
+      (list cc "-O2" core-o so mock-so (cat "-Wl,-rpath," (sh/dirname so)) (cat "-Wl,-rpath," dir)
+            "-lpthread" "-ldl" "-lm" "-o" exe))
+    exe))
+
+;; Runs the suite natively and under Valgrind Memcheck (fail closed on any error or definite / indirect leak).
+(def- run-suite! ((dir str) (exe str)) -> i64 (!io !fs !exec)
+  (let* ((env (list (cons "ALIEN_H100_QUIET" "1")))
+         (offs (sh/path-join dir "desc_offsets.txt"))
+         (out (run-ok! "run alien_serve_host_test" env (list exe (sh/path-join dir "work") offs))))
+    (print (s/trim out))
+    (if (not (s/contains out "[PASS] alien_serve_host_test:"))
+      (error (cat "missing PASS marker in alien_serve_host_test output:\n" out))
+      (let ((vg (sh/which "valgrind")))
+        (if (null vg)
+          (progn (print "[SKIP] Valgrind Memcheck alien_serve_host_test: valgrind not found") 0)
+          (let* ((vlog (sh/path-join dir "vg.log"))
+                 (vout (run-ok! "valgrind alien_serve_host_test" env
+                         (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                               "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" (cat "--log-file=" vlog)
+                               exe (sh/path-join dir "work_vg") offs)))
+                 (vtxt (read-file vlog)))
+            (if (and (s/contains vout "[PASS] alien_serve_host_test:") (s/contains vtxt "ERROR SUMMARY: 0 errors from 0 contexts"))
+              (progn (print "[PASS] Valgrind Memcheck alien_serve_host_test (libalien_serve_cuda.so + mock libcuda.so.1): 0 errors, 0 definite/indirect leaks") 0)
+              (error (cat "Valgrind Memcheck failed:\n" vtxt)))))))))
+
+;; Entrypoint: resolves (or builds) the host-only libalien_serve_cuda.so, then builds and runs the suite in a temp dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (tool "ALIEN" "build/alien" "alien"))
+        (cc (tool "CC" "/usr/bin/cc" "cc"))
+        (args (cdr (sys-argv))))
+    (sh/with-temp-dir "as-host-aln"
+      (lambda ((dir str))
+        (let ((so (if (and (pairp args) (fx> (len (car args)) 0)) (car args)
+                    (progn
+                      (run-ok! "make -C ext/ml/serve lib CUDA_LIBS=" nil
+                        (list "make" "-C" "ext/ml/serve" (cat "BUILD_DIR=" (sh/path-join dir "lib")) "CUDA_LIBS=" "lib"))
+                      (sh/path-join dir "lib/libalien_serve_cuda.so")))))
+          (check-dso! so)
+          (run-suite! dir (build-suite! dir so alien cc))
+          (print "ALIEN_SERVE_HOST_TEST_OK")
+          0)))))
