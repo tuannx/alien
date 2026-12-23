@@ -268,6 +268,8 @@ final class AndroidViewTypes {
         String loadedAssetId;
         AlienImageLruCache.Key committedImageKey;
         AlienImageLruCache.Key pendingImageKey;
+        /* Key replaced by a Wave 3 commit, held until its phase 2 release (asset op 11 mark). */
+        AlienImageLruCache.Key retiredImageKey;
         Runnable pendingLongPressRunnable;
         View.OnTouchListener gestureListener;
         ProgressBar refreshSpinner;
@@ -324,6 +326,7 @@ final class AndroidViewTypes {
             loadedAssetId = "";
             committedImageKey = null;
             pendingImageKey = null;
+            retiredImageKey = null;
             pendingLongPressRunnable = null;
             gestureListener = null;
             refreshSpinner = null;
@@ -342,24 +345,6 @@ final class AndroidViewTypes {
         @Override
         public void getOutline(View view, Outline outline) {
             outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
-        }
-    }
-
-    static final class DirtyImageCommit {
-        final long nodeId;
-        final NodeRecord rec;
-        final AlienImageLruCache.Key oldKey;
-        final AlienImageLruCache.Key newKey;
-        final boolean wasPinned;
-        boolean hitCache;
-
-        DirtyImageCommit(long nodeId, NodeRecord rec, AlienImageLruCache.Key oldKey,
-                         AlienImageLruCache.Key newKey, boolean wasPinned) {
-            this.nodeId = nodeId;
-            this.rec = rec;
-            this.oldKey = oldKey;
-            this.newKey = newKey;
-            this.wasPinned = wasPinned;
         }
     }
 
@@ -704,86 +689,59 @@ final class AndroidViewTypes {
             if ((rec.dirtyFlags & DIRTY_OUTLINE) != 0) resetOutline(v, this);
         }
 
-        PooledTextView obtainTextView(Context context, int defaultFontSizeQ4, float scaledDensity) {
-            PooledTextView tv = (PooledTextView) pop(P_TEXT);
-            if (tv == null) tv = new PooledTextView(context);
-            applyTypo(tv, 11, defaultFontSizeQ4, scaledDensity);
-            return tv;
-        }
-
-        boolean recycleTextView(NodeRecord rec) {
-            if ((int) counts[P_TEXT] >= buckets[P_TEXT].length) return false;
-            PooledTextView tv = (PooledTextView) rec.view;
-            resetPooledView(rec, this);
-            tv.resetText();
-            return push(P_TEXT, tv);
-        }
-
-        AlienLayoutViewGroup obtainLayoutGroup(Context context) {
-            AlienLayoutViewGroup vg = (AlienLayoutViewGroup) pop(P_BOX);
-            return (vg != null) ? vg : new AlienLayoutViewGroup(context);
-        }
-
-        boolean recycleLayoutGroup(NodeRecord rec) {
-            AlienLayoutViewGroup vg = (AlienLayoutViewGroup) rec.view;
-            if ((int) counts[P_BOX] >= buckets[P_BOX].length || vg.getChildCount() != 0) return false;
-            resetPooledView(rec, this);
-            vg.resetSurfaceBoundsForPool();
-            return push(P_BOX, vg);
-        }
-
-        ImageView obtainImageView(Context context) {
-            ImageView iv = (ImageView) pop(P_IMG);
-            if (iv != null) return iv;
-            iv = new ImageView(context);
-            iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            return iv;
-        }
-
-        boolean recycleImageView(NodeRecord rec) {
-            if ((int) counts[P_IMG] >= buckets[P_IMG].length) {
-                return false;
-            }
-            ImageView iv = (ImageView) rec.view;
-            resetPooledView(rec, this);
-            /* Always clear imageTintList & colorFilter because tintM3Children may tint child ImageViews
-             * without toggling the child's own DIRTY_IMAGE_TINT flag. */
-            if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
-                iv.setImageTintList(null);
-            }
-            if (iv.getColorFilter() != null) {
-                iv.clearColorFilter();
-            }
-            if (iv.getScaleType() != ImageView.ScaleType.CENTER_INSIDE) {
+        /**
+         * Pop (or build) the view of a pooled kind (TEXT, BUTTON, IMAGE, SPACER, else a box AlienLayoutViewGroup).
+         * am_sdk_s_pool_typo_op 5 maps the kind to its pool and pops it: pool | (slot + 1) << 3, slot -1 = empty.
+         */
+        View obtainView(Context context, int kind, int defaultFontSizeQ4, float scaledDensity) {
+            int r = TextMeasureCache.poolTypoOp(counts, 5, kind, 0, 0);
+            int p = r & 7, slot = (r >> 3) - 1;
+            View v = (slot >= 0) ? (View) buckets[p][slot] : null;
+            if (slot >= 0) buckets[p][slot] = null;
+            if (v == null && p == P_IMG) {
+                ImageView iv = new ImageView(context);
                 iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                v = iv;
+            } else if (v == null) {
+                v = (p == P_TEXT) ? new PooledTextView(context) : (p == P_BTN) ? new PooledButton(context)
+                    : (p == P_SPACER) ? new View(context) : new AlienLayoutViewGroup(context);
             }
-            return push(P_IMG, iv);
+            if (p == P_TEXT || p == P_BTN) applyTypo(v, 11, defaultFontSizeQ4, scaledDensity);
+            return v;
         }
 
-        PooledButton obtainButton(Context context, int defaultFontSizeQ4, float scaledDensity) {
-            PooledButton b = (PooledButton) pop(P_BTN);
-            if (b == null) b = new PooledButton(context);
-            applyTypo(b, 11, defaultFontSizeQ4, scaledDensity);
-            return b;
-        }
-
-        boolean recycleButton(NodeRecord rec) {
-            if ((int) counts[P_BTN] >= buckets[P_BTN].length) return false;
-            PooledButton b = (PooledButton) rec.view;
+        /**
+         * Reset and pool a detached rec.view. am_sdk_s_pool_typo_op 4 picks the pool for its kind (box kinds only as an
+         * empty AlienLayoutViewGroup without a synthesized child), or -1 when unpooled or the pool is full.
+         */
+        boolean recycleView(NodeRecord rec) {
+            View v = rec.view;
+            boolean emptyGroup = v instanceof AlienLayoutViewGroup && ((ViewGroup) v).getChildCount() == 0
+                && !rec.hasFlag(TextMeasureCache.NF_HAS_SYNTH_CHILD);
+            int p = TextMeasureCache.poolTypoOp(counts, 4, rec.kind, emptyGroup ? 1 : 0, 0);
+            if (p < 0) return false;
             resetPooledView(rec, this);
-            b.resetText();
-            return push(P_BTN, b);
-        }
-
-        View obtainSpacerView(Context context) {
-            View sp = (View) pop(P_SPACER);
-            return (sp != null) ? sp : new View(context);
-        }
-
-        boolean recycleSpacerView(NodeRecord rec) {
-            if ((int) counts[P_SPACER] >= buckets[P_SPACER].length) return false;
-            resetPooledView(rec, this);
-            return push(P_SPACER, rec.view);
+            if (v instanceof PooledTextView) {
+                ((PooledTextView) v).resetText();
+            } else if (v instanceof PooledButton) {
+                ((PooledButton) v).resetText();
+            } else if (v instanceof AlienLayoutViewGroup) {
+                ((AlienLayoutViewGroup) v).resetSurfaceBoundsForPool();
+            } else if (v instanceof ImageView) {
+                ImageView iv = (ImageView) v;
+                /* Always clear imageTintList & colorFilter because tintM3Children may tint child ImageViews
+                 * without toggling the child's own DIRTY_IMAGE_TINT flag. */
+                if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
+                    iv.setImageTintList(null);
+                }
+                if (iv.getColorFilter() != null) {
+                    iv.clearColorFilter();
+                }
+                if (iv.getScaleType() != ImageView.ScaleType.CENTER_INSIDE) {
+                    iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                }
+            }
+            return push(p, v);
         }
 
         NodeRecord obtainRecord(View view, int kind) {

@@ -47,6 +47,9 @@ final class TextMeasureCache {
     static final long NF_IMAGE_DIRTY = 1048576L;
     static final long NF_IMAGE_PINNED = 2097152L;
     static final long NF_NATIVE_MOUNTED = 4194304L;
+    /* Wave 3 image commit marks (asset ops 9..12): phase 2 release (bit 24 = was pinned), phase 3 fetch. */
+    static final long NF_IMAGE_RELEASE = 8388608L;
+    static final long NF_IMAGE_FETCH = 33554432L;
 
     /* AlienScrollView host state words (am_sdk_s_scroll_host_op documents the full 14-word layout). */
     static final int SCROLL_WORDS = 14;
@@ -174,7 +177,7 @@ final class TextMeasureCache {
         return stateOp(8, st, value, outlineDirty, 0, 0, 0, 0, null);
     }
 
-    /** am_sdk_s_asset_op: bundled-asset buckets + image flags (op 0..7, density used by op 6 only). */
+    /** am_sdk_s_asset_op: bundled-asset buckets + image flags / commit marks (op 0..12, density: op 6 only). */
     static int assetOp(long[] st, int op, int a0, int a1, float density) {
         return stateOp(9, st, op, a0, a1, Float.floatToRawIntBits(density), 0, 0, null);
     }

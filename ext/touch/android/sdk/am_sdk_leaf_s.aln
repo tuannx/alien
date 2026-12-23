@@ -795,12 +795,25 @@
           (return (bit-or 1 piv)))))
     (return 0)))
 
-;; ViewPool counter/capacity ops (op 0..3 on long[8]) and typography dedup (op 10..17 on long[10]).
+;; ViewPool counter/capacity ops (op 0..5 on long[8]) and typography dedup (op 10..17 on long[10]). Kind dispatch
+;; (idx = view kind): TEXT/IMAGE/BUTTON/SPACER use pools 1/3/4/5, other kinds the box pool 2. op 4=recycle pick (box
+;; pool only with a0 b0 = empty layout group without a synthesized child): the pool when it has room (counts
+;; unchanged), else -1. op 5=obtain: pops the kind's pool, returning pool | (slot + 1) << 3 (slot -1 when empty).
 (def am_sdk_s_pool_typo_op ((buf (ptr i64 mut)) (buf_len i64) (op i64) (idx i64) (a0 i64) (a1 i64)) -> i64
   (if (ptr-null? buf) (return -1))
   (if (< op 10)
     (progn
       (if (< buf_len 8) (return -1))
+      (if (or (= op 4) (= op 5))
+        (let ((p i64 (cond ((= idx 4) 1) ((= idx 7) 3) ((= idx 5) 4) ((= idx 11) 5)
+                           ((or (= op 5) (!= (bit-and a0 1) 0)) 2) (t -1))))
+          (if (< p 0) (return -1))
+          (let* ((cur i64 (ptr-load-i64 buf p))
+                 (cap i64 (if (= p 5) 32 96)))
+            (if (= op 4) (return (if (or (< cur 0) (>= cur cap)) -1 p)))
+            (if (or (<= cur 0) (> cur cap)) (return p))
+            (ptr-put-i64! buf p (- cur 1))
+            (return (bit-or p (shl cur 3))))))
       (if (= op 3)
         (let ((i i64 0) (tot i64 0))
           (while (< i 8)
@@ -1705,6 +1718,33 @@
           ((< px 0) 0)
           (t px))))))
 
+;; Wave 3 image commit marks over NodeRecord st[1] (asset ops 8..12): bit 20 = NF_IMAGE_DIRTY, bit 21 =
+;; NF_IMAGE_PINNED, bit 23 = phase 2 release, bit 24 = released key was pinned, bit 25 = phase 3 fetch. Returns -1
+;; on bad arguments.
+(def am_sdk_s_image_commit_op ((st (ptr i64 mut)) (st_len i64) (op i64)) -> i64
+  (if (or (ptr-null? st) (< st_len 36)) (return -1))
+  (let ((fl i64 (ptr-load-i64 st 1)))
+    (if (= op 8)
+      (progn (ptr-put-i64! st 1 (bit-or fl 1048576)) (return (if (= (bit-and fl 1048576) 0) 1 0))))
+    (if (= op 9)
+      (progn
+        (if (= (bit-and fl 1048576) 0) (return 0))
+        (ptr-put-i64! st 1 (bit-or (bit-and fl (bit-not 19922944)) (bit-or 41943040 (shl (bit-and fl 2097152) 3))))
+        (return 1)))
+    (if (= op 10)
+      (progn (ptr-put-i64! st 1 (bit-and (bit-or fl 2097152) (bit-not 33554432))) (return 0)))
+    (if (= op 11)
+      (progn
+        (if (= (bit-and fl 8388608) 0) (return 0))
+        (ptr-put-i64! st 1 (bit-and fl (bit-not 25165824)))
+        (return (if (= (bit-and fl 16777216) 0) 1 3))))
+    (if (= op 12)
+      (progn
+        (if (= (bit-and fl 33554432) 0) (return 0))
+        (ptr-put-i64! st 1 (bit-and fl (bit-not 33554432)))
+        (return 1)))
+    (return -1)))
+
 ;; Bundled-asset image state over NodeRecord st[1] (bit 19 = NF_HAS_BUNDLED_ASSET) and st[35] (low 32 bits = loaded
 ;; bucket px, high 32 bits = pending bucket px, each a Java int): op 0=reset (no buckets, not bundled; returns 1 so
 ;; the caller forgets the loaded id), op 1=drop pending (a0 != 0 also clears bundled), op 2=loaded(a0 bucket; a1 != 0
@@ -1712,10 +1752,15 @@
 ;; buckets), op 4=async begin(a0 != 0: same id) keeps a positive loaded bucket, else returns 1 with no buckets (ops 3
 ;; and 4 mark bundled), op 5=pending(a0 bucket), op 6=frame upgrade: 1 when bundled and the density bucket of the
 ;; st[24..25] q4 frame (db = density bits) exceeds max(loaded, pending), op 7=image cancel: drops pending and clears
-;; bundled, NF_IMAGE_DIRTY (bit 20), and NF_IMAGE_PINNED (bit 21), returning b0=was pinned, b1=was dirty. Returns -1
+;; bundled, NF_IMAGE_DIRTY (bit 20), and NF_IMAGE_PINNED (bit 21), returning b0=was pinned, b1=was dirty. Wave 3
+;; commit marks (st[1] only): op 8=stage (sets dirty, 1 iff it was clear), op 9=commit (dirty -> 1 with dirty and
+;; pinned cleared, release mark bit 23 + was-pinned bit 24 and fetch mark bit 25 set; else 0), op 10=cache hit
+;; (pinned, fetch mark cleared), op 11=pop release (0, or 1 | was pinned << 1), op 12=pop fetch (0 or 1). Returns -1
 ;; on bad arguments.
 (def am_sdk_s_asset_op ((st (ptr i64 mut)) (st_len i64) (op i64) (a0 i64) (a1 i64) (db i64)) -> i64
-  (if (or (ptr-null? st) (< st_len 36) (< op 0) (> op 7)) (return -1))
+  (if (or (ptr-null? st) (< st_len 36) (< op 0) (> op 12)) (return -1))
+  (if (> op 7)
+    (return (call-leaf am_sdk_s_image_commit_op st st_len op)))
   (let* ((fl i64 (ptr-load-i64 st 1))
          (bk i64 (ptr-load-i64 st 35))
          (loaded i64 (sar (shl bk 32) 32))

@@ -44,7 +44,6 @@ import com.alien.touch.AlienNavTransition;
 import com.alien.touch.AlienViewBackend;
 import com.alien.touch.AmProtocol;
 import com.alien.touch.sdk.AndroidViewTypes.AlienScrollView;
-import com.alien.touch.sdk.AndroidViewTypes.DirtyImageCommit;
 import com.alien.touch.sdk.AndroidViewTypes.NodeRecord;
 import com.alien.touch.sdk.AndroidViewTypes.PooledButton;
 import com.alien.touch.sdk.AndroidViewTypes.TextFieldState;
@@ -567,9 +566,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (!pendingAssetNodes.isSlotOccupied(i)) continue;
             long nodeId = pendingAssetNodes.keyAt(i);
             NodeRecord rec = nodes.get(nodeId);
-            if (rec != null && rec.view instanceof ImageView && !rec.isIcon
-                    && rec.assetId != null && !rec.assetId.isEmpty()
-                    && !rec.assetId.startsWith("icon:")) {
+            /* Asset ops 2..4 set NF_HAS_BUNDLED_ASSET only for a non-empty, non-icon asset id on an ImageView. */
+            if (rec != null && rec.hasFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET)) {
                 loadBundledAssetAsync(nodeId, rec, rec.assetId);
             }
         }
@@ -669,14 +667,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         ToggleState tgRef = null;
 
         switch (kind) {
-            case AmProtocol.VIEW_BUTTON: {
-                v = viewPool.obtainButton(context, DEFAULT_FONT_SIZE_Q4, scaledDensity);
-                break;
-            }
-            case AmProtocol.VIEW_TEXT: {
-                v = viewPool.obtainTextView(context, DEFAULT_FONT_SIZE_Q4, scaledDensity);
-                break;
-            }
             case AmProtocol.VIEW_TEXT_FIELD: {
                 final EditText et = new EditText(context);
                 et.setSingleLine(true);
@@ -742,10 +732,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 v = sw;
                 break;
             }
-            case AmProtocol.VIEW_IMAGE: {
-                v = viewPool.obtainImageView(context);
-                break;
-            }
             case AmProtocol.VIEW_SCROLL_VIEW:
             case AmProtocol.VIEW_LAZY_LIST: {
                 FrameLayout host = new FrameLayout(context);
@@ -760,22 +746,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 v = host;
                 break;
             }
-            case AmProtocol.VIEW_SPACER: {
-                v = viewPool.obtainSpacerView(context);
-                break;
-            }
             case AmProtocol.VIEW_NATIVE: {
                 FrameLayout host = new FrameLayout(context);
                 host.setClipChildren(true);
                 v = host;
                 break;
             }
-            case AmProtocol.VIEW_BOX:
-            case AmProtocol.VIEW_VSTACK:
-            case AmProtocol.VIEW_HSTACK:
-            case AmProtocol.VIEW_ZSTACK:
             default: {
-                v = viewPool.obtainLayoutGroup(context);
+                /* BUTTON, TEXT, IMAGE, SPACER, and the box kinds (BOX / VSTACK / HSTACK / ZSTACK, and any unknown
+                 * kind) come from the view pool am_sdk_s_pool_typo_op 5 maps them to. */
+                v = viewPool.obtainView(context, kind, DEFAULT_FONT_SIZE_Q4, scaledDensity);
                 break;
             }
         }
@@ -814,20 +794,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.refreshSpinner = null;
         }
         AndroidViewTypes.detach(rec.view);
-        boolean viewRecycled = false;
-        if (rec.view.getParent() == null) {
-            if (rec.kind == AmProtocol.VIEW_TEXT) {
-                viewRecycled = viewPool.recycleTextView(rec);
-            } else if (rec.kind == AmProtocol.VIEW_IMAGE) {
-                viewRecycled = viewPool.recycleImageView(rec);
-            } else if (rec.kind == AmProtocol.VIEW_BUTTON) {
-                viewRecycled = viewPool.recycleButton(rec);
-            } else if (rec.kind == AmProtocol.VIEW_SPACER) {
-                viewRecycled = viewPool.recycleSpacerView(rec);
-            } else if (!rec.hasFlag(TextMeasureCache.NF_HAS_SYNTH_CHILD) && rec.view instanceof AlienLayoutViewGroup) {
-                viewRecycled = viewPool.recycleLayoutGroup(rec);
-            }
-        }
+        boolean viewRecycled = rec.view.getParent() == null && viewPool.recycleView(rec);
         if (!viewRecycled) {
             viewPool.releaseUnpooledDecorations(rec);
         }
@@ -951,54 +918,54 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         if (profile != AmProtocol.PROFILE_WAVE3_V1 || dirtyImageCount <= 0) return;
         dirtyImageCount = 0;
-        java.util.ArrayList<DirtyImageCommit> dirty = null;
         int cap = nodes.capacity();
         /* Phase 1: commit new keys and immediately pin cache hits before releasing old keys,
-         * so sibling swaps in one commit never spuriously cancel or evict a shared key. */
+         * so sibling swaps in one commit never spuriously cancel or evict a shared key. Asset op 9 turns
+         * NF_IMAGE_DIRTY into the per-node phase 2 (release, was pinned) and phase 3 (fetch) marks. */
         for (int i = 0; i < cap; i++) {
             if (!nodes.isSlotOccupied(i)) continue;
-            final long nodeId = nodes.keyAt(i);
             final NodeRecord rec = nodes.valueAt(i);
             if (rec.kind != AmProtocol.VIEW_IMAGE || !rec.hasFlag(TextMeasureCache.NF_IMAGE_DIRTY)) continue;
-            rec.setFlag(TextMeasureCache.NF_IMAGE_DIRTY, false);
-            AlienImageLruCache.Key oldKey = rec.committedImageKey;
+            TextMeasureCache.assetOp(rec.state, 9, 0, 0, 0f);
             AlienImageLruCache.Key newKey = rec.pendingImageKey;
-            boolean wasPinned = rec.hasFlag(TextMeasureCache.NF_IMAGE_PINNED);
+            rec.retiredImageKey = rec.committedImageKey;
             rec.pendingImageKey = null;
             rec.committedImageKey = newKey;
-            decCommittedImageRef(oldKey);
+            decCommittedImageRef(rec.retiredImageKey);
             incCommittedImageRef(newKey);
-            rec.setFlag(TextMeasureCache.NF_IMAGE_PINNED, false);
-            DirtyImageCommit entry = new DirtyImageCommit(nodeId, rec, oldKey, newKey, wasPinned);
             if (newKey != null) {
                 rec.imageRequestGen = imageLoader.nextRequestGen();
                 Bitmap cached = imageLoader.lookupPinned(newKey);
                 if (cached != null && rec.view instanceof ImageView) {
-                    rec.setFlag(TextMeasureCache.NF_IMAGE_PINNED, true);
+                    /* Asset op 10: the cache hit is pinned and skips phase 3. */
+                    TextMeasureCache.assetOp(rec.state, 10, 0, 0, 0f);
                     AndroidViewTypes.setNodeImageBitmap(rec, cached);
-                    entry.hitCache = true;
                 }
             }
-            if (dirty == null) {
-                dirty = new java.util.ArrayList<DirtyImageCommit>(4);
-            }
-            dirty.add(entry);
         }
-        if (dirty == null) return;
         /* Phase 2: release old keys now that all committedImageKeys are updated (draining waiting queue). */
-        for (int i = 0; i < dirty.size(); i++) {
-            DirtyImageCommit entry = dirty.get(i);
-            releaseImageKey(entry.oldKey, entry.wasPinned);
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) continue;
+            NodeRecord rec = nodes.valueAt(i);
+            int was = rec.hasFlag(TextMeasureCache.NF_IMAGE_RELEASE)
+                ? TextMeasureCache.assetOp(rec.state, 11, 0, 0, 0f) : 0;
+            if (was > 0) {
+                releaseImageKey(rec.retiredImageKey, (was & 2) != 0);
+                rec.retiredImageKey = null;
+            }
         }
-        /* Phase 3: apply placeholders and enqueue cache misses off-Looper. */
-        for (int i = 0; i < dirty.size(); i++) {
-            final DirtyImageCommit entry = dirty.get(i);
-            if (entry.hitCache) continue;
-            final NodeRecord rec = entry.rec;
+        /* Phase 3: apply placeholders and enqueue cache misses off-Looper (asset op 12 pops the fetch mark). */
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) continue;
+            final long nodeId = nodes.keyAt(i);
+            final NodeRecord rec = nodes.valueAt(i);
+            if (!rec.hasFlag(TextMeasureCache.NF_IMAGE_FETCH)
+                    || TextMeasureCache.assetOp(rec.state, 12, 0, 0, 0f) <= 0) continue;
             applyImagePlaceholderIfReady(rec);
-            if (entry.newKey == null) continue;
+            final AlienImageLruCache.Key newKey = rec.committedImageKey;
+            if (newKey == null) continue;
             final long reqGen = rec.imageRequestGen;
-            imageLoader.enqueuePostCommit(codeEpoch, viewEpoch, entry.nodeId, reqGen, entry.newKey,
+            imageLoader.enqueuePostCommit(codeEpoch, viewEpoch, nodeId, reqGen, newKey,
                 new AndroidWave3ImageLoader.PublishCallback() {
                     @Override
                     public void onBitmapReady(long ig, long ce, long ve, long nid, long rg,
@@ -1047,9 +1014,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         AlienImageLruCache.Key oldKey = rec.committedImageKey;
         rec.committedImageKey = null;
         decCommittedImageRef(oldKey);
-        releaseImageKey(oldKey, (was & 1) != 0);
+        releaseImageKey(oldKey, was > 0 && (was & 1) != 0);
         rec.pendingImageKey = null;
-        if ((was & 2) != 0) {
+        if (was > 0 && (was & 2) != 0) {
             dirtyImageCount--;
         }
     }
@@ -1090,10 +1057,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             /* Pass 2 prepares candidate and clears old image without launching any background job. */
             applyImagePlaceholderIfReady(rec);
             rec.pendingImageKey = nextKey;
-            if (!rec.hasFlag(TextMeasureCache.NF_IMAGE_DIRTY)) {
-                rec.setFlag(TextMeasureCache.NF_IMAGE_DIRTY, true);
-                dirtyImageCount++;
-            }
+            /* Asset op 8 sets NF_IMAGE_DIRTY and returns 1 only on a clean -> dirty transition. */
+            if (TextMeasureCache.assetOp(rec.state, 8, 0, 0, 0f) == 1) dirtyImageCount++;
         }
     }
 
@@ -1175,13 +1140,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         if (rec.kind == AmProtocol.VIEW_IMAGE) {
             stageNodeImageCandidate(rec);
-            if (profile != AmProtocol.PROFILE_WAVE3_V1 && !rec.isIcon
-                    && rec.assetId != null && !rec.assetId.isEmpty()
-                    && !rec.assetId.startsWith("icon:")
-                    && !pendingAssetNodes.contains(id)
+            if (profile != AmProtocol.PROFILE_WAVE3_V1 && !pendingAssetNodes.contains(id)
                     && rec.hasFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET)
                     && TextMeasureCache.assetOp(rec.state, 6, 0, 0, density) == 1) {
-                /* Bundled and the frame's density bucket exceeds max(loaded, pending) (am_sdk_s_asset_op 6). */
+                /* Bundled (a non-empty, non-icon asset id) and the frame's density bucket exceeds max(loaded,
+                 * pending) (am_sdk_s_asset_op 6). */
                 if (applyBatchDepth > 0) {
                     pendingAssetNodes.add(id);
                 } else {
