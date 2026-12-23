@@ -5,7 +5,9 @@
 ;;; checks, ADRS v2 batch walker, EOF probe), the plaintext suspect-log frame scan, the public
 ;;; `adm_hc_verify_adrs_step` io marshalling, the GC host-codec engine file-name / log-sequence checks plus
 ;;; checkpoint response name extraction, the obsolete-file name filter plus MvStr list walk, and the open-phase
-;;; OP-LOAD plan (host mmap, small read, chunk streaming, sealed open/unseal) from ext/db_mobile/core/adm_core.c.
+;;; OP-LOAD plan (host mmap, small read, chunk streaming, sealed open/unseal), and the OP-MAINTAIN checkpoint
+;;; persist plan (chunk streaming, write, flush, readback or mmap attach, seal + reopen verify) from
+;;; ext/db_mobile/core/adm_core.c.
 ;;; Leaves never call C; the C shell performs each requested bounded pread, CRC32C span, structural validator,
 ;;; store, seal, or engine call.
 
@@ -754,5 +756,250 @@
   (let ((k i64 (call-leaf adm_s_ld_step ws rc rq)))
     (if (= k 1)
       (if (= (call-leaf adm_s_ld_req_ok ws rq) 0) (set! k -1)))
+    (if (!= k 1) (ptr-put-i64! ws 0 -1))
+    (return k)))
+
+;; ---------------------------------------------------------------------------
+;; Section 8: Checkpoint Persist Plan Walker
+;; ---------------------------------------------------------------------------
+;; Zero-GC port of the adm_core.c OP-MAINTAIN checkpoint persist plan (ckpt_persist_unsealed_locked,
+;; ckpt_persist_sealed_locked, ckpt_write_plain_seg, ckpt_write_verify_sealed_seg, stream_ckpt_seg, and the call-site
+;; entry cancel check; the final cancel check stays in C after the register copy is wiped). Files f: 0 ROWS segment,
+;; 1 REGISTERS segment, 2 new log header.
+;; Walker state ws[0..18) (int64 slots, caller-zeroed): ws[0] phase; inputs ws[1] flags (bit 0 sealed, bit 1 flush,
+;;   bit 2 host mmap active, bit 3 reg present, bit 4 new log present, bit 5 ADMS v2 cap), ws[2] seg inline bytes,
+;;   ws[3] reg inline bytes (0 streams the file), ws[4] seg expected length, ws[5] seg CRC32C, ws[6] reg expected
+;;   length, ws[7] reg CRC32C, ws[8] seg row format, ws[9] mapped segment count; caller results ws[10] byte count
+;;   (chunk, sealed write, or file size), ws[16] chunk total, ws[17] chunk done flag; ws[11] seg bytes written, ws[12]
+;;   sealed kind, ws[13] sealed bytes written, ws[14] stream offset, ws[15] stream total (0 until the first chunk).
+;; Request rq[0..6) = {op, f, a, b, c, d}: op 0 rc = 1 iff a checkpoint cancel is pending; op 1 rc = write file f from
+;;   its inline source; op 2 rc = one OP-CHECKPOINT-READ-CHUNK of f at offset b (expected total c, -1 on the first
+;;   chunk; max total d) into the file (a = 0) or the heap plaintext (a = 1); op 3 rc = flush f; op 4 close f when
+;;   a = 1, run the post-flush test hook, rc = 0; op 5 rc = unsealed readback of f (fmt a, kind b, length c, CRC d);
+;;   op 6 rc = host mmap attach of the seg (sk b, length c); op 7 rc = 1 iff source a (0 inline, 1 heap, 2 heap then
+;;   wiped) is valid sealed-inner ADMS v1 of kind b, length c, CRC d; op 8 rc = ADMS kind of source a (0..6); op 9 rc =
+;;   seal source a as kind b (heap wiped after) and write it to f; op 10 rc = file size status of f; op 11 rc = sealed
+;;   open of f (kind b, c bytes) into the heap; op 12 rc = sealed manifest status.
+;; Phases: 1 cancel; unsealed 2..15 (seg 2..5, cancel 6, reg 7..11, cancel 12, seg check 13, new log 14..15); sealed
+;;   seg 20..29, cancel 30, reg 32..41, manifest 42. A streamed file alternates a cancel check and one chunk. An
+;;   outstanding phase must re-emit its request under the current flags (else -1), so an unreachable or skipped phase
+;;   (unsealed 16..19, sealed 2..19 or 31, a phase past 42, an absent file) fails closed. AdmStatus values used: 0 OK,
+;;   -1 BAD_ARG, -2 BAD_RECORD, -6 CORRUPT, -11 CAPACITY_EXCEEDED, -20 BUSY.
+
+;; Emit one persist request rq[0..6) for file f, store the next phase in ws[0], and return 1.
+(def- adm_s_cp_req ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (ph i64) (op i64) (f i64) (a i64) (b i64) (c i64)
+                   (d i64)) -> i64
+  (ptr-put-i64! rq 0 op)
+  (ptr-put-i64! rq 1 f)
+  (ptr-put-i64! rq 2 a)
+  (ptr-put-i64! rq 3 b)
+  (ptr-put-i64! rq 4 c)
+  (ptr-put-i64! rq 5 d)
+  (ptr-put-i64! ws 0 ph)
+  (return 1))
+
+;; Result class of phase p: 1 cancel check (1, 6, 12, 30, the sealed stream checks 20 and 32, and unsealed 2 or 7
+;; when that file streams), 2 sealed-inner verify (22, 29, 34, 41), 3 kind detect (23, 35), 4 chunk (3, 8, 21,
+;; 33), else 0 (AdmStatus).
+(def- adm_s_cp_kind ((ws (ptr i64 mut)) (p i64)) -> i64
+  (if (or (= p 1) (= p 6) (= p 12) (= p 30) (= p 20) (= p 32)) (return 1))
+  (if (and (= p 2) (= (ptr-load-i64 ws 2) 0)) (return 1))
+  (if (and (= p 7) (= (ptr-load-i64 ws 3) 0)) (return 1))
+  (if (or (= p 22) (= p 29) (= p 34) (= p 41)) (return 2))
+  (if (or (= p 23) (= p 35)) (return 3))
+  (return (if (or (= p 3) (= p 8) (= p 21) (= p 33)) 4 0)))
+
+;; Consume one OK chunk result of chunk phase ph: the chunk ws[10] bytes at offset ws[14] of total ws[16] (done flag
+;; ws[17]) must satisfy 1 <= total <= max (67108948 heap, 67113060 file), a known total ws[15], offset <= total, bytes
+;; in 0..total - offset, and bytes > 0 unless done, else -2. Advances the stream; an unfinished stream rewinds ws[0] so
+;; the next phase is its cancel check, and a finished one must end exactly at the total (else -2), records the
+;; unsealed seg bytes written (phase 3), and resets the stream. Returns 0 to continue.
+(def- adm_s_cp_chunk_done ((ws (ptr i64 mut)) (ph i64)) -> i64
+  (let ((n i64 (ptr-load-i64 ws 10)) (tot i64 (ptr-load-i64 ws 16)) (off i64 (ptr-load-i64 ws 14))
+        (et i64 (ptr-load-i64 ws 15)) (mx i64 (if (>= ph 20) 67108948 67113060)))
+    (if (or (< off 0) (< n 0) (< tot 1) (> tot mx) (and (= n 0) (= (ptr-load-i64 ws 17) 0))) (return -2))
+    (if (or (and (!= et 0) (!= tot et)) (> off tot) (> n (- tot off))) (return -2))
+    (ptr-put-i64! ws 14 (+ off n))
+    (ptr-put-i64! ws 15 tot)
+    (if (= (ptr-load-i64 ws 17) 0) (progn (ptr-put-i64! ws 0 (- ph 2)) (return 0)))
+    (if (!= (+ off n) tot) (return -2))
+    (if (= ph 3) (ptr-put-i64! ws 11 tot))
+    (ptr-put-i64! ws 14 0)
+    (ptr-put-i64! ws 15 0)
+    (return 0)))
+
+;; Consume result rc of the request emitted at phase ph: a pending cancel rejects with -20 (BUSY), a failed verify
+;; with -6, a detected kind outside 0..6 or a positive status with -1, and a negative status passes through. Records
+;; the inline seg bytes written (phase 2), chunk progress, the sealed bytes written (24, 36), and rejects a sealed
+;; file size that is 0, above 67371192, or unequal to the sealed bytes written with -6 (27, 39). Returns 0 to continue.
+(def- adm_s_cp_done ((ws (ptr i64 mut)) (ph i64) (rc i64)) -> i64
+  (let ((k i64 (call-leaf adm_s_cp_kind ws ph)) (n i64 (ptr-load-i64 ws 10)))
+    (if (= k 1) (return (cond
+                          ((= rc 0) 0)
+                          ((= rc 1) -20)
+                          (t -1))))
+    (if (= k 2) (return (if (= rc 1) 0 -6)))
+    (if (= k 3)
+      (progn
+        (if (or (< rc 0) (> rc 6)) (return -1))
+        (ptr-put-i64! ws 12 (if (= rc 0) (if (>= ph 32) 3 2) rc))
+        (return 0)))
+    (if (!= rc 0) (return (if (< rc 0) rc -1)))
+    (if (= k 4) (return (call-leaf adm_s_cp_chunk_done ws ph)))
+    (if (= ph 2) (ptr-put-i64! ws 11 (ptr-load-i64 ws 2)))
+    (if (or (= ph 24) (= ph 36)) (ptr-put-i64! ws 13 n))
+    (if (or (= ph 27) (= ph 39))
+      (if (or (!= n (ptr-load-i64 ws 13)) (= n 0) (u> n 67371192)) (return -6)))
+    (return 0)))
+
+;; Emit the next chunk request of file f at phase p into the file (heap 0) or the heap plaintext (heap 1).
+(def- adm_s_cp_chunk ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64) (f i64) (heap i64)) -> i64
+  (let ((et i64 (ptr-load-i64 ws 15)))
+    (return (call-leaf adm_s_cp_req ws rq p 2 f heap (ptr-load-i64 ws 14) (if (= et 0) -1 et)
+                       (if (= heap 0) 67113060 67108948)))))
+
+;; Seg verification phase 13: with host mmap active, attach the n = ws[11] written bytes as ROWS (sk 2, plus the
+;; 256 ADMS v2 cap flag) when 84 <= n <= 67113060 (else -6) and fewer than 448 segments are mapped (else -11);
+;; otherwise request the unsealed readback of the seg.
+(def- adm_s_cp_seg_check ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((fl i64 (ptr-load-i64 ws 1)) (n i64 (ptr-load-i64 ws 11)))
+    (if (= (bit-and fl 4) 0)
+      (return (call-leaf adm_s_cp_req ws rq 13 5 0 (ptr-load-i64 ws 8) 2 (ptr-load-i64 ws 4) (ptr-load-i64 ws 5))))
+    (if (or (u< n 84) (u> n 67113060)) (return -6))
+    (if (u>= (ptr-load-i64 ws 9) 448) (return -11))
+    (return (call-leaf adm_s_cp_req ws rq 13 6 0 0 (if (= (bit-and fl 32) 0) 2 258) n 0))))
+
+;; Unsealed phases 2..15: write (inline) or stream (cancel check + chunk) the seg (2..3) and reg (7..8), flush and
+;; close + hook each (4..5, 9..10), read the reg back (11), check the seg (13), write and flush the new log header
+;; (14..15), with cancel checks at 6 and 12. Returns 1 when a request is emitted, 0 when phase p is skipped, or
+;; a negative AdmStatus.
+(def- adm_s_cp_plain ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
+  (let* ((fl i64 (ptr-load-i64 ws 1))
+         (f i64 (cond
+                  ((and (>= p 7) (<= p 11)) 1)
+                  ((>= p 14) 2)
+                  (t 0)))
+         (inl i64 (if (= f 2) 1 (ptr-load-i64 ws (+ 2 f)))))
+    (if (or (= p 6) (= p 12)) (return (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0)))
+    (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
+    (if (and (= f 2) (= (bit-and fl 16) 0)) (return 0))
+    (if (or (= p 4) (= p 9) (= p 15))
+      (return (if (= (bit-and fl 2) 0) 0 (call-leaf adm_s_cp_req ws rq p 3 f 0 0 0 0))))
+    (if (or (= p 5) (= p 10)) (return (call-leaf adm_s_cp_req ws rq p 4 f 1 0 0 0)))
+    (if (= p 11) (return (call-leaf adm_s_cp_req ws rq 11 5 1 1 3 (ptr-load-i64 ws 6) (ptr-load-i64 ws 7))))
+    (if (= p 13) (return (call-leaf adm_s_cp_seg_check ws rq)))
+    (if (or (= p 3) (= p 8)) (return (if (!= inl 0) 0 (call-leaf adm_s_cp_chunk ws rq p f 0))))
+    (if (!= inl 0) (return (call-leaf adm_s_cp_req ws rq p 1 f 0 0 0 0)))
+    (return (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0))))
+
+;; Sealed phases 20..29 (seg) and 32..41 (reg): stream into the heap (cancel check + chunk) when the file has no
+;; inline source, verify the sealed-inner plaintext, detect its kind, seal and write it, flush, run the hook, size the
+;; file, reopen it, and verify the reopened plaintext (wiped after); 30 is a cancel check and 42 seals the manifest.
+;; Returns 1 when a request is emitted, 0 when phase p is skipped, or a negative AdmStatus.
+(def- adm_s_cp_sealed ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
+  (if (= p 30) (return (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0)))
+  (if (= p 42) (return (call-leaf adm_s_cp_req ws rq 42 12 0 0 0 0 0)))
+  (if (= p 31) (return 0))
+  (let* ((fl i64 (ptr-load-i64 ws 1))
+         (f i64 (if (>= p 32) 1 0))
+         (o i64 (- p (+ 20 (* 12 f))))
+         (src i64 (if (= (ptr-load-i64 ws (+ 2 f)) 0) 1 0))
+         (el i64 (ptr-load-i64 ws (+ 4 (* 2 f))))
+         (ec i64 (ptr-load-i64 ws (+ 5 (* 2 f)))))
+    (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
+    (if (< o 2)
+      (return (cond
+                ((= src 0) 0)
+                ((= o 0) (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0))
+                (t (call-leaf adm_s_cp_chunk ws rq p f 1)))))
+    (if (= o 2) (return (call-leaf adm_s_cp_req ws rq p 7 f src (+ 2 f) el ec)))
+    (if (= o 3) (return (call-leaf adm_s_cp_req ws rq p 8 f src 0 0 0)))
+    (if (= o 4) (return (call-leaf adm_s_cp_req ws rq p 9 f src (ptr-load-i64 ws 12) 0 0)))
+    (if (= o 5) (return (if (= (bit-and fl 2) 0) 0 (call-leaf adm_s_cp_req ws rq p 3 f 0 0 0 0))))
+    (if (= o 6) (return (call-leaf adm_s_cp_req ws rq p 4 f 0 0 0 0)))
+    (if (= o 7) (return (call-leaf adm_s_cp_req ws rq p 10 f 0 0 0 0)))
+    (if (= o 8) (return (call-leaf adm_s_cp_req ws rq p 11 f 0 (ptr-load-i64 ws 12) (ptr-load-i64 ws 13) 0)))
+    (return (call-leaf adm_s_cp_req ws rq p 7 f 2 (+ 2 f) el ec))))
+
+;; Emit the first request of phase p (1 for both programs, unsealed 2..15, sealed 20..42) under sealed flag sealed.
+;; Returns 1 when a request is emitted, 0 when phase p is skipped or outside the program, or a negative AdmStatus.
+(def- adm_s_cp_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (sealed i64) (p i64)) -> i64
+  (return (cond
+            ((= p 1) (call-leaf adm_s_cp_req ws rq 1 0 0 0 0 0 0))
+            ((and (= sealed 0) (>= p 2) (<= p 15)) (call-leaf adm_s_cp_plain ws rq p))
+            ((and (!= sealed 0) (>= p 20) (<= p 42)) (call-leaf adm_s_cp_sealed ws rq p))
+            (t 0))))
+
+;; One persist transition: re-emit the outstanding phase ws[0] (none on entry, phase 0), rejecting with -1 unless it
+;; still emits a request (a phase outside 0..42, of the other program, or skipped under the current flags), consume rc
+;; for it, then emit the first request of a later phase, or finish with 0 after phase 42. At most 43 phase probes per
+;; call (O(1)).
+(def- adm_s_cp_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (let ((ph i64 (ptr-load-i64 ws 0)) (sealed i64 (bit-and (ptr-load-i64 ws 1) 1)))
+    (if (or (< ph 0) (> ph 42)) (return -1))
+    (if (> ph 0)
+      (progn
+        (if (!= (call-leaf adm_s_cp_emit ws rq sealed ph) 1) (return -1))
+        (let ((r i64 (call-leaf adm_s_cp_done ws ph rc)))
+          (if (!= r 0) (return r)))))
+    (let ((p i64 (+ (ptr-load-i64 ws 0) 1)))
+      (while (<= p 42)
+        (let ((r i64 (call-leaf adm_s_cp_emit ws rq sealed p)))
+          (if (!= r 0) (return r)))
+        (set! p (+ p 1)))
+      (return 0))))
+
+;; 1 iff the op 2 chunk request (heap a, offset b, expected total c, max total d) is consistent with sealed: into the
+;; heap iff sealed, d the max total mx (67108948 heap, 67113060 file), 0 <= b <= mx regardless of c, and either the
+;; first chunk (c = -1, b = 0) or a known total c in b..mx.
+(def- adm_s_cp_chunk_ok ((sealed i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (let ((mx i64 (if (= sealed 0) 67113060 67108948)))
+    (if (or (!= a sealed) (!= d mx) (< b 0) (> b mx)) (return 0))
+    (if (= c -1) (return (if (= b 0) 1 0)))
+    (return (if (or (< c b) (> c mx)) 0 1))))
+
+;; 1 iff request rq[0..6) is consistent with the program flags ws[1]: op 0..12 on file 0..2, the reg only when present,
+;; the new log only for unsealed writes and flushes when present; op 0 on file 0; op 1 only unsealed from the inline
+;; source; op 2 per adm_s_cp_chunk_ok; op 4 closing (a = 1) iff unsealed; ops 5..6 only unsealed (5 fmt 1..2 with kind
+;; 2 on the seg or 3 on the reg, 6 on the seg with sk 2 or 258 and 84..67113060 bytes); ops 7..12 only sealed (7 source
+;; 0..2, 8..9 source 0..1, 9 and 11 kind 1..6, 11 size 1..67371192, 12 on file 0).
+(def- adm_s_cp_req_ok ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((op i64 (ptr-load-i64 rq 0)) (f i64 (ptr-load-i64 rq 1)) (a i64 (ptr-load-i64 rq 2))
+        (b i64 (ptr-load-i64 rq 3)) (c i64 (ptr-load-i64 rq 4)) (fl i64 (ptr-load-i64 ws 1)))
+    (let ((sealed i64 (bit-and fl 1)))
+      (if (or (< op 0) (> op 12) (< f 0) (> f 2)) (return 0))
+      (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
+      (if (= f 2)
+        (if (or (= (bit-and fl 16) 0) (!= sealed 0) (and (!= op 1) (!= op 3))) (return 0)))
+      (if (= op 0) (return (if (= f 0) 1 0)))
+      (if (= op 1) (return (if (and (= a 0) (= sealed 0)) 1 0)))
+      (if (= op 2) (return (call-leaf adm_s_cp_chunk_ok sealed a b c (ptr-load-i64 rq 5))))
+      (if (= op 3) (return 1))
+      (if (= op 4) (return (if (= a (- 1 sealed)) 1 0)))
+      (if (<= op 6)
+        (progn
+          (if (!= sealed 0) (return 0))
+          (if (= op 5) (return (if (or (< a 1) (> a 2) (!= b (+ 2 f))) 0 1)))
+          (return (if (or (!= f 0) (and (!= b 2) (!= b 258)) (u< c 84) (u> c 67113060)) 0 1))))
+      (if (= sealed 0) (return 0))
+      (if (= op 7) (return (if (or (< a 0) (> a 2)) 0 1)))
+      (if (or (= op 8) (= op 9))
+        (if (or (< a 0) (> a 1)) (return 0)))
+      (if (or (= op 9) (= op 11))
+        (if (or (< b 1) (> b 6)) (return 0)))
+      (if (= op 11) (return (if (or (< c 1) (> c 67371192)) 0 1)))
+      (if (= op 12) (return (if (= f 0) 1 0)))
+      (return 1))))
+
+;; Advance the checkpoint persist plan given the previous request result rc (ignored on entry). Returns 1 with
+;; rq[0..6) set (perform the request), 0 once every file is persisted and verified, or a negative AdmStatus. Every
+;; emitted request is re-validated (adm_s_cp_req_ok). Fails closed (-1) on null ws/rq; terminal results latch
+;; ws[0] = -1.
+(def adm_s_ckpt_persist_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (if (ptr-null? ws) (return -1))
+  (if (ptr-null? rq) (progn (ptr-put-i64! ws 0 -1) (return -1)))
+  (let ((k i64 (call-leaf adm_s_cp_step ws rc rq)))
+    (if (= k 1)
+      (if (= (call-leaf adm_s_cp_req_ok ws rq) 0) (set! k -1)))
     (if (!= k 1) (ptr-put-i64! ws 0 -1))
     (return k)))

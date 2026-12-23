@@ -3269,45 +3269,6 @@ int32_t adm_db_flush(AdmDbHandle *h, uint64_t *out_flushed_lsn) {
     return st;
 }
 
-/* Stream one checkpoint output segment via OP-CHECKPOINT-READ-CHUNK into a store file (out_buf==NULL) or heap buffer. */
-static int32_t stream_ckpt_seg(AdmDbHandle *h, const char *name, uint8_t **out_buf, uint64_t *out_len) {
-    if (out_buf != NULL) *out_buf = NULL;
-    if (out_len != NULL) *out_len = 0u;
-    uint64_t max_tot = (out_buf != NULL) ? ADM_ADMS_MAX_FILE_BYTES : ADM_ADMS_V2_MAX_FILE_BYTES;
-    uint8_t *buf = NULL;
-    uint64_t off = 0u;
-    int64_t exp_tot = -1;
-    bool done = false;
-    int32_t err = ADM_OK;
-    size_t nlen = strlen(name);
-    while (!done) {
-        if (db_ckpt_cancel_requested(h)) { err = ADM_ERR_BUSY; goto fail; }
-        int64_t rv[2] = { (int64_t)off, (int64_t)ADM_LOAD_CHUNK_BYTES };
-        uint8_t *resp = NULL; size_t rlen = 0u; uint32_t admr_st = 999u; AdmMvCur cur;
-        int32_t st = send_enc_op_scratch(h, ADM_OP_CHECKPOINT_READ_CHUNK, 4, rv, (const uint8_t *)name, nlen, &resp, &rlen, &admr_st, &cur);
-        if (st != ADM_OK || admr_st != ADM_ADMR_STATUS_OK) { err = (st != ADM_OK) ? st : map_admr_status(admr_st); goto fail; }
-        int64_t cv[4] = {0};
-        if (adm_s_parse_ckpt_chunk_resp(cur.p, (int64_t)cur.len, exp_tot, (int64_t)off, (int64_t)max_tot, cv) == 0) { err = ADM_ERR_BAD_RECORD; goto fail; }
-        const uint8_t *ch_p = cur.p + (size_t)cv[0]; size_t ch_n = (size_t)cv[1]; done = (cv[3] != 0);
-        if (exp_tot < 0) {
-            exp_tot = cv[2];
-            if (out_buf != NULL && (buf = (uint8_t *)malloc((size_t)exp_tot)) == NULL) { err = ADM_ERR_CAPACITY_EXCEEDED; goto fail; }
-        }
-        if (ch_n > 0u) {
-            if (out_buf != NULL) memcpy(buf + off, ch_p, ch_n);
-            else if ((st = (int32_t)adm_store_handle_write_file(&h->store_h, name, off, ch_p, ch_n, (off == 0u))) != ADM_OK) { err = st; goto fail; }
-            off += (uint64_t)ch_n;
-        }
-    }
-    if (exp_tot <= 0 || off != (uint64_t)exp_tot) { err = ADM_ERR_BAD_RECORD; goto fail; }
-    if (out_buf != NULL) *out_buf = buf;
-    if (out_len != NULL) *out_len = off;
-    return ADM_OK;
-fail:
-    if (buf != NULL && off > 0u) adm_seal_wipe_bytes(buf, (size_t)off);
-    free(buf); return err;
-}
-
 /* Abandon an in-flight pre-manifest checkpoint (actions 3 + 4) so engine state &
  * storage-ledger accounting never wedge. Enforces S6 revoke-before-unlink (Opus H9, M10, M11; Sol #2, #15). */
 static void abandon_checkpoint_locked_ex(AdmDbHandle *h, const char *seg_name, const char *reg_name,
@@ -3416,119 +3377,125 @@ int32_t adm_db_set_seg_format(AdmDbHandle *h, int32_t seg_format) {
     return st;
 }
 
-static int32_t ckpt_write_verify_sealed_seg(AdmDbHandle *h, const char *name,
-                                            const uint8_t *inline_bytes, size_t inline_len,
-                                            int32_t exp_kind, uint64_t exp_len, uint32_t exp_crc, bool do_flush) {
-    uint8_t *plain = NULL, *s_seg = NULL, *pt_rb = NULL;
-    const uint8_t *src = inline_bytes;
-    size_t src_len = inline_len, s_len = 0u, pt_rb_len = 0u;
-    uint64_t disk_expected = 0u, disk_sz = 0u, stream_n = 0u;
-    int64_t skind = exp_kind;
-    int32_t st = ADM_OK;
-    if (src_len == 0u) {
-        st = stream_ckpt_seg(h, name, &plain, &stream_n);
-        src = plain; src_len = (size_t)stream_n;
-    }
-    if (st == ADM_OK && adm_hc_verify_sealed_inner_v1(src, src_len, exp_kind, exp_len, exp_crc) != 1)
-        st = ADM_ERR_CORRUPT;
-    if (st == ADM_OK) {
-        int64_t det = adm_s_admn_seg_meta_and_seal(2, src, (int64_t)src_len, NULL, 0, NULL);
-        if (det != 0) skind = det;
-        st = seal_segment_alloc(h->shell, h->seal_kr, skind, name, src, src_len, &s_seg, &s_len);
-        if (st == ADM_OK) {
-            disk_expected = (uint64_t)s_len;
-            st = (int32_t)adm_store_handle_write_file(&h->store_h, name, 0u, s_seg, s_len, true);
-            free(s_seg);
+/* Wipe the *fill initialized bytes of checkpoint heap plaintext *p, free it, and zero its capacity *cap and fill. */
+static void ckpt_heap_drop(uint8_t **p, size_t *cap, size_t *fill) {
+    if (*p != NULL) adm_seal_wipe_bytes(*p, *fill);
+    free(*p);
+    *p = NULL;
+    *cap = 0u;
+    *fill = 0u;
+}
+
+/* Persist one parsed checkpoint as planned and re-validated by adm_s_ckpt_persist_walk (adm_core_s.aln): C runs each
+ * request rq = {op, f, a, b, c, d} on files nm[f] with inline sources src[f] of srcn[f] bytes (0 streams) and one heap
+ * plaintext hp of hcap bytes whose first hfill bytes are initialized (wiped on release). */
+static int32_t ckpt_persist_locked(AdmDbHandle *h, char nm[3][64], const uint8_t *const src[3], const size_t srcn[3],
+                                   const int64_t *mo, uint8_t **man, bool do_flush) {
+    int64_t ws[18] = { 0, (h->sealed ? 1 : 0) | (do_flush ? 2 : 0) | (h->mmap_active ? 4 : 0) |
+                          (nm[1][0] != '\0' ? 8 : 0) | (nm[2][0] != '\0' ? 16 : 0) |
+                          ((((uint16_t)mo[4] & ADM_ADMN_FEAT_ADMS_V2) != 0u) ? 32 : 0),
+                       (int64_t)srcn[0], (int64_t)srcn[1], mo[0], mo[1], mo[2], mo[3], mo[5],
+                       (int64_t)atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) };
+    int64_t rq[6] = { 0 }, rc = 0, k = 0;
+    uint8_t *hp = NULL, *sb = NULL;
+    size_t hcap = 0u, hfill = 0u, sn = 0u;
+    while ((k = adm_s_ckpt_persist_walk(ws, rc, rq)) == 1) {
+        const char *name = nm[rq[1]];
+        const uint8_t *s = (rq[2] == 0) ? src[rq[1]] : hp;
+        size_t n = (rq[2] == 0) ? srcn[rq[1]] : hfill;
+        switch (rq[0]) {
+        case 0:
+            rc = db_ckpt_cancel_requested(h) ? 1 : 0;
+            break;
+        case 1:
+            rc = (int64_t)adm_store_handle_write_file(&h->store_h, name, 0u, s, n, true);
+            break;
+        case 2: { /* One OP-CHECKPOINT-READ-CHUNK at offset rq[3] into the file (a = 0) or the heap (a = 1). */
+            int64_t rv[2] = { rq[3], (int64_t)ADM_LOAD_CHUNK_BYTES }, cv[4] = { 0 };
+            uint8_t *resp = NULL;
+            size_t rlen = 0u;
+            uint32_t admr_st = 999u;
+            AdmMvCur cur;
+            rc = send_enc_op_scratch(h, ADM_OP_CHECKPOINT_READ_CHUNK, 4, rv, (const uint8_t *)name, strlen(name),
+                                     &resp, &rlen, &admr_st, &cur);
+            if (rc == ADM_OK && admr_st != ADM_ADMR_STATUS_OK) rc = map_admr_status(admr_st);
+            if (rc == ADM_OK && adm_s_parse_ckpt_chunk_resp(cur.p, (int64_t)cur.len, rq[4], rq[3], rq[5], cv) == 0)
+                rc = ADM_ERR_BAD_RECORD;
+            if (rc == ADM_OK && rq[2] != 0 && (rq[4] < 0 || hcap != (size_t)cv[2])) {
+                ckpt_heap_drop(&hp, &hcap, &hfill);
+                if ((hp = (uint8_t *)malloc((size_t)cv[2])) == NULL) rc = ADM_ERR_CAPACITY_EXCEEDED;
+                else hcap = (size_t)cv[2];
+            }
+            if (rc == ADM_OK && cv[1] > 0 && rq[2] != 0)
+                memcpy(hp + (size_t)rq[3], cur.p + (size_t)cv[0], (size_t)cv[1]);
+            else if (rc == ADM_OK && cv[1] > 0)
+                rc = (int64_t)adm_store_handle_write_file(&h->store_h, name, (uint64_t)rq[3], cur.p + (size_t)cv[0],
+                                                          (size_t)cv[1], rq[3] == 0);
+            if (rc == ADM_OK && rq[2] != 0) hfill = (size_t)rq[3] + (size_t)cv[1];
+            ws[10] = cv[1];
+            ws[16] = cv[2];
+            ws[17] = cv[3];
+            break;
         }
-    }
-    if (plain != NULL) adm_seal_wipe_bytes(plain, src_len);
-    free(plain);
-    if (st == ADM_OK && do_flush) st = (int32_t)adm_store_handle_flush_file(&h->store_h, name);
+        case 3:
+            rc = (int64_t)adm_store_handle_flush_file(&h->store_h, name);
+            break;
+        case 4:
+            if (rq[2] != 0) (void)adm_store_handle_close_file(&h->store_h, name);
 #ifdef ADM_ENABLE_TEST_HOOKS
-    if (st == ADM_OK && g_ckpt_post_flush_hook != NULL) g_ckpt_post_flush_hook(h, name, g_ckpt_post_flush_ctx);
+            if (g_ckpt_post_flush_hook != NULL) g_ckpt_post_flush_hook(h, name, g_ckpt_post_flush_ctx);
 #endif
-    if (st == ADM_OK) st = (int32_t)adm_store_handle_file_size(&h->store_h, name, &disk_sz);
-    int64_t sv[3] = { 1, (int64_t)disk_sz, (int64_t)disk_expected };
-    if (st == ADM_OK) st = (int32_t)adm_s_core_op_guard(6, sv, NULL);
-    if (st == ADM_OK) {
-        st = seal_open_segment_from_file(h->shell, &h->store_h, h->seal_kr, skind, name, disk_sz, true, &pt_rb, &pt_rb_len);
-        if (st == ADM_OK && adm_hc_verify_sealed_inner_v1(pt_rb, pt_rb_len, exp_kind, exp_len, exp_crc) != 1)
-            st = ADM_ERR_CORRUPT;
-        if (pt_rb != NULL) adm_seal_wipe_bytes(pt_rb, pt_rb_len);
-        free(pt_rb);
-    }
-    return st;
-}
-
-static int32_t ckpt_write_plain_seg(AdmDbHandle *h, const char *name,
-                                    const uint8_t *bytes, size_t bytes_n, bool do_flush, uint64_t *out_len) {
-    int32_t st = (bytes != NULL && bytes_n > 0u)
-        ? (int32_t)adm_store_handle_write_file(&h->store_h, name, 0u, bytes, bytes_n, true)
-        : stream_ckpt_seg(h, name, NULL, out_len);
-    if (st == ADM_OK && do_flush) st = (int32_t)adm_store_handle_flush_file(&h->store_h, name);
-    if (st == ADM_OK) (void)adm_store_handle_close_file(&h->store_h, name);
-#ifdef ADM_ENABLE_TEST_HOOKS
-    if (st == ADM_OK && g_ckpt_post_flush_hook != NULL) g_ckpt_post_flush_hook(h, name, g_ckpt_post_flush_ctx);
-#endif
-    return st;
-}
-
-static int32_t ckpt_persist_sealed_locked(AdmDbHandle *h, const char *seg_name,
-                                          const uint8_t *seg_p, size_t seg_n, uint64_t exp_seg_len, uint32_t exp_seg_crc,
-                                          const char *reg_name, const uint8_t *reg_copy, size_t reg_n,
-                                          uint64_t exp_reg_len, uint32_t exp_reg_crc,
-                                          uint8_t **man_copy, bool do_flush) {
-    int32_t st = ckpt_write_verify_sealed_seg(h, seg_name, seg_p, seg_n, ADM_SEG_KIND_ROWS,
-                                              exp_seg_len, exp_seg_crc, do_flush);
-    if (st == ADM_OK && db_ckpt_cancel_requested(h)) return ADM_ERR_BUSY;
-    if (st == ADM_OK && reg_name[0] != '\0') {
-        st = ckpt_write_verify_sealed_seg(h, reg_name, reg_copy, reg_n, ADM_SEG_KIND_REGISTERS,
-                                          exp_reg_len, exp_reg_crc, do_flush);
-    }
-    if (st == ADM_OK) {
-        uint8_t pairs[ADM_MAX_LOGS * 32u];
-        int64_t lc = (int64_t)h->seal_log_count;
-        uint8_t *sealed_man = NULL;
-        st = (adm_s_seal_pack_req(pairs, (int64_t)sizeof(pairs), 0, &lc, (const uint8_t *)h->seal_logs, (int64_t)sizeof(h->seal_logs)) >= 0)
-                 ? seal_manifest_alloc(h->shell, h->seal_kr, *man_copy, pairs, h->seal_log_count, &sealed_man)
-                 : ADM_ERR_CORRUPT;
-        adm_seal_wipe_bytes(pairs, sizeof(pairs));
-        if (st == ADM_OK) { free(*man_copy); *man_copy = sealed_man; }
-    }
-    return st;
-}
-
-static int32_t ckpt_persist_unsealed_locked(AdmDbHandle *h, const char *seg_name,
-                                            const uint8_t *seg_p, size_t seg_n, uint64_t exp_seg_len, uint32_t exp_seg_crc,
-                                            uint16_t pending_feat, uint32_t pending_row_fmt,
-                                            const char *reg_name, const uint8_t *reg_copy, size_t reg_n,
-                                            uint64_t exp_reg_len, uint32_t exp_reg_crc,
-                                            const char *nlog_name, const uint8_t *nlog_hdr, size_t nlog_hdr_n, bool do_flush) {
-    uint64_t written_len = (uint64_t)seg_n;
-    int32_t st = ckpt_write_plain_seg(h, seg_name, seg_p, seg_n, do_flush, &written_len);
-    if (st == ADM_OK && db_ckpt_cancel_requested(h)) return ADM_ERR_BUSY;
-    if (st == ADM_OK && reg_name[0] != '\0') {
-        st = ckpt_write_plain_seg(h, reg_name, reg_copy, reg_n, do_flush, NULL);
-        if (st == ADM_OK) {
-            st = verify_unsealed_ckpt_readback(&h->store_h, reg_name, ADM_SEG_KIND_REGISTERS, 1u, exp_reg_len, exp_reg_crc);
+            rc = ADM_OK;
+            break;
+        case 5:
+            rc = verify_unsealed_ckpt_readback(&h->store_h, name, (int32_t)rq[3], (uint32_t)rq[2], (uint64_t)rq[4],
+                                               (uint32_t)rq[5]);
+            break;
+        case 6:
+            rc = db_attach_mapped_seg_locked(h->shell, h, &h->store_h, h->engine_handle, name, (uint64_t)rq[4],
+                                             (int)rq[3], true, NULL);
+            break;
+        case 7:
+            rc = adm_hc_verify_sealed_inner_v1(s, n, (int32_t)rq[3], (uint64_t)rq[4], (uint32_t)rq[5]);
+            if (rq[2] == 2) ckpt_heap_drop(&hp, &hcap, &hfill);
+            break;
+        case 8:
+            rc = adm_s_admn_seg_meta_and_seal(2, s, (int64_t)n, NULL, 0, NULL);
+            break;
+        case 9:
+            rc = seal_segment_alloc(h->shell, h->seal_kr, rq[3], name, s, n, &sb, &sn);
+            if (rc == ADM_OK) {
+                ws[10] = (int64_t)sn;
+                rc = (int64_t)adm_store_handle_write_file(&h->store_h, name, 0u, sb, sn, true);
+                free(sb);
+            }
+            ckpt_heap_drop(&hp, &hcap, &hfill);
+            break;
+        case 10:
+            rc = (int64_t)adm_store_handle_file_size(&h->store_h, name, (uint64_t *)&ws[10]);
+            break;
+        case 11:
+            ckpt_heap_drop(&hp, &hcap, &hfill);
+            rc = seal_open_segment_from_file(h->shell, &h->store_h, h->seal_kr, rq[3], name, (uint64_t)rq[4], true,
+                                             &hp, &hfill);
+            hcap = hfill;
+            break;
+        default: { /* op 12: seal the manifest copy with the 32-byte per-log salt pairs. */
+            uint8_t pairs[ADM_MAX_LOGS * 32u];
+            uint8_t *sealed_man = NULL;
+            int64_t lc = (int64_t)h->seal_log_count;
+            rc = (adm_s_seal_pack_req(pairs, (int64_t)sizeof(pairs), 0, &lc, (const uint8_t *)h->seal_logs,
+                                      (int64_t)sizeof(h->seal_logs)) >= 0)
+                     ? seal_manifest_alloc(h->shell, h->seal_kr, *man, pairs, h->seal_log_count, &sealed_man)
+                     : ADM_ERR_CORRUPT;
+            adm_seal_wipe_bytes(pairs, sizeof(pairs));
+            if (rc == ADM_OK) free(*man);
+            if (rc == ADM_OK) *man = sealed_man;
+        }
         }
     }
-    if (st == ADM_OK && db_ckpt_cancel_requested(h)) return ADM_ERR_BUSY;
-    if (st == ADM_OK && h->mmap_active) {
-        int64_t mv[3] = { 0, (int64_t)written_len, (int64_t)atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) };
-        st = (int32_t)adm_s_core_op_guard(6, mv, NULL);
-        if (st == ADM_OK) {
-            int sk = ADM_SEG_KIND_ROWS | (((pending_feat & ADM_ADMN_FEAT_ADMS_V2) != 0u) ? ADM_MMAP_FLAG_V2_CAP : 0);
-            st = db_attach_mapped_seg_locked(h->shell, h, &h->store_h, h->engine_handle, seg_name, written_len, sk, true, NULL);
-        }
-    } else if (st == ADM_OK) {
-        st = verify_unsealed_ckpt_readback(&h->store_h, seg_name, ADM_SEG_KIND_ROWS, pending_row_fmt, exp_seg_len, exp_seg_crc);
-    }
-    if (st == ADM_OK && nlog_name[0] != '\0') {
-        st = (int32_t)adm_store_handle_write_file(&h->store_h, nlog_name, 0u, nlog_hdr, nlog_hdr_n, true);
-        if (st == ADM_OK && do_flush) st = (int32_t)adm_store_handle_flush_file(&h->store_h, nlog_name);
-    }
-    return st;
+    ckpt_heap_drop(&hp, &hcap, &hfill);
+    return (int32_t)k;
 }
 
 static int32_t db_maintain_checkpoint_locked(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
@@ -3581,13 +3548,9 @@ static int32_t db_maintain_checkpoint_locked(AdmDbHandle *h, uint8_t *resp_buf, 
     if (adm_s_ckpt_meta_plan(man_copy, (const uint8_t *)seg_name, reg_name_n ? (const uint8_t *)reg_name : NULL, mv, mo) == 0) {
         free(man_copy); free(reg_copy); abandon_checkpoint_locked_ex(h, NULL, NULL, NULL, false); return ADM_ERR_BAD_RECORD;
     }
-    bool do_flush = (h->dur_mode != (int32_t)ADM_DUR_MODE_NONE);
-    st = db_ckpt_cancel_requested(h) ? ADM_ERR_BUSY
-        : (h->sealed ? ckpt_persist_sealed_locked(h, seg_name, seg_bytes_p, seg_bytes_n, (uint64_t)mo[0], (uint32_t)mo[1],
-                                                  reg_name, reg_copy, reg_bytes_n, (uint64_t)mo[2], (uint32_t)mo[3], &man_copy, do_flush)
-                     : ckpt_persist_unsealed_locked(h, seg_name, seg_bytes_p, seg_bytes_n, (uint64_t)mo[0], (uint32_t)mo[1],
-                                                    (uint16_t)mo[4], (uint32_t)mo[5], reg_name, reg_copy, reg_bytes_n,
-                                                    (uint64_t)mo[2], (uint32_t)mo[3], nlog_name, nlog_hdr, nlog_hdr_n, do_flush));
+    const uint8_t *const srcp[3] = { seg_bytes_p, reg_copy, nlog_hdr };
+    const size_t srcn[3] = { seg_bytes_n, reg_bytes_n, nlog_hdr_n };
+    st = ckpt_persist_locked(h, nm, srcp, srcn, mo, &man_copy, h->dur_mode != (int32_t)ADM_DUR_MODE_NONE);
     if (h->sealed && reg_copy != NULL && reg_bytes_n > 0u) adm_seal_wipe_bytes(reg_copy, reg_bytes_n);
     free(reg_copy);
     if (st == ADM_OK && db_ckpt_cancel_requested(h)) st = ADM_ERR_BUSY;

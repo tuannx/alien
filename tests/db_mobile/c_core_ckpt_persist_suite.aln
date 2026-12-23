@@ -1,0 +1,382 @@
+;;; tests/db_mobile/c_core_ckpt_persist_suite.aln -- Pure-Alien adm_s_ckpt_persist_walk differential and edge driver.
+;;; Generates randomized checkpoint persist plans (sealed or unsealed, inline or streamed files, flush, host mmap, reg
+;;; and new-log presence) with table-driven cancel/store/seal/engine outcomes, drives the Typed Alien-S walker through
+;;; the thin C bridge (cpw_walk), replays the same outcome table through the independent legacy C oracle (cpw_ref, a
+;;; transcription of the retired adm_core.c persist plan), and compares results and request traces.
+;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_test.aln).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-walk "cpw_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+(extern-c c-ref "cpw_ref" ((plan c-ptr) (tab c-ptr) (fill c-ptr) (tr c-ptr) (out c-ptr)) -> i64)
+
+;; Slot layout of the one i64 block m: ws[0..18) at 0, rq[0..6) at 18, plan p[0..14) at 24 ({sealed, flush, mmap,
+;; reg, nlog, v2, seg_n, reg_n, el0, ec0, el1, ec1, fmt, mapped}), per-op table fill counts at 38, oracle request
+;; count at 51, walker request count at 52, rng at 53, last sealed bytes at 54, stats at 55..62, stream chunk count
+;; at 63, outcome table at 64 (13 ops x 32 entries x {st, v0, v1, v2}), walker trace at 1728, oracle trace at 2496
+;; (128 requests of 6 slots each).
+(def- block-slots () -> i64 3264)
+
+;; Read slot i of block m as a signed int64.
+(def- slot ((m int) (i i64)) -> int !ffi
+  (ffi-read-i64 m (fx* i 8)))
+
+;; Read small slot i of block m as a fixnum (counters, ops, and lengths; anything else reads as -1).
+(def- sfx ((m int) (i i64)) -> i64 !ffi
+  (let ((v (ffi-read-i64 m (fx* i 8))))
+    (if (fixnump v) v -1)))
+
+;; Store v into slot i of block m.
+(def- put ((m int) (i i64) (v int)) -> i64 !ffi
+  (ffi-write-i64 m (fx* i 8) v)
+  0)
+
+;; C pointer to slot i of block m.
+(def- sp ((m int) (i i64)) -> int
+  (+ m (fx* i 8)))
+
+;; Zero slots [i, end) of block m.
+(def- zero-slots ((m int) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end)
+    0
+    (progn (put m i 0) (zero-slots m (fx+ i 1) end))))
+
+;; Deterministic xorshift32 step over the rng slot (53); returns the next state in 1..2^32-1.
+(def- rnd ((m int)) -> i64 !ffi
+  (let* ((x (sfx m 53))
+         (x1 (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+    (put m 53 x3)
+    x3))
+
+;; Random store status: 1/16 IO error (-16), 1/16 CAPACITY_EXCEEDED (-11), 1/32 malformed positive (5), else OK.
+(def- pick ((r i64)) -> i64
+  (let ((x (fxmod r 32)))
+    (cond
+      ((fx< x 2) -16)
+      ((fx< x 4) -11)
+      ((fx= x 4) 5)
+      (t 0))))
+
+;; Table entry slot of the c-th request of op.
+(def- tab-slot ((op i64) (c i64)) -> i64
+  (fx+ 64 (fx* 4 (fx+ (fx* op 32) c))))
+
+;; Write table entry {st, v0, v1, v2} at slot e and return e.
+(def- entry ((m int) (e i64) (st i64) (v0 i64) (v1 i64) (v2 i64)) -> i64 !ffi
+  (put m e st)
+  (put m (fx+ e 1) v0)
+  (put m (fx+ e 2) v1)
+  (put m (fx+ e 3) v2)
+  e)
+
+;; Draw a stream total for the first chunk under max total mx, biased toward the 84-byte attach floor and the caps.
+(def- pick-tot ((m int) (mx i64)) -> i64 !ffi
+  (let ((x (fxmod (rnd m) 9)))
+    (cond
+      ((fx= x 0) (fx+ 1 (fxmod (rnd m) 83)))
+      ((fx= x 1) (fx+ 83 (fxmod (rnd m) 3)))
+      ((fx= x 2) mx)
+      ((fx= x 3) (fx- mx 1))
+      ((fx= x 4) (fx+ 1048575 (fxmod (rnd m) 3)))
+      (t (fx+ 1 (fxmod (rnd m) (fx- mx 1)))))))
+
+;; Valid OK chunk outcome for request rq = {2, f, heap, off, exp, max}: the total (exp when known), at most 6 chunks
+;; per stream, occasional early or zero-length done (the walker then rejects with -2), else progress.
+(def- draw-chunk ((m int) (e i64)) -> i64 !ffi
+  (let* ((off (sfx m 21))
+         (et (sfx m 22))
+         (tot (if (fx> et 0) et (pick-tot m (sfx m 23))))
+         (rem (fx- tot off))
+         (cnt (if (= off 0) 0 (sfx m 63)))
+         (x (fxmod (rnd m) 10)))
+    (put m 63 (fx+ cnt 1))
+    (cond
+      ((fx<= rem 0) (entry m e 0 0 tot 1))
+      ((fx>= cnt 5) (entry m e 0 rem tot 1))
+      ((fx= x 0) (entry m e 0 (fxmod (rnd m) rem) tot 1))
+      ((fx< x 5) (entry m e 0 rem tot 1))
+      ((fx= x 5) (entry m e 0 rem tot 0))
+      (t (entry m e 0 (fx+ 1 (fxmod (rnd m) rem)) tot 0)))))
+
+;; Sealed byte count (op 9) or file size (op 10, usually the last sealed count) outcome after a random status.
+(def- draw-size ((m int) (e i64) (op i64) (r i64)) -> i64 !ffi
+  (let ((st (pick r))
+        (x (fxmod (rnd m) 30))
+        (last (sfx m 54)))
+    (cond
+      ((not (fx= st 0)) (entry m e st 0 0 0))
+      ((fx= op 9)
+       (let ((n (cond
+                  ((fx= x 0) 0)
+                  ((fx= x 1) 67371193)
+                  ((fx= x 2) 67371192)
+                  (t (fx+ 84 (fxmod (rnd m) 70000))))))
+         (put m 54 n)
+         (entry m e 0 n 0 0)))
+      ((fx= x 0) (entry m e 0 (fx+ last 1) 0 0))
+      ((fx= x 1) (entry m e 0 0 0 0))
+      (t (entry m e 0 last 0 0)))))
+
+;; Outcome for a cancel (0), readback (5), attach (6), verify (7), or detect (8) request.
+(def- draw-misc ((m int) (e i64) (op i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 40)))
+    (cond
+      ((fx= op 0) (entry m e (if (fx= x 0) 1 0) 0 0 0))
+      ((fx= op 5) (entry m e (cond ((fx< x 4) -6) ((fx= x 4) -11) ((fx= x 5) 3) (t 0)) 0 0 0))
+      ((fx= op 6) (entry m e (cond ((fx< x 4) -11) ((fx= x 4) -21) (t 0)) 0 0 0))
+      ((fx= op 7) (entry m e (cond ((fx< x 3) 0) ((fx= x 3) 2) (t 1)) 0 0 0))
+      (t (entry m e (if (fx< x 20) 0 (fx+ 1 (fxmod x 6))) 0 0 0)))))
+
+;; Draw the outcome of the walker's current request rq into the next table entry of its op; returns the entry slot
+;; or -1 when op is out of range or its table is full.
+(def- draw ((m int) (op i64)) -> i64 !ffi
+  (if (or (fx< op 0) (fx> op 12))
+    -1
+    (let ((c (sfx m (fx+ 38 op))))
+      (if (fx>= c 32)
+        -1
+        (let ((e (tab-slot op c))
+              (r (rnd m)))
+          (put m (fx+ 38 op) (fx+ c 1))
+          (cond
+            ((fx= op 2) (if (fx= (fxmod r 20) 0) (entry m e (if (fx< (fxmod r 40) 20) -16 -2) 0 0 0) (draw-chunk m e)))
+            ((fx= op 4) (entry m e 0 0 0 0))
+            ((or (fx= op 9) (fx= op 10)) (draw-size m e op r))
+            ((or (fx= op 1) (fx= op 3) (fx= op 11) (fx= op 12)) (entry m e (pick r) 0 0 0))
+            (t (draw-misc m e op r))))))))
+
+;; Apply table entry e for op to the walker caller results (ws[10], ws[16], ws[17]) like the adm_core.c executor and
+;; return its status.
+(def- apply-entry ((m int) (e i64) (op i64)) -> int !ffi
+  (if (or (fx= op 2) (fx= op 9) (fx= op 10)) (put m 10 (slot m (fx+ e 1))) 0)
+  (if (fx= op 2) (progn (put m 16 (slot m (fx+ e 2))) (put m 17 (slot m (fx+ e 3)))) 0)
+  (slot m e))
+
+;; Copy the 6-slot request rq into slot dst.
+(def- copy-req ((m int) (dst i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 6)
+    0
+    (progn (put m (fx+ dst i) (slot m (fx+ 18 i))) (copy-req m dst (fx+ i 1)))))
+
+;; Drive adm_s_ckpt_persist_walk like the adm_core.c caller loop, drawing each outcome lazily; returns the walk result.
+(def- walk-loop ((m int) (rc int)) -> int !ffi
+  (let ((k (c-walk (sp m 0) rc (sp m 18))))
+    (if (not (= k 1))
+      k
+      (let ((n (sfx m 52))
+            (op (sfx m 18)))
+        (if (fx< n 128) (copy-req m (fx+ 1728 (fx* n 6)) 0) 0)
+        (put m 52 (fx+ n 1))
+        (if (fx>= n 128)
+          -98
+          (let ((e (draw m op)))
+            (walk-loop m (if (fx< e 0) -99 (apply-entry m e op)))))))))
+
+;; Draw an inline byte count (0 streams the file), biased toward the 84-byte attach floor and the 67113060 cap.
+(def- pick-n ((m int)) -> i64 !ffi
+  (let ((x (fxmod (rnd m) 10)))
+    (cond
+      ((fx< x 4) 0)
+      ((fx= x 4) (fx+ 82 (fxmod (rnd m) 4)))
+      ((fx= x 5) (fx+ 67113059 (fxmod (rnd m) 3)))
+      ((fx= x 6) (fx+ 1 (fxmod (rnd m) 83)))
+      (t (fx+ 84 (fxmod (rnd m) 4000000))))))
+
+;; Draw one plan into the plan slots and the walker inputs ws[1..10), resetting the loop, fill counts, and traces.
+(def- gen-plan ((m int)) -> i64 !ffi
+  (let* ((sl (fxmod (rnd m) 2))
+         (fl (fxmod (rnd m) 2))
+         (mm (if (fx< (fxmod (rnd m) 5) 2) 1 0))
+         (rg (if (fx< (fxmod (rnd m) 5) 3) 1 0))
+         (nl (fxmod (rnd m) 2))
+         (v2 (fxmod (rnd m) 2))
+         (sn (pick-n m))
+         (rn (if (fx= (fxmod (rnd m) 2) 0) 0 (pick-n m)))
+         (mx (fxmod (rnd m) 12))
+         (mc (cond ((fx= mx 0) 447) ((fx= mx 1) 448) ((fx= mx 2) 449) (t (fxmod (rnd m) 448))))
+         (p (vec sl fl mm rg nl v2 sn rn (rnd m) (rnd m) (rnd m) (rnd m) (fx+ 1 (fxmod (rnd m) 2)) mc)))
+    (zero-slots m 0 53)
+    (put m 54 0)
+    (put m 63 0)
+    (put-plan m p 0)
+    (put m 1 (fxor sl (fxor (fx* 2 fl) (fxor (fx* 4 mm) (fxor (fx* 8 rg) (fxor (fx* 16 nl) (fx* 32 v2)))))))))
+
+;; Copy plan vector p into the plan slots 24..38 and the matching walker inputs ws[2..10).
+(def- put-plan ((m int) (p (vec i64)) (i i64)) -> i64 !ffi
+  (if (fx>= i 14)
+    0
+    (progn
+      (put m (fx+ 24 i) (at p i))
+      (if (fx>= i 6) (put m (fx- i 4) (at p i)) 0)
+      (put-plan m p (fx+ i 1)))))
+
+;; 1 iff the first n slots of the walker and oracle traces are identical.
+(def- traces-eq ((m int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (= (slot m (fx+ 1728 i)) (slot m (fx+ 2496 i)))) nil)
+    (t (traces-eq m (fx+ i 1) n))))
+
+;; Count one plan result class (persisted sealed, persisted unsealed, BUSY, other reject) and its chunk requests.
+(def- count-plan ((m int) (ra int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (let ((s (fx+ 55 (cond ((and (= ra 0) (= (slot m 24) 1)) 0) ((= ra 0) 1) ((= ra -20) 2) (t 3)))))
+      (put m s (fx+ (sfx m s) 1)))
+    (let* ((op (sfx m (fx+ 2496 (fx* i 6))))
+           (k (fx+ 59 (cond ((fx= op 2) 0) ((fx= op 6) 1) ((fx= op 11) 2) (t 3)))))
+      (put m k (fx+ (sfx m k) 1))
+      (count-plan m ra (fx+ i 1) n))))
+
+;; Run one randomized plan through the walker and the legacy oracle; prints a diagnostic and returns 1 on mismatch.
+(def- diff-one ((m int) (it i64)) -> i64 (!io !ffi)
+  (gen-plan m)
+  (let* ((kb (walk-loop m 0))
+         (rb (if (= (slot m 0) -1) kb -97))
+         (nb (sfx m 52))
+         (ra (c-ref (sp m 24) (sp m 64) (sp m 38) (sp m 2496) (sp m 51)))
+         (na (sfx m 51)))
+    (if (and (= ra rb) (= na nb) (fx<= na 128) (traces-eq m 0 (fx* na 6)))
+      (progn (count-plan m ra 0 na) 0)
+      (progn
+        (print (cat "[FAIL] core_s ckpt persist it=" (str it) " flags=" (str (slot m 1)) " seg_n=" (str (slot m 30))
+                    " reg_n=" (str (slot m 31)) " mapped=" (str (slot m 37)) " ref=" (str ra) "/" (str na)
+                    " walk=" (str rb) "/" (str nb)))
+        1))))
+
+;; Run plans it..count; returns 0 or 1 at the first mismatch.
+(def- diff-loop ((m int) (it i64) (count i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= it count) 0)
+    ((fx= (diff-one m it) 0) (diff-loop m (fx+ it 1) count))
+    (t 1)))
+
+;; Fail-closed edge scripts of (code a b) triples over ws/rq: code 0 zeroes ws and sets flags ws[1] = a; 1 sets
+;; ws[a] = b; 2 steps with rc a expecting result b; 3 expects rq[a] = b; 4 expects ws[a] = b; 5 steps with rc a
+;; ignoring the result; 6 steps with a null ws expecting b; 7 steps with a null rq expecting b.
+(def- edge-scripts () -> (list (vec i64))
+  (list
+    ;; 1..5: null ws/rq, phase outside 0..42 (latched), cancel result 2 and pending cancel (BUSY).
+    (vec 6 0 -1)
+    (vec 0 0 0 7 0 -1 4 0 -1 2 0 -1)
+    (vec 0 0 0 1 0 43 2 0 -1 4 0 -1)
+    (vec 0 0 0 2 0 1 3 0 0 2 2 -1 4 0 -1)
+    (vec 0 0 0 2 0 1 2 1 -20 4 0 -1)
+    ;; 6..7: unsealed inline seg without flush: write, close + hook, cancels, readback of fmt 2 and done (the final
+    ;; cancel check runs in C); positive status.
+    (vec 0 0 0 1 2 100 1 8 2 1 4 500 1 5 77 2 0 1 2 0 1 3 0 1 3 1 0 2 0 1 3 0 4 3 2 1 2 0 1 3 0 0 2 0 1 3 0 0
+         2 0 1 3 0 5 3 2 2 3 3 2 3 4 500 3 5 77 2 0 0 4 0 -1)
+    (vec 0 0 0 1 2 100 5 0 0 5 0 0 3 0 1 2 7 -1 4 0 -1)
+    ;; 8..12: host mmap seg check: 83 or 67113061 bytes reject -6, 448 mapped -11, 84 and 67113060 attach (v2 258).
+    (vec 0 4 0 1 0 12 1 11 83 2 0 -6 4 0 -1)
+    (vec 0 4 0 1 0 12 1 11 67113061 2 0 -6)
+    (vec 0 4 0 1 0 12 1 11 84 1 9 448 2 0 -11)
+    (vec 0 4 0 1 0 12 1 11 84 1 9 447 2 0 1 3 0 6 3 3 2 3 4 84)
+    (vec 0 36 0 1 0 12 1 11 67113060 2 0 1 3 0 6 3 3 258 3 4 67113060)
+    ;; 13..16: sealed verify results 0 and 2 reject -6, detect 7 and -1 reject -1.
+    (vec 0 1 0 1 2 9 1 0 22 2 0 -6 4 0 -1)
+    (vec 0 1 0 1 2 9 1 0 22 2 2 -6)
+    (vec 0 1 0 1 2 9 1 0 23 2 7 -1)
+    (vec 0 1 0 1 2 9 1 0 23 2 -1 -1)
+    ;; 17..19: detect 0 keeps the seg kind (2), detect 5 or reg detect 0 (kind 3) seal with that kind.
+    (vec 0 1 0 1 2 9 1 0 23 2 0 1 3 0 9 3 2 0 3 3 2 4 12 2)
+    (vec 0 1 0 1 2 9 1 0 23 2 5 1 3 0 9 3 3 5)
+    (vec 0 9 0 1 3 9 1 0 35 2 0 1 3 0 9 3 1 1 3 3 3)
+    ;; 20..24: sealed size guard: equal size opens; unequal, 0, or 67371193 reject -6; 67371192 opens.
+    (vec 0 1 0 1 0 27 1 12 4 1 13 700 1 10 700 2 0 1 3 0 11 3 3 4 3 4 700)
+    (vec 0 1 0 1 0 27 1 13 700 1 10 701 2 0 -6)
+    (vec 0 1 0 1 0 27 1 13 0 1 10 0 2 0 -6)
+    (vec 0 1 0 1 0 27 1 13 67371193 1 10 67371193 2 0 -6)
+    (vec 0 1 0 1 0 27 1 12 2 1 13 67371192 1 10 67371192 2 0 1 3 0 11 3 4 67371192)
+    ;; 25..27: streamed unsealed seg: cancel then chunk {off 0, exp -1, max 67113060}; partial chunk rewinds to a
+    ;; cancel and the next chunk carries the offset and known total; the final chunk records the bytes written; a
+    ;; sealed stream reads into the heap (max 67108948); a one-chunk stream then flushes.
+    (vec 0 0 0 2 0 1 3 0 0 2 0 1 3 0 0 2 0 1 3 0 2 3 1 0 3 2 0 3 3 0 3 4 -1 3 5 67113060
+         1 10 40 1 16 100 1 17 0 2 0 1 3 0 0 4 14 40 4 15 100 2 0 1 3 0 2 3 3 40 3 4 100
+         1 10 60 1 17 1 2 0 1 3 0 4 4 11 100 4 14 0 4 15 0)
+    (vec 0 1 0 2 0 1 2 0 1 3 0 0 2 0 1 3 0 2 3 2 1 3 5 67108948)
+    (vec 0 2 0 2 0 1 2 0 1 2 0 1 1 10 5 1 16 5 1 17 1 2 0 1 3 0 3 4 11 5)
+    ;; 28..34: chunk validation rejects -2: total 0, above max, unknown-total mismatch, bytes past total, zero bytes
+    ;; without done, early done, negative bytes.
+    (vec 0 0 0 1 0 3 1 10 0 1 16 0 1 17 1 2 0 -2 4 0 -1)
+    (vec 0 0 0 1 0 3 1 10 1 1 16 67113061 1 17 0 2 0 -2)
+    (vec 0 0 0 1 0 3 1 14 10 1 15 100 1 10 1 1 16 101 1 17 0 2 0 -2)
+    (vec 0 0 0 1 0 3 1 14 10 1 15 100 1 10 91 1 16 100 1 17 0 2 0 -2)
+    (vec 0 0 0 1 0 3 1 10 0 1 16 100 1 17 0 2 0 -2)
+    (vec 0 0 0 1 0 3 1 10 99 1 16 100 1 17 1 2 0 -2)
+    (vec 0 0 0 1 0 3 1 10 -1 1 16 100 1 17 0 2 0 -2)
+    ;; 35..38: request re-validation: negative stream offset, known total below offset, open kind 9 and 0.
+    (vec 0 0 0 1 0 2 1 14 -5 1 15 100 2 0 -1 4 0 -1)
+    (vec 0 0 0 1 0 2 1 14 50 1 15 40 2 0 -1)
+    (vec 0 1 0 1 0 27 1 12 9 1 13 700 1 10 700 2 0 -1)
+    (vec 0 1 0 1 0 27 1 12 0 1 13 700 1 10 700 2 0 -1)
+    ;; 39..42: chunk status -2 and -16 pass through, unsealed reg readback (fmt 1, kind 3), new log write + flush.
+    (vec 0 0 0 1 0 3 2 -2 -2)
+    (vec 0 1 0 1 0 21 2 -16 -16)
+    (vec 0 8 0 1 3 9 1 6 41 1 7 42 1 0 10 2 0 1 3 0 5 3 1 1 3 2 1 3 3 3 3 4 41 3 5 42)
+    (vec 0 18 0 1 2 1 1 0 13 1 11 84 2 0 1 3 0 1 3 1 2 2 0 1 3 0 3 3 1 2 2 0 0)
+    ;; 43..45: sealed seg stream verifies the heap (source 1); sealed reg follows the seg cancel; manifest then done.
+    (vec 0 1 0 2 0 1 2 0 1 2 0 1 1 10 7 1 16 7 1 17 1 2 0 1 3 0 7 3 2 1 3 3 2)
+    (vec 0 9 0 1 2 5 1 3 6 1 0 29 2 1 1 3 0 0 2 0 1 3 0 7 3 1 1 3 2 0 3 3 3)
+    (vec 0 1 0 1 2 5 1 0 29 2 1 1 3 0 0 2 0 1 3 0 12 2 0 0 4 0 -1)
+    ;; 46..53: unreachable outstanding phases reject -1 (latched): unsealed 17 and 16, sealed 43 and 31, the other
+    ;; program's phase (sealed 5, unsealed 25), the absent reg's flush (9), and the inline seg's chunk (3).
+    (vec 0 0 0 1 0 17 2 0 -1 4 0 -1)
+    (vec 0 0 0 1 0 16 2 0 -1 4 0 -1)
+    (vec 0 1 0 1 0 43 2 0 -1)
+    (vec 0 1 0 1 0 31 2 0 -1)
+    (vec 0 1 0 1 0 5 2 0 -1)
+    (vec 0 0 0 1 0 25 2 0 -1)
+    (vec 0 2 0 1 0 9 2 0 -1)
+    (vec 0 0 0 1 2 100 1 0 3 2 0 -1)
+    ;; 54..56: an unknown-total chunk (c = -1) must start at offset 0: INT64_MAX and 50 reject -1, 0 is emitted.
+    (vec 0 0 0 1 0 2 1 14 9223372036854775807 2 0 -1 4 0 -1)
+    (vec 0 0 0 1 0 2 1 14 50 2 0 -1)
+    (vec 0 0 0 1 0 2 2 0 1 3 0 2 3 3 0 3 4 -1)
+    ;; 57..58: sealed seal + write (24) then flush (with the flush flag) or close + hook (a = 0) directly.
+    (vec 0 3 0 1 2 5 1 0 24 1 10 700 2 0 1 3 0 3 3 1 0 4 13 700 2 0 1 3 0 4 3 2 0)
+    (vec 0 1 0 1 2 5 1 0 24 1 10 700 2 0 1 3 0 4 3 1 0 3 2 0)))
+
+;; Run one edge script from triple i; returns 0 or the 1-based failing triple.
+(def- edge-run ((m int) (xs (vec i64)) (i i64)) -> i64 !ffi
+  (if (fx>= i (len xs))
+    0
+    (let* ((c (at xs i))
+           (a (at xs (fx+ i 1)))
+           (b (at xs (fx+ i 2)))
+           (ok (cond
+                 ((fx= c 0) (progn (zero-slots m 0 24) (put m 1 a) t))
+                 ((fx= c 1) (progn (put m a b) t))
+                 ((fx= c 2) (= (c-walk (sp m 0) a (sp m 18)) b))
+                 ((fx= c 3) (= (slot m (fx+ 18 a)) b))
+                 ((fx= c 4) (= (slot m a) b))
+                 ((fx= c 5) (progn (c-walk (sp m 0) a (sp m 18)) t))
+                 ((fx= c 6) (= (c-walk 0 a (sp m 18)) b))
+                 (t (= (c-walk (sp m 0) a 0) b)))))
+      (if ok (edge-run m xs (fx+ i 3)) (fx+ (fx/ i 3) 1)))))
+
+;; Run every edge script; prints a diagnostic and returns 1 at the first failure, else 0.
+(def- run-edges ((m int) (xs (list (vec i64))) (id i64)) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let ((r (edge-run m (car xs) 0)))
+      (if (fx= r 0)
+        (run-edges m (cdr xs) (fx+ id 1))
+        (progn (print (cat "[FAIL] core_s ckpt persist edge " (str id) " step " (str r))) 1)))))
+
+;; Entrypoint: fail-closed edges, then 300000 randomized plans; exit 1 with a [FAIL] diagnostic on any mismatch.
+(def main () -> i64 (!io !ffi)
+  (let* ((m (c-calloc (block-slots) 8))
+         (edges (edge-scripts))
+         (ne (len edges)))
+    (put m 53 1103515245)
+    (let ((r (if (fx= (run-edges m edges 1) 0) (diff-loop m 0 300000) 1)))
+      (if (fx= r 0)
+        (print (cat "[PASS] adm_core_s ckpt persist differential (300000 plans: " (str (slot m 55)) " sealed / "
+                    (str (slot m 56)) " unsealed persisted, " (str (slot m 57)) " BUSY, " (str (slot m 58))
+                    " rejects; " (str (slot m 59)) " chunks, " (str (slot m 60)) " mmap attaches, " (str (slot m 61))
+                    " sealed reopens, " (str (slot m 62)) " other requests; " (str ne) " fail-closed edges)"))
+        nil)
+      (c-free m)
+      r)))
