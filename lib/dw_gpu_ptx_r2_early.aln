@@ -1,0 +1,80 @@
+;;; lib/dw_gpu_ptx_r2_early.aln -- Pure-Alien PTX emitter for the early-count ranking phase of the
+;;; R2 Onesweep on sm_80: publish tile digit counts, rank and stage keys, then resolve lookback.
+;;; dw_gpu_ptx_rel_scan owns the kernel frame and keeps the lower-register WLMS phase on sm_90.
+;;; 100% pure (--caps none).
+
+(module dw_gpu_ptx_r2_early
+  (export dw-ptx-r2-early-rank)
+
+  ;; --- Core PTX 8.0 emitter helpers (matching dw_gpu_ptx_rel_scan style) ---
+  (def- rev-pre ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-pre (cdr xs) (cons (car xs) acc))))
+  (def- flat ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (flat (cdr xs) (rev-pre (car xs) acc))))
+  (def- map-rng-go ((i i64) (end i64) (f (fn (i64) (list str))) (acc (list str))) -> (list str)
+    (if (fx>= i end) (reverse acc) (map-rng-go (fx+ i 1) end f (rev-pre (f i) acc))))
+  (def- map-rng ((i i64) (end i64) (f (fn (i64) (list str)))) -> (list str) (map-rng-go i end f nil))
+  (def- emit-r2-dig ((is64 bool) (kr str) (dst str)) -> (list str)
+    (if is64
+      (list (cat "mov.b64 {%r26, %r27}, " kr) "selp.b32 %r26, %r27, %r26, %p5" "shr.b32 %r26, %r26, %r3" (cat "and.b32 " dst ", %r26, 255"))
+      (list (cat "shr.b32 " dst ", " kr ", %r3") (cat "and.b32 " dst ", " dst ", 255"))))
+  ;; Early-count histogram: one shared increment per valid key, so tile counts publish before ranking.
+  ;; u64 packs two u16 bins per u32 word to stay under the 48 KiB SMEM cap; tile <= 4608 so halves never carry.
+  (def- emit-r2-os-hist ((i i64) (is64 bool)) -> (list str)
+    (append (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32))))
+            (append (emit-r2-dig is64 (cat (if is64 "%kd" "%kw") (str i)) "%r16")
+                    (if is64
+                      '("and.b32 %r17, %r16, 1" "shl.b32 %r17, %r17, 4" "mov.u32 %r18, 1" "shl.b32 %r18, %r18, %r17" "shr.u32 %r16, %r16, 1"
+                        "shl.b32 %r16, %r16, 2" "add.u32 %r16, %r9, %r16" "@%p0 red.shared.add.u32 [%r16], %r18")
+                      '("shl.b32 %r16, %r16, 2" "add.u32 %r16, %r9, %r16" "@%p0 red.shared.add.u32 [%r16], 1")))))
+  ;; Stable warp rank: the highest matching lane bumps the digit offset once and broadcasts the old value.
+  ;; Offsets already include the tile prefix, so ranks are final and the key is staged immediately.
+  ;; Invalid tail lanes are absent from every match mask, so they never lead or store.
+  (def- emit-r2-os-rank ((i i64) (is64 bool) (sh str)) -> (list str)
+    (let ((kr (cat (if is64 "%kd" "%kw") (str i))) (rk (cat "%rk" (str (fxshr i 1)))))
+      (flat (list
+              (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32))))
+              (emit-r2-dig is64 kr "%r16")
+              '("vote.sync.ballot.b32 %r18, %p0, 0xffffffff")
+              (map-rng 0 8 (lambda ((b i64))
+                (list (cat "and.b32 %r24, %r16, " (str (fxshl 1 b))) "setp.ne.u32 %p3, %r24, 0" "vote.sync.ballot.b32 %r25, %p3, 0xffffffff"
+                      "selp.s32 %r24, -1, 0, %p3" "lop3.b32 %r18, %r18, %r25, %r24, 0x90")))
+              (list "and.b32 %r19, %r18, %r13" "popc.b32 %r19, %r19" "bfind.u32 %r21, %r18" "setp.eq.u32 %p3, %r21, %r0"
+                    "popc.b32 %r22, %r18")
+              (if is64 '("and.b32 %r20, %r16, 1" "shl.b32 %r20, %r20, 4" "shl.b32 %r22, %r22, %r20" "shr.u32 %r23, %r16, 1" "shl.b32 %r23, %r23, 2")
+                '("shl.b32 %r23, %r16, 2"))
+              '("add.u32 %r23, %r9, %r23" "mov.u32 %r24, 0" "@%p3 atom.shared.add.u32 %r24, [%r23], %r22" "shfl.sync.idx.b32 %r24, %r24, %r21, 31, 0xffffffff")
+              (if is64 '("shr.u32 %r24, %r24, %r20" "and.b32 %r24, %r24, 65535") nil)
+              (list "add.u32 %r19, %r19, %r24"
+                    (if (fx= (fxand i 1) 1) (cat "bfi.b32 " rk ", %r19, " rk ", 16, 16") (cat "mov.u32 " rk ", %r19"))
+                    (cat "shl.b32 %r20, %r19, " sh) "add.u32 %r20, %r8, %r20"
+                    (cat "@%p0 st.shared." (if is64 "u64" "u32") " [%r20], " kr))) nil)))
+  ;; Emits the phase between key load and scatter; scan256 exclusive-scans %r16 (tile digit counts) into %rexc.
+  (def dw-ptx-r2-early-rank ((is64 bool) (nw i64) (ipt i64) (scan256 (list str))) -> (list str)
+    (let ((sh (if is64 "3" "2")) (wh-s (if is64 512 1024)) (wt (if is64 "u16" "u32")))
+      (flat (list
+        (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-hist i is64)))
+        ;; Upsweep warp counts and publish this tile's digit counts (lookback flag and count share one u32).
+        (list "bar.sync 0" "mov.u32 %rcnt, 0" "setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_up_d" (if is64 "shl.b32 %r14, %r6, 1" "shl.b32 %r14, %r6, 2") "add.u32 %r14, %rwh0, %r14")
+        (map-rng 0 nw (lambda ((w i64))
+          (let ((o (str (fx* w wh-s))))
+            (list (cat "ld.shared." wt " %r16, [%r14 + " o "]") (cat "st.shared." wt " [%r14 + " o "], %rcnt") "add.u32 %rcnt, %rcnt, %r16"))))
+        '("ld.param.u64 %rd1, [p_lookback]" "mul.wide.u32 %rd2, %r4, %r2" "cvt.u64.u32 %rd3, %r5" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 8"
+          "cvt.u64.u32 %rd3, %r6" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 2" "add.u64 %rd3, %rd1, %rd2"
+          "setp.eq.u32 %p0, %r5, 0" "or.b32 %r19, %rcnt, 0x40000000" "or.b32 %r21, %rcnt, 0x80000000" "selp.b32 %r19, %r21, %r19, %p0"
+          "st.relaxed.gpu.global.u32 [%rd3], %r19" "L_up_d:" "mov.u32 %r16, %rcnt")
+        scan256
+        '("setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_dn_d")
+        (map-rng 0 nw (lambda ((w i64))
+          (let ((o (str (fx* w wh-s))))
+            (list (cat "ld.shared." wt " %r19, [%r14 + " o "]") "add.u32 %r19, %r19, %rexc" (cat "st.shared." wt " [%r14 + " o "], %r19")))))
+        '("L_dn_d:" "bar.sync 0")
+        (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-rank i is64 sh)))
+        ;; Resolve lookback only after ranking, so predecessor latency overlaps useful work.
+        '("setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_fl_d" "ld.param.u64 %rd1, [p_global_off]" "shl.b32 %r21, %r4, 8" "add.u32 %r21, %r21, %r6"
+          "mul.wide.u32 %rd2, %r21, 4" "add.u64 %rd2, %rd1, %rd2" "ld.global.nc.u32 %r19, [%rd2]" "mov.u32 %r20, 0"
+          "setp.eq.u32 %p0, %r5, 0" "@%p0 bra L_lb_d" "sub.u64 %rd4, %rd3, 1024" "L_lb_s:" "ld.relaxed.gpu.global.u32 %r21, [%rd4]" "shr.u32 %r22, %r21, 30"
+          "setp.eq.u32 %p0, %r22, 0" "@%p0 bra L_lb_s" "and.b32 %r23, %r21, 0x3fffffff" "add.u32 %r20, %r20, %r23" "setp.eq.u32 %p0, %r22, 2" "@%p0 bra L_lb_p"
+          "sub.u64 %rd4, %rd4, 1024" "bra L_lb_s" "L_lb_p:" "add.u32 %r21, %r20, %rcnt" "or.b32 %r21, %r21, 0x80000000" "st.relaxed.gpu.global.u32 [%rd3], %r21"
+          "L_lb_d:" "add.u32 %r22, %r19, %r20" "sub.u32 %r22, %r22, %rexc" "shl.b32 %r23, %r6, 2" "add.u32 %r23, %rbas0, %r23" "st.shared.u32 [%r23], %r22"
+          "L_fl_d:" "bar.sync 0")) nil))))
