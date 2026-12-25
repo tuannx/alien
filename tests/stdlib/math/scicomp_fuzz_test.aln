@@ -465,19 +465,101 @@
       (and (check-off a x base lim (car offs) 0)
            (check-slice-offs a x base lim (cdr offs)))))
 
-;; Critical offset list spanning vector edges, 256-lane tmp wraps, and tail-only entries [na, na+4].
+;; Critical offset list spanning vector edges, 256/512-lane wraps, and tail-only entries [na, na+4].
 (def- crit-offs ((na i64)) -> (list i64)
   (list 0 1 7 8 (fx- na 9) (fx- na 8) (fx- na 1) na (fx+ na 1) (fx+ na 2) (fx+ na 3) (fx+ na 4)
-        255 256 257))
+        254 255 256 257 511 512))
+
+;; Structurally invalid forged CSR matrix must return Err on both serial and parallel SpMV without OOB indexing.
+(def- forged-err-ok? ((a sp/CsrMatrix) (x f64-vec)) -> bool
+  (and (match (sp/csr-spmv a x) ((r/Err _) t) (_ nil))
+       (match (sp/csr-spmv-par a x) ((r/Err _) t) (_ nil))))
+
+;; Hostile x vector probes hitting x-sq-tail overflow/NaN/Inf and subnormal/-0.0 IEEE-754 exactness.
+(def- hostile-x-val ((k i64)) -> f64
+  (cond ((fx= k 0) 1.0e308)
+        ((fx= k 1) 1.0e155)
+        ((fx= k 2) (f64/ 0.0 0.0))
+        ((fx= k 3) (f64/ 1.0 0.0))
+        ((fx= k 4) (f64/ -1.0 0.0))
+        ((fx= k 5) 5.0e-324)
+        (t -0.0)))
+
+;; Test hostile x value index vk at position pos of vector base-x against naive CSR oracle.
+(def- check-x-pos-all ((a sp/CsrMatrix) (base-x f64-vec) (pos i64) (vk i64)) -> bool
+  (cond ((fx>= vk 7) t)
+        (t (and (forged-spmv-ok? a (copy-f64-set base-x pos (hostile-x-val vk)))
+                (check-x-pos-all a base-x pos (fx+ vk 1))))))
+
+;; Sweep strip tail slots (xb-1 and x8) across all 8 par8 strips so x-sq-tail and x-safe? cannot skip hostile x.
+(def- check-x-tail-strips ((a sp/CsrMatrix) (base-x f64-vec) (nr i64) (t-idx i64)) -> bool
+  (if (fx>= t-idx 8) t
+    (let* ((xa (fxshr (fx* t-idx nr) 3))
+           (xb (fxshr (fx* (fx+ t-idx 1) nr) 3))
+           (x8 (fx+ xa (fxand (fx- xb xa) -8)))
+           (ok-tail (if (fx> xb x8)
+                      (and (check-x-pos-all a base-x (fx- xb 1) 0)
+                           (check-x-pos-all a base-x x8 0))
+                      t))
+           (ok-mid (if (fx= t-idx 0) (check-x-pos-all a base-x (fx+ xa 1) 0) t)))
+      (and ok-tail ok-mid (check-x-tail-strips a base-x nr (fx+ t-idx 1))))))
+
+;; Rewrite stencil5 ad entries by exact column offset (c - r): -w->v0, -1->v1, 0->v2, +1->v3, +w->v4.
+(def- rewrite-stencil-row ((ai i32-vec) (k i64) (kend i64) (r i64) (w i64)
+                           (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= k kend) out
+    (let* ((d (fx- (i32-vec-ref ai k) r))
+           (val (cond ((fx= d (fx- 0 w)) v0)
+                      ((fx= d -1) v1)
+                      ((fx= d 0) v2)
+                      ((fx= d 1) v3)
+                      (t v4))))
+      (rewrite-stencil-row ai (fx+ k 1) kend r w v0 v1 v2 v3 v4 (f64-vec-set out k val)))))
+
+;; Build ad vector with consistent 5-point weights across top, row-1, interior, and bottom rows.
+(def- rewrite-stencil-lp ((ap i32-vec) (ai i32-vec) (r i64) (nr i64) (w i64)
+                          (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= r nr) out
+    (let (((o1 !f64-vec) (rewrite-stencil-row ai (i32-vec-ref ap r) (i32-vec-ref ap (fx+ r 1)) r w v0 v1 v2 v3 v4 out)))
+      (rewrite-stencil-lp ap ai (fx+ r 1) nr w v0 v1 v2 v3 v4 o1))))
+
+;; Build unsealed grid2d sharing a's structure with custom consistent 5-point stencil weights v0..v4.
+(def- make-weighted-grid ((a sp/CsrMatrix) (w i64) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64)) -> sp/CsrMatrix
+  (let* ((ap (sp/csrmatrix-indptr a)) (ai (sp/csrmatrix-indices a))
+         (nr (sp/csrmatrix-nrows a)) (nc (sp/csrmatrix-ncols a))
+         (nnz (f64-vec-len (sp/csrmatrix-data a))))
+    (sp/make-csrmatrix nr nc ap ai
+                       (rewrite-stencil-lp ap ai 0 nr w v0 v1 v2 v3 v4 (f64-vec-make nnz 0.0)))))
+
+;; Verify valid unsealed non--1.0 grid2d weights (kills sc_fix_lr_noop) and unsafe v0..v4 (kills sc_f64_safe5_skip).
+(def- check-weighted-and-safe5 ((h i64) (w i64)) -> bool
+  (match (sp/csr-poisson-2d h w)
+    ((r/Err _) nil)
+    ((r/Ok a)
+     (let* ((x (probe-x (sp/csrmatrix-nrows a)))
+            (nan (f64/ 0.0 0.0))
+            (pinf (f64/ 1.0 0.0))
+            (ninf (f64/ -1.0 0.0)))
+       (and (forged-spmv-ok? (make-weighted-grid a w -0.5 -0.5 4.0 -0.5 -0.5) x)
+            (forged-spmv-ok? (make-weighted-grid a w -0.25 -0.5 4.5 -0.75 -1.25) x)
+            (forged-spmv-ok? (make-weighted-grid a w 1.0e308 1.0e308 1.0e308 1.0e308 1.0e308) x)
+            (forged-spmv-ok? (make-weighted-grid a w 1.0e155 1.0e155 1.0e155 1.0e155 1.0e155) x)
+            (forged-spmv-ok? (make-weighted-grid a w nan nan nan nan nan) x)
+            (forged-spmv-ok? (make-weighted-grid a w pinf pinf pinf pinf pinf) x)
+            (forged-spmv-ok? (make-weighted-grid a w ninf ninf ninf ninf ninf) x)
+            (forged-spmv-ok? (make-weighted-grid a w 1.0e-60 1.0e-60 1.0e-60 1.0e-60 1.0e-60) x)
+            (forged-spmv-ok? (make-weighted-grid a w 5.0e-324 5.0e-324 5.0e-324 5.0e-324 5.0e-324) x)
+            (forged-spmv-ok? (make-weighted-grid a w -0.0 -0.0 -0.0 -0.0 -0.0) x)
+            (forged-spmv-ok? (make-weighted-grid a w 1.0e308 -1.0 4.0 -1.0 -1.0) x))))))
 
 ;; Forgery sweep hitting par8 (nnz >= 32768), exact top/bot edge coords (k1 = ka+3, in-n = w-3),
-;; row-1 isolated periodic forgery, and ap/ai mutations in r-st==1 slices.
+;; row-1 isolated periodic forgery, and valid/invalid ap/ai mutations in r-st==1 slices.
 (def- sweep-rst1-hw ((h i64) (w i64)) -> bool
   (match (sp/csr-poisson-2d h w)
     ((r/Err _) nil)
     ((r/Ok a)
      (let* ((ap (sp/csrmatrix-indptr a)) (ai (sp/csrmatrix-indices a)) (ad (sp/csrmatrix-data a))
-            (nr (sp/csrmatrix-nrows a)) (nc (sp/csrmatrix-ncols a)) (x (probe-x nr))
+            (nr (sp/csrmatrix-nrows a)) (nc (sp/csrmatrix-ncols a)) (nnz (f64-vec-len ad)) (x (probe-x nr))
             (in-n (fx- w 3))
             (k-top 3) (na-top (fx* in-n 4))
             (r-bot (fx- nr w)) (k-bot (fx+ (i32-vec-ref ap r-bot) 3)) (na-bot (fx* in-n 4))
@@ -485,10 +567,16 @@
             (alt-ai (lambda ((p i64)) -> i64 (let ((c (i32-vec-ref ai p))) (if (fx= c 0) 1 (fx- c 1)))))
             (ok-ai (and (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-top 2) (funcall alt-ai (fx+ k-top 2))) ad) x)
                         (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-r1 3) (funcall alt-ai (fx+ k-r1 3))) ad) x)
-                        (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-bot 2) (funcall alt-ai (fx+ k-bot 2))) ad) x)))
+                        (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-bot 2) (funcall alt-ai (fx+ k-bot 2))) ad) x)
+                        (forged-err-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-r1 3) -1) ad) x)
+                        (forged-err-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-r1 3) nc) ad) x)
+                        (forged-err-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-bot 2) (fx+ nc 5)) ad) x)))
             (ok-ap (and (forged-spmv-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap 2 (fx+ (i32-vec-ref ap 2) 1)) ai ad) x)
                         (forged-spmv-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ w 2) (fx+ (i32-vec-ref ap (fx+ w 2)) 1)) ai ad) x)
-                        (forged-spmv-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ r-bot 2) (fx+ (i32-vec-ref ap (fx+ r-bot 2)) 1)) ai ad) x)))
+                        (forged-spmv-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ r-bot 2) (fx+ (i32-vec-ref ap (fx+ r-bot 2)) 1)) ai ad) x)
+                        (forged-err-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ w 2) (fx+ (i32-vec-ref ap (fx+ w 3)) 1)) ai ad) x)
+                        (forged-err-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ w 2) -1) ai ad) x)
+                        (forged-err-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ r-bot 2) (fx+ nnz 1)) ai ad) x)))
             (ok-iso (and (forge-row1-iso-ok? a x w 1 0) (forge-row1-iso-ok? a x w 6 0) (forge-row1-iso-ok? a x w 6 1))))
        (and (forged-spmv-ok? a x)
             (check-slice-offs a x k-top (fx+ na-top 4) (crit-offs na-top))
@@ -532,15 +620,20 @@
            (let ((x (probe-x (sp/csrmatrix-nrows a))))
              (and (forged-spmv-ok? a x) (check-asym-grids (cdr ps)))))))))
 
-;; Run all PR #36 grid2d adversarial forgery, tile-boundary, and asymmetric determinism checks.
+;; Run all PR #36 grid2d adversarial forgery, x-sq-tail, non--1.0, safe5, tile-boundary, and asym checks.
 (def- run-grid2d-adversarial () -> bool !io
   (let* ((ok-r1 (sweep-rst1-list (list (cons 305 22) (cons 105 66) (cons 103 67) (cons 54 130) (cons 50 142))))
+         (ok-xtail (match (sp/csr-poisson-2d 305 22)
+                     ((r/Err _) nil)
+                     ((r/Ok a) (check-x-tail-strips a (probe-x (sp/csrmatrix-nrows a)) (sp/csrmatrix-nrows a) 0))))
+         (ok-wt (and (check-weighted-and-safe5 305 22) (check-weighted-and-safe5 18 18)))
          (ok-tiles (check-tile-hs (list (cons 4 22) (cons 5 22) (cons 6 22) (cons 7 22) (cons 8 22)
                                         (cons 27 22) (cons 28 22) (cons 32 22) (cons 33 22)
                                         (cons 627 22) (cons 632 22) (cons 633 22) (cons 100 142))))
          (ok-asym (check-asym-grids (list (cons 3 3) (cons 4 18) (cons 18 4) (cons 32 270) (cons 270 32)))))
-    (print (cat "  grid2d-adv: r-st1=" (str ok-r1) " tiles=" (str ok-tiles) " asym=" (str ok-asym)))
-    (and ok-r1 ok-tiles ok-asym)))
+    (print (cat "  grid2d-adv: r-st1=" (str ok-r1) " xtail=" (str ok-xtail) " wt-safe5=" (str ok-wt)
+                " tiles=" (str ok-tiles) " asym=" (str ok-asym)))
+    (and ok-r1 ok-xtail ok-wt ok-tiles ok-asym)))
 
 ;; Runs the 56,000-case hostile fuzz and grid2d adversarial checks; any failure aborts before SCICOMP_FUZZ_OK.
 (def main () -> str !io

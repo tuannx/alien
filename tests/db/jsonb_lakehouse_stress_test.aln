@@ -1,11 +1,13 @@
 ;;; tests/db/jsonb_lakehouse_stress_test.aln -- Adversarial fuzz tests for db.jsonb and dw.lakehouse (#34)
 ;;; Usage: build/alien --acr --strict-types --lib-dir lib --file tests/db/jsonb_lakehouse_stress_test.aln --run main
-;;; Oracle-verified fuzz for jsonb-set sorted in-place upsert (200-key prefix-colliding object,
-;;; empty key, quote/backslash escaping, dynamic UTF-8 multi-byte keys, forged unsorted and
-;;; non-decreasing adjacent-duplicate AJNB tag-7 payloads, and depth-32 nested updates with sibling
-;;; checks) plus dw.lakehouse catalog-index-put via real 3-node Raft appends (missing trailing
-;;; newline, prefix-colliding table names, 12x duplicate replace forcing strbuf auto-grow, and
-;;; 100 sequential appends verified against monotonic versions, manifest reopen, and line oracle).
+;;; Oracle-verified fuzz for jsonb-set sorted in-place upsert (202-key prefix-colliding object,
+;;; empty key, quote/backslash escaping, control LF/TAB keys, dynamic UTF-8 multi-byte keys,
+;;; forged unsorted, 18-key unsorted/dup, and non-decreasing adjacent-duplicate AJNB tag-7 payloads,
+;;; depth-32 nested updates with sibling checks, and depth 128/129 boundary checks) plus
+;;; dw.lakehouse catalog-index-put via real 3-node Raft appends (missing trailing newline, =bad,
+;;; empty-value t=, prefix-colliding table names, 12x duplicate replace forcing strbuf auto-grow,
+;;; EOF duplicate collapse without newline, and 100 sequential appends verified against monotonic
+;;; versions, manifest reopen, and line oracle).
 
 (import result :as res)
 (import db.jsonb :as jb)
@@ -49,12 +51,14 @@
             ((fx= c 0) (append (reverse acc) (cons (cons k v) (cdr xs))))
             (t (oracle-set (cdr xs) k v (cons h acc)))))))
 
-;; Escape ASCII quote/backslash bytes for canonical JSON key serialization (passes UTF-8 through).
+;; Escape ASCII quote, backslash, LF, and TAB bytes for canonical JSON key serialization (passes UTF-8 through).
 (def- push-jkey ((sb !strbuf) (k str) (i i64) (n i64)) -> !strbuf
   (if (fx>= i n) sb
     (let ((b (byte k i)))
       (cond ((fx= b 34) (push-jkey (strbuf-push-str! sb "\\\"") k (fx+ i 1) n))
             ((fx= b 92) (push-jkey (strbuf-push-str! sb "\\\\") k (fx+ i 1) n))
+            ((fx= b 10) (push-jkey (strbuf-push-str! sb "\\n") k (fx+ i 1) n))
+            ((fx= b 9) (push-jkey (strbuf-push-str! sb "\\t") k (fx+ i 1) n))
             (t (push-jkey (strbuf-push-byte! sb b) k (fx+ i 1) n))))))
 
 ;; Render sorted oracle alist entries into sb as compact JSON object body.
@@ -124,9 +128,9 @@
          ((sb6 !strbuf) (raw-push-v sb5 enc-p)))
     (jb/make-jsonb (strbuf-to-str sb6))))
 
-;; Build exactly 200 distinct keys (empty, prefix-colliding, quote/backslash, UTF-8, and k1..k190).
+;; Build 202 distinct keys (empty, prefix-colliding, quote/backslash, control LF/TAB, UTF-8, and k1..k190).
 (def- make-keys-lp ((i i64) (acc (list str))) -> (list str)
-  (if (fx>= i 200) (reverse acc)
+  (if (fx>= i 202) (reverse acc)
     (let ((k (cond ((fx= i 0) "")
                    ((fx= i 1) "a")
                    ((fx= i 2) "a0")
@@ -137,6 +141,8 @@
                    ((fx= i 7) (utf8-key "z" "x"))
                    ((fx= i 8) "q\"k")
                    ((fx= i 9) "b\\k")
+                   ((fx= i 200) "ctrl\nk")
+                   ((fx= i 201) "ctrl\tk")
                    (t (cat "k" (str (fx- i 9)))))))
       (make-keys-lp (fx+ i 1) (cons k acc)))))
 
@@ -181,6 +187,56 @@
 (def- mk-sib-path ((d i64) (acc (list str))) -> (list str)
   (if (fx<= d 0) (reverse (cons "sib" acc)) (mk-sib-path (fx- d 1) (cons "n" acc))))
 
+;; Build expected sorted-dedup oracle alist from arbitrary (unsorted or duplicate) pairs.
+(def- oracle-from-pairs ((pairs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null pairs) acc
+    (let ((h (car pairs)))
+      (oracle-from-pairs (cdr pairs) (oracle-set acc (car h) (cdr h) nil)))))
+
+;; Verify >16-key (20-entry, 18-unique) forged unsorted + adjacent/non-adjacent duplicate AJNB objects.
+(def- check-jsonb-forged18 () -> bool
+  (let* ((ps (list (cons "k17" "1") (cons "k02" "2") (cons "m" "10") (cons "k09" "3")
+                   (cons "t" "4") (cons "t" "9") (cons "" "5") (cons "a" "6")
+                   (cons "k1" "7") (cons "k10" "8") (cons "k11" "11") (cons "k05" "12")
+                   (cons "z" "13") (cons "k03" "14") (cons "k08" "15") (cons "k04" "16")
+                   (cons "k07" "17") (cons "k06" "18") (cons "m" "77") (cons "b" "19")))
+         (fj (forge-obj ps))
+         (want-new (oracle-json (oracle-set (oracle-from-pairs ps nil) "k12" "99" nil)))
+         (want-rep (oracle-json (oracle-set (oracle-from-pairs ps nil) "t" "42" nil)))
+         (ok-new (match (jb/jsonb-set fj (list "k12") (must-jb "99"))
+                   ((res/Ok j) (equal (jb/jsonb-to-json j) want-new))
+                   (_ nil)))
+         (ok-rep (match (jb/jsonb-set fj (list "t") (must-jb "42"))
+                   ((res/Ok j) (equal (jb/jsonb-to-json j) want-rep))
+                   (_ nil))))
+    (and ok-new ok-rep)))
+
+;; Verify jsonb-set depth cap: 128 succeeds (Ok) and 129 fails closed (Err) on both path+val and path-only splits.
+(def- check-jsonb-depth-cap () -> bool
+  (let* ((base64 (must-jb (mk-deep 64 "{\"leaf\":0,\"keep\":3}")))
+         (path65 (mk-path 64 nil))
+         (val63 (must-jb (mk-deep 63 "7")))
+         (val64 (must-jb (mk-deep 64 "7")))
+         (ok-128 (match (jb/jsonb-set base64 path65 val63)
+                   ((res/Ok j)
+                    (and (equal (jb/jsonb-get-path-text j (mk-sib-path 0 nil)) "1")
+                         (equal (jb/jsonb-get-path-text j (mk-sib-path 63 nil)) "64")
+                         (equal (jb/jsonb-get-path-text j (append path65 (mk-deep-n-path 63 nil))) "7")))
+                   (_ nil)))
+         (ok-129 (res/err-p (jb/jsonb-set base64 path65 val64)))
+         (base127 (must-jb (mk-deep 127 "{\"leaf\":0,\"keep\":3}")))
+         (path128 (mk-path 127 nil))
+         (ok-p128 (match (jb/jsonb-set base127 path128 (must-jb "9"))
+                    ((res/Ok j) (equal (jb/jsonb-get-path-text j path128) "9"))
+                    (_ nil)))
+         (ok-p128-empty (res/ok-p (jb/jsonb-set base127 path128 (must-jb "{}"))))
+         (ok-p129 (res/err-p (jb/jsonb-set base127 path128 (must-jb "{\"x\":1}")))))
+    (and ok-128 ok-129 ok-p128 ok-p128-empty ok-p129)))
+
+;; Build list of d "n" path segments.
+(def- mk-deep-n-path ((d i64) (acc (list str))) -> (list str)
+  (if (fx<= d 0) acc (mk-deep-n-path (fx- d 1) (cons "n" acc))))
+
 ;; Run all db.jsonb adversarial fuzz tests.
 (def- test-jsonb-stress () -> i64 !io
   (let* ((keys (make-keys-lp 0 nil))
@@ -194,8 +250,9 @@
                   (list (cons "" "999") (cons "k1" "888") (cons "k10" "777") (cons "k100" "666")
                         (cons "k99" "555") (cons "k190" "444") (cons "!" "1") (cons "k10a" "2")
                         (cons "zz" "3") (cons (utf8-key "caf" "") "42") (cons "a000" "5")
-                        (cons "q\"k" "11") (cons "b\\k" "12") (cons "k1000" "6") (cons "k190z" "7"))
-                  200)))))
+                        (cons "q\"k" "11") (cons "b\\k" "12") (cons "ctrl\nk" "13")
+                        (cons "ctrl\tk" "14") (cons "k1000" "6") (cons "k190z" "7"))
+                  202)))))
          (ok-200 (if (equal e-200 "") t (progn (print (cat "jsonb-200 detail: " e-200)) nil)))
          ;; Forged unsorted, unsorted-dup, and non-decreasing adjacent-dup AJNB payloads.
          (f-uns (forge-obj (list (cons "z" "1") (cons "m" "2") (cons "" "3") (cons "a" "4"))))
@@ -216,7 +273,8 @@
                   (_ nil))
                 (match (jb/jsonb-set f-adj (list "t") (must-jb "42"))
                   ((res/Ok j) (equal (jb/jsonb-to-json j) "{\"a\":5,\"t\":42,\"t1\":2}"))
-                  (_ nil))))
+                  (_ nil))
+                (check-jsonb-forged18)))
          ;; Depth-32 nested update verifying updated leaf and untouched root/mid siblings.
          (deep (must-jb (mk-deep 32 "{\"leaf\":0,\"keep\":3}")))
          (dpath (mk-path 32 nil))
@@ -236,10 +294,12 @@
              ((res/Ok j2)
               (let ((leaf-obj (jb/jsonb-get-path j2 (reverse (cdr (reverse dpath))))))
                 (if (null leaf-obj) nil (equal (jb/jsonb-get-text leaf-obj "keep") "3"))))
-             (_ nil))))
+             (_ nil)))
+         (ok-cap (check-jsonb-depth-cap)))
     (fx+ (chk "jsonb-200-key-oracle" ok-200)
          (fx+ (chk "jsonb-forged-fallback" ok-forge)
-              (chk "jsonb-depth-32" (and ok-deep ok-keep))))))
+              (fx+ (chk "jsonb-depth-32" (and ok-deep ok-keep))
+                   (chk "jsonb-depth-128-129" ok-cap))))))
 
 ;; Independent naive reference oracle for catalog-index-put (splits by LF, replaces every matching tname= line).
 (def- idx-oracle-lp ((idx str) (pos i64) (n i64) (tn str) (nv str) (found bool) (sb !strbuf)) -> str
@@ -352,14 +412,17 @@
          ;; Prefix-colliding lines without trailing newline: t moves 1 -> 2, t1 moves 0 -> 1.
          (ok-pfx (lh-case-ok? rc (cat "t100=" hvt100 "\nt10=" hvt10 "\nt1=" hvt1 "\nt=" hv-t1) "t" hv-t1 2))
          (hv-t2 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t")) ((res/Err _) "")))
-         (ok-pfx2 (lh-case-ok? rc (cat "t=" hv-t2 "\n\nbadline\nt1=" hvt1 "\nt10=" hvt10 "\nt100=" hvt100) "t1" hvt1 1))
+         (ok-pfx2 (lh-case-ok? rc (cat "t=" hv-t2 "\n\n=bad\nt=\nbadline\nt1=" hvt1 "\nt10=" hvt10 "\nt100=" hvt100) "t1" hvt1 1))
          (hv-t1v1 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t1")) ((res/Err _) "")))
          ;; 12x duplicate replace (first real head + 11 short lines forcing strbuf auto-grow): t moves 2 -> 3.
          (ok-dup12 (lh-case-ok? rc (mk-dup12 hv-t2 0 (strbuf-new 256)) "t" hv-t2 3))
          (hv-t3 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t")) ((res/Err _) "")))
-         (rst-idx (cat "t=" hv-t3 "\nt1=" hv-t1v1 "\nt10=" hvt10 "\nt100=" hvt100 "\n"))
+         ;; Duplicate collapse ending on matching key at EOF with no trailing newline: t moves 3 -> 4.
+         (ok-eof-dup (lh-case-ok? rc (cat "t=" hv-t3 "\n=bad\nt=\nt1=" hv-t1v1 "\nt=0:last") "t" hv-t3 4))
+         (hv-t4 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t")) ((res/Err _) "")))
+         (rst-idx (cat "t=" hv-t4 "\nt1=" hv-t1v1 "\nt10=" hvt10 "\nt100=" hvt100 "\n"))
          (ok-rst (raft/raft-kv-put cl "dw/catalog/index" rst-idx 3000))
-         (vers (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 3) 1 1))
+         (vers (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 4) 1 1))
          (ok-100 (and ok-rst (lh-seq-lp rc 0 vers)))
          (ok-stop (lh/dw-raft-catalog-stop rc)))
     (fx+ (chk "lh-create-fresh" (and ok-cr0 ok-cr0b))
@@ -367,8 +430,9 @@
               (fx+ (chk "lh-single-no-nl" ok-single)
                    (fx+ (chk "lh-prefix-collide" (and ok-pfx ok-pfx2))
                         (fx+ (chk "lh-dup12-grow" ok-dup12)
-                             (fx+ (chk "lh-100-seq" ok-100)
-                                  (chk "lh-stop" ok-stop)))))))))
+                             (fx+ (chk "lh-eof-dup-no-nl" ok-eof-dup)
+                                  (fx+ (chk "lh-100-seq" ok-100)
+                                       (chk "lh-stop" ok-stop))))))))))
 
 ;; Entry point for jsonb and lakehouse adversarial stress suite.
 (def main () -> i64 (!io !actors)
