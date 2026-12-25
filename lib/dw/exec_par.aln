@@ -310,7 +310,7 @@
                                 (u8-vec-set mu i 1))
           (p3-dense-merge-slice p1s sts rgs cfg wi nw ss su lo (fx+ i 1) n ms mu)))))
 
-  ;; Execute <= 131,069-slot single pass (>= 128 MiB cap) or <= 65,536-slot tiles for w > 1; positive tasks fold prefix & pack flat leaves.
+  ;; Execute <= 131,069-slot single pass (>= 16 MiB headroom) or <= 65,536-slot tiles for w > 1; positive tasks fold prefix & pack flat leaves.
   (def- p3-tiles ((sts (pvec c/DwStripe)) (rgs (list (pair i64 i64)))
                   (ptasks (list (pair bool (list (pair i64 i64))))) (vtasks (vec (pair bool (list (pair i64 i64)))))
                   (key-c i64) (amt-c i64) (tlo i64) (rem i64) (tiled bool) (pos bool) (k i64)
@@ -364,6 +364,38 @@
         (if (null top) (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k)
           (ea/dw-topn-i64-f64 (vec-ref top 0) k)))))
 
+  ;; Conservative O(ncols) row byte width (fixed exact, dict=32, varlen=64; -1 on overflow/huge).
+  (def- est-row-bytes ((cols (pvec s/DwColDef)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((ty (s/dwcoldef-type (pvec-ref cols i)))
+             (eb (match ty
+                   ((s/DwFixedF32 d) (if (or (fx< d 0) (fx> d 262144)) -1 (fx* d 4)))
+                   (s/DwStrDict 32)
+                   (_ (let ((b (s/dw-type-fixed-bytes ty))) (if (fx> b 0) b 64))))))
+        (if (or (fx< eb 0) (fx> acc 1048576)) -1 (est-row-bytes cols (fx+ i 1) n (fx+ acc eb))))))
+
+  ;; Sum SBBF Bloom bytes across stripes without touching chunks or dictionaries (-1 on huge total).
+  (def- est-bloom-bytes ((sts (pvec c/DwStripe)) (si i64) (ns i64) (ci i64) (acc i64)) -> i64
+    (cond
+      ((fx> acc 268435456) -1)
+      ((fx>= si ns) acc)
+      (t (let ((bfs (c/dwstripe-blooms (pvec-ref sts si))))
+           (if (fx>= ci (pvec-len bfs)) (est-bloom-bytes sts (fx+ si 1) ns 0 acc)
+             (let* ((bf (pvec-ref bfs ci)) (nb (if (null bf) 0 (c/dwsbbf-n-blocks bf))))
+               (if (or (fx< nb 0) (fx> nb 1048576)) -1
+                 (est-bloom-bytes sts si ns (fx+ ci 1) (fx+ acc (fxshl nb 6))))))))))
+
+  ;; True when max-mem-bytes leaves >= 16 MiB above O(ncols) table, chunk, and SBBF bytes.
+  (def- single-pass-fits-p ((cfg s/DwExecConfig) (tbl c/DwTable) (nc i64)) -> bool
+    (let* ((cols (s/dwschema-cols (c/dwtable-schema tbl))) (ncols (pvec-len cols))
+           (sts (c/dwtable-stripes tbl)) (ns (pvec-len sts))
+           (rb (est-row-bytes cols 0 ncols 0))
+           (bf (if (or (fx> ns 1024) (fx> nc 131072) (fx> ncols 256)) -1 (est-bloom-bytes sts 0 ns 0 0)))
+           (avail (if (fx< bf 0) -1
+                    (fx- (fx- (fx- (s/dwexecconfig-max-mem-bytes cfg) 16777216) (fx* (fx* nc ncols) 256)) bf))))
+      (and (fx>= rb 0) (fx>= bf 0) (fx> avail 0)
+           (or (fx= rb 0) (fx>= (fx/ avail rb) (c/dwtable-total-rows tbl))))))
+
   ;; Assign canonical chunk lanes before dispatching dense or sparse GROUP BY.
   (def- par-q3-impl ((sbbf-t i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (key-c i64) (amt-c i64)
                      (k i64) (threads i64)) -> (list (pair i64 f64)) (!actors)
@@ -390,7 +422,7 @@
                                                   (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))))
                      (ea/dw-dense-topn-i64-f64 (car m) (cdr m) mn 0 span k)))
                  (let* ((tiled (or (fx> span 131069)
-                                   (and (fx> span 65536) (fx< (s/dwexecconfig-max-mem-bytes cfg) 134217728))))
+                                   (and (fx> span 65536) (not (single-pass-fits-p cfg tbl nc)))))
                         (n (len ranges)) (nw (if (fx< w n) w n))
                         (tsks (if pos (p3-pos-tasks ranges (make-worker-ranges n nw 0 nil) 0 nil nil nil) nil))
                         (ptasks (if (and pos (fx< nw 4)) tsks nil))
