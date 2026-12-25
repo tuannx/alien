@@ -949,6 +949,7 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/optimizer/oss_cpp_headroom_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/runtime/par_pool_nursery_perf_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/runtime/par_pool_handoff_unwind_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/runtime/par_pool_l1_nested_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/runtime/posix_fd_dir_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib tests/multi_target/toolchain/compiler_concat_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib tests/multi_target/lib_objects/elf_rt_deadshake_r1_test.aln

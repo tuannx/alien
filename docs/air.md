@@ -356,12 +356,23 @@ Everything else (actors, [`par-let`](api-reference.md#zero-capability-pure-concu
 Read-only borrows of outer `!T` owners and `&T` parameters inside pure `par-let` rely on the following runtime invariants of the stock `rt_b_par_run` pool path ([`src/air/rt/xa_air_rt_w2_par_pool.aln`](../src/air/rt/xa_air_rt_w2_par_pool.aln)) and FBIP routines (`src/xa_air_rt_w1_sys.aln`):
 
 - **I1 (Caller-heap quiescence)**: From `rt_w2p_pool_enter_steal` to `rt_w2p_pool_exit_steal`, the caller allocates only on its steal scratch heap and runs no GC of its own heap; workers allocate and collect only on their own scratch heaps, leaving pointers into the caller's heap untouched.
-- **I2 (Join completeness)**: Every task finishes, and on nested L1 jobs every helper leaves (`rt_pool_l0_done`, `rt_pool_l1_done`, `rt_pool_l1_helpers`), before `exit_steal` returns.
+- **I2 (Join completeness)**: Every task finishes, and on nested L1 jobs every helper leaves (`rt_pool_l0_done` low 30 bits against its high-32-bit published `nw` snapshot; per-slot `done` at `slot+320` and `helpers` at `slot+384` under the `rt_pool_l1_job` active-slot bitmask), before `exit_steal` returns.
 - **I3 (Happens-before)**: `store-rel` / `load-acq` on the job and done words order every caller write before worker reads and every worker read before the caller's post-join writes.
 - **I4 (No copy, freeze, or pin of inputs)**: Thunks are passed by pointer (`kind 1`) and only outputs are packed; `rt_w2p_enter_multicore` promotes symbols and JIT constants only and updates roots if its one-time major GC promotes a young borrowed `!T`.
 - **I5 (FBIP after the join)**: Every `rt_fbip_*` routine re-checks the object's heap region after the join (nursery/arena in place; non-permanent old space outside arenas in place with the generational write barrier; otherwise copy).
 - **I6 (Sequential path)**: Single-branch, sandbox, and JIT fallbacks execute on the caller's heap where GC updates both caller bindings and closure-environment roots.
 - **I7 (No reordering across the join)**: `rt_b_par_run` carries `read write alloc` effects, preventing AIR passes from hoisting or sinking container reads/writes across the join.
+
+Nested L1 pool state and ownership protocol:
+
+- **`TC+70000` (`wid`)**: Worker slot index: `0` for the main thread or a spawned actor, `1..15` for pool workers.
+- **`TC+70008` (`j0_n`)**: Active outer L0 task count (`> 0` while executing an L0 task, `0` when idle or inside a future, `-1` while a helper executes a stolen L1 task so depth-2 `par-let` stays serial). Lockless `rt_w2p_pool_grow` on the L1 path is permitted only when `TC+70008 > 0` (the enclosing L0 job strictly pins `rt_pool_l0_gen`); when `TC+70008 == 0`, growth acquires `rt_pool_l0_lock` via CAS and skips growth on contention.
+- **`save_buf+2992`**: Active L1 slot pointer owned by the current steal frame so `rt_w2p_actor_catch` drains only its own L1 slot on unwind.
+- **`rt_pool_l1_inline_job` (8 B)**: Pointer lazily initialized via page-aligned `mmap(0, 8192, ...)` + CAS to 16 x 512 B cache-line-isolated slots (`64 B` header + `16` in + `16` out + `done@320` + `helpers@384` + `active@448`), freed and zeroed in `rt_lib_stop_pool`.
+- **`rt_pool_l1_scratch` (8 B)**: `rt_pool_l0_lock`-owned L1 scratch heap used when `is_nest != 0` and `wid == 0`, freed alongside `rt_pool_l0_scratch` in `rt_lib_stop_pool`. Workers (`wid 1..15`) keep their persistent `TC+69640` scratch heap.
+- **`rt_pool_l1_rsv` (8 B)**: Reserved zero slot keeping `rt_listen_fd` at `rt_semi_size + 336` for `--gc-size` ELF patching.
+- **Slot-0 `rt_pool_l0_lock` invariant**: Only the main thread or a spawned actor holding `rt_pool_l0_lock` enters L1 with `wid == 0` (`non-main == 2`, `sb_cur != 0`, `sb_cur[2376] == 0`), so slot 0 and `rt_pool_l1_scratch` are exclusively owned.
+- **L1 lifecycle**: Before committing to L1, `rt_b_par_run` lazily allocates `rt_pool_l1_inline_job` and reserves the L1 scratch slot, falling back to serial execution on allocation failure. It publishes `done@320 = 0`, `active@448 = j1`, sets bit `wid` in `rt_pool_l1_job` via `xbor`, and clears bit `wid` via `xband` as soon as `idx >= n` (and idempotently on retire before clearing `active@448` and draining `helpers@384`). Helpers prefilter on `active@448 != 0`, increment `helpers@384`, and revalidate `active@448 == j1` before reading `n` (`j1+8`) or `next` (`j1+16`).
 
 Under `--acr`, `par-let` lowers to the same `rt_b_par_run` call, which the ACR pass renames to `rt_acr_par_run` ([`src/acr/xa_acr_par.aln`](../src/acr/xa_acr_par.aln)) after the AIR optimizations ran on it, so I7 still holds. Branches 2 to n run as green-actor futures and branch 1 runs inline on the caller's heap, under these invariants instead of I1 to I4:
 
@@ -1055,9 +1066,9 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   8. symbol interning: inserts run under [`rt_sym_lock`](../src/be/a64/xa_be_a64_prog_a.aln#L178) while lookups read the table lock-free -> `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
   9. perm-heap objects ([`rt_perm_alloc`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L30), frozen
      [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments, a top-level `--jit-aln`
-     unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L706) on first
+     unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L705) on first
      [`rt_w2p_enter_multicore`](../src/air/rt/xa_air_rt_w2_par_lock.aln#L55) or via
-     [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L716) when already multicore) published to other
+     [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L715) when already multicore) published to other
      threads -> release/acquire
   10. JIT code handed to another thread: the consumer runs `isb` (or `membarrier` SYNC_CORE) before executing it
   11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L28)) unlocks [`rt_perm_lock`](../src/be/a64/xa_be_a64_prog_a.aln#L178), `rt_sym_lock` and the pool locks (`TC+432` bits) -> `store.rel`, and pool scratch-heap publication is ordered the same way

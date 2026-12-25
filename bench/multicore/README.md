@@ -153,10 +153,10 @@ threads at T1, 4 of 7 at T4 and 8 of 11 at T8.
     vector. Both return scalar hit counts.
   - `par_let_flat_8` exposes eight bindings to one outer job.
   - `par_let_nested_4x2` exposes four bindings, each with two leaves.
-    `rt_b_par_run` requests helpers based on the outer arity. Only
-    one nested job at a time can hold `rt_pool_l1_lock`; competing
-    inner forks can fall back to serial work. This tracks a runtime
-    limit, not a four-core hardware ceiling.
+    `rt_b_par_run` requests helpers based on the outer arity. Nested
+    L1 jobs publish into per-worker slots under the `rt_pool_l1_job`
+    active-slot bitmask (up to 16 concurrent slots; `rt_pool_l1_scratch`
+    serializes slot-0 scratch reuse under `rt_pool_l0_lock`).
 - `par_pmap_vec_large_ret` returns eight 512 KiB packed vectors per
   map, 32 times. It hashes every lane after each timed transfer. This
   exercises the copy and promotion path in

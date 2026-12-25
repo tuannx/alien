@@ -1,0 +1,754 @@
+#!/usr/bin/env alien-run
+;;; SPDX-License-Identifier: Apache-2.0 OR MIT
+;;; tests/multi_target/runtime/par_pool_l1_nested_test.aln
+;;; Regression suite for per-worker multi-slot L1 nested par-let dispatch, main-thread L1 offloading,
+;;; lazy slot allocation, lockless vs locked growth, scratch reuse, and unwind safety.
+;;; Covers:
+;;;   (a) 4x2, 2x2, 4x4, 4x3, and depth-2 (2x2x2) nested par-let checksum parity at T=1, 4, and 8.
+;;;   (b) >16 KiB heap leaves (u8-vec 24576) returned across L1 boundaries and verified after join + GC.
+;;;   (c) Trap safety: inner errors in binding 0 (main) and bindings 1..3 (workers), 40 rounds each,
+;;;       plus stack-overflow unwinds under ulimit -s 512.
+;;;   (d) Cold-start pool thread witness for 4x2 under ALIEN_POOL_MAX_WORKERS=8 (no prior pmap).
+;;;   (e) C1: future running a wide par-let racing a concurrent L0 job loop.
+;;;   (f) H1: repeated short-lived actors executing nested par-let with flat VmSize on Linux.
+;;;   (g) Active L1 slot unwind inside a spawned actor on caught inner error and on stack-overflow
+;;;       dive under ulimit -s 512 (exercising rt_w2p_actor_catch save_buf+2992 drain).
+;;;   (h) Tight-memory ulimit -v serial fallback parity check (122880, 131072, 163840 KiB on Linux).
+;;;   (i) AArch64 cross-compile + qemu-aarch64 cold4x2, matrix, traps, and worker-count check.
+;;; Aggressive stress modes (all verified at -O1, -O2, and -O2 --gc-size 65536):
+;;;   sat16:      16x16 L1 saturation, n=17 serial fallback, and widths 1,2,3,7,15,16,17.
+;;;   depth4:     depth-3/4 nested storm (2x2x2x2, 4x2x2x2) exercising TC+70008 = -1.
+;;;   pmap_l1:    nested par-let inside pmap, pmap-vec, and pfold L0 jobs.
+;;;   skew:       asymmetric 20x straggler across 4x16 (16 rounds) stressing M5 l1_clr.
+;;;   multi_trap: simultaneous traps across all 4 outer bindings interleaved with leaves (60 rounds).
+;;;   actor_race: 8 concurrent actors x 12 waves (96 actors) competing for slot 0 + l1_scratch.
+;;;   heap_mix:   mixed 64 KiB u8-vec, f64-vec, nested cons, str, and pvec across 4x4 + GC churn.
+;;;   fut_storm:  8 concurrent futures running 16-way par-let racing 40 outer L0+L1 rounds.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (first-line))
+
+;; Execute argv and raise with captured output on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Fixture part 1: PRNG darts kernel, nested par-let topologies, and /proc/self/status helpers.
+(def- fixture-core () -> str
+  (cat
+    "(import str :as s)\n"
+    "(def- step ((x i64)) -> i64\n"
+    "  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))\n"
+    "(def- darts ((n i64) (seed i64) (hits i64)) -> i64\n"
+    "  (if (fx= n 0) hits\n"
+    "    (let* ((a (step seed)) (b (step a)) (x (fxshr a 16)) (y (fxshr b 16))\n"
+    "           (inside (fx< (fx+ (fx* x x) (fx* y y)) 4294967296)))\n"
+    "      (darts (fx- n 1) b (fx+ hits (if inside 1 0))))))\n"
+    "(def- chunk ((id i64) (n i64)) -> i64 (darts n (step id) 0))\n"
+    "(def- fork2 ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((a (chunk id n)) (b (chunk (fx+ id 1) n))) (fx+ a b)))\n"
+    "(def- nested4x2 ((n i64)) -> i64\n"
+    "  (par-let ((a (fork2 1 n)) (b (fork2 3 n)) (c (fork2 5 n)) (d (fork2 7 n)))\n"
+    "    (fx+ (fx+ a b) (fx+ c d))))\n"
+    "(def- nested2x2 ((n i64)) -> i64\n"
+    "  (par-let ((a (fork2 1 n)) (b (fork2 3 n))) (fx+ a b)))\n"
+    "(def- nested4x3 ((n i64)) -> i64\n"
+    "  (par-let ((a (par-let ((x (chunk 1 n)) (y (chunk 2 n)) (z (chunk 3 n))) (fx+ (fx+ x y) z)))\n"
+    "            (b (par-let ((x (chunk 4 n)) (y (chunk 5 n)) (z (chunk 6 n))) (fx+ (fx+ x y) z)))\n"
+    "            (c (par-let ((x (chunk 7 n)) (y (chunk 8 n)) (z (chunk 9 n))) (fx+ (fx+ x y) z)))\n"
+    "            (d (par-let ((x (chunk 10 n)) (y (chunk 11 n)) (z (chunk 12 n))) (fx+ (fx+ x y) z))))\n"
+    "    (fx+ (fx+ a b) (fx+ c d))))\n"
+    "(def- nested4x4 ((n i64)) -> i64\n"
+    "  (par-let ((a (par-let ((p (chunk 1 n)) (q (chunk 2 n)) (r (chunk 3 n)) (t0 (chunk 4 n)))\n"
+    "                 (fx+ (fx+ p q) (fx+ r t0))))\n"
+    "            (b (par-let ((p (chunk 5 n)) (q (chunk 6 n)) (r (chunk 7 n)) (t0 (chunk 8 n)))\n"
+    "                 (fx+ (fx+ p q) (fx+ r t0))))\n"
+    "            (c (par-let ((p (chunk 9 n)) (q (chunk 10 n)) (r (chunk 11 n)) (t0 (chunk 12 n)))\n"
+    "                 (fx+ (fx+ p q) (fx+ r t0))))\n"
+    "            (d (par-let ((p (chunk 13 n)) (q (chunk 14 n)) (r (chunk 15 n)) (t0 (chunk 16 n)))\n"
+    "                 (fx+ (fx+ p q) (fx+ r t0)))))\n"
+    "    (fx+ (fx+ a b) (fx+ c d))))\n"
+    "(def- depth2 ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((a (fork2 id n)) (b (fork2 (fx+ id 2) n))) (fx+ a b)))\n"
+    "(def- nested2x2x2 ((n i64)) -> i64\n"
+    "  (par-let ((a (depth2 1 n)) (b (depth2 5 n))) (fx+ a b)))\n"
+    "(def- proc-field ((xs (list str)) (pfx str)) -> str\n"
+    "  (cond ((null xs) \"NA\")\n"
+    "        ((fx= (string-find (car xs) pfx 0) 0)\n"
+    "         (s/trim (sub (car xs) (len pfx) (len (car xs)))))\n"
+    "        (t (proc-field (cdr xs) pfx))))\n"
+    "(def- read-proc-field ((pfx str)) -> str (!fs-ro !try)\n"
+    "  (let ((r (xa-try (lambda () (read-file \"/proc/self/status\")))))\n"
+    "    (if (eq (vec-ref r 0) 'ok)\n"
+    "      (proc-field (s/split-lines (vec-ref r 1)) pfx)\n"
+    "      \"NA\")))\n"))
+
+;; Fixture part 2: >16 KiB heap leaves verified after join + GC, trap safety, and stack-overflow unwinds.
+(def- fixture-leaves-and-traps () -> str
+  (cat
+    "(def- make-leaf ((id i64)) -> u8-vec\n"
+    "  (u8-vec-make 24576 (fxand id 127)))\n"
+    "(def- verify-leaf ((v u8-vec) (id i64)) -> i64\n"
+    "  (let ((want (fxand id 127)))\n"
+    "    (if (and (fx= (u8-vec-len v) 24576)\n"
+    "             (fx= (u8-vec-ref v 0) want)\n"
+    "             (fx= (u8-vec-ref v 12288) want)\n"
+    "             (fx= (u8-vec-ref v 24575) want))\n"
+    "      (fx+ (u8-vec-ref v 0) (fx+ (u8-vec-ref v 12288) (u8-vec-ref v 24575)))\n"
+    "      (error \"leaf-corrupt\"))))\n"
+    "(def- churn-gc ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc\n"
+    "    (let ((tmp (u8-vec-make 8192 (fxand k 63))))\n"
+    "      (churn-gc (fx- k 1) (fx+ acc (u8-vec-ref tmp 0))))))\n"
+    "(def- nested-leaves () -> i64\n"
+    "  (let* ((res (par-let ((a (par-let ((x (make-leaf 1)) (y (make-leaf 2))) (list x y)))\n"
+    "                        (b (par-let ((x (make-leaf 3)) (y (make-leaf 4))) (list x y)))\n"
+    "                        (c (par-let ((x (make-leaf 5)) (y (make-leaf 6))) (list x y)))\n"
+    "                        (d (par-let ((x (make-leaf 7)) (y (make-leaf 8))) (list x y))))\n"
+    "                (list a b c d)))\n"
+    "         (_g (churn-gc 64 0))\n"
+    "         (a (nth 0 res)) (b (nth 1 res)) (c (nth 2 res)) (d (nth 3 res)))\n"
+    "    (fx+ (fx+ (fx+ (verify-leaf (nth 0 a) 1) (verify-leaf (nth 1 a) 2))\n"
+    "              (fx+ (verify-leaf (nth 0 b) 3) (verify-leaf (nth 1 b) 4)))\n"
+    "         (fx+ (fx+ (verify-leaf (nth 0 c) 5) (verify-leaf (nth 1 c) 6))\n"
+    "              (fx+ (verify-leaf (nth 0 d) 7) (verify-leaf (nth 1 d) 8))))))\n"
+    "(def- rep-4x2 ((k i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc (rep-4x2 (fx- k 1) n (fx+ acc (nested4x2 n)))))\n"
+    "(def- trap-inner ((slot i64) (id i64)) -> i64\n"
+    "  (par-let ((a (if (fx= id slot) (error \"l1-boom\") (chunk id 1024)))\n"
+    "            (b (chunk (fx+ id 1) 1024)))\n"
+    "    (fx+ a b)))\n"
+    "(def- traps-loop ((k i64) (ok i64)) -> i64 !try\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let* ((slot (fx+ (fxand k 3) 1))\n"
+    "           (r (xa-try (lambda ()\n"
+    "                        (par-let ((a (trap-inner slot 1))\n"
+    "                                  (b (trap-inner slot 2))\n"
+    "                                  (c (trap-inner slot 3))\n"
+    "                                  (d (trap-inner slot 4)))\n"
+    "                          (fx+ (fx+ a b) (fx+ c d))))))\n"
+    "           (good (and (eq (vec-ref r 0) 'err)\n"
+    "                      (equal (vec-ref r 1) \"l1-boom\")\n"
+    "                      (fx= (nested-leaves) 108))))\n"
+    "      (traps-loop (fx- k 1) (if good (fx+ ok 1) ok)))))\n"
+    "(def- dive-l1 ((d i64)) -> i64\n"
+    "  (let* ((v (if (fx= (fxand d 7) 0)\n"
+    "              (par-let ((a (par-let ((x 1) (y 2)) (fx+ x y)))\n"
+    "                        (b (par-let ((x 3) (y 4)) (fx+ x y))))\n"
+    "                (fx+ a b))\n"
+    "              0))\n"
+    "         (s (dive-l1 (fx+ d 1))))\n"
+    "    (fx+ (fx+ v s) (fxand d 3))))\n"
+    "(def- dives-loop ((k i64) (ok i64)) -> i64 !try\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let* ((r (xa-try (lambda () (dive-l1 (fxand k 7)))))\n"
+    "           (good (and (eq (vec-ref r 0) 'err)\n"
+    "                      (stringp (vec-ref r 1))\n"
+    "                      (fx>= (string-find (vec-ref r 1) \"Stack overflow\" 0) 0)\n"
+    "                      (fx= (nested-leaves) 108))))\n"
+    "      (dives-loop (fx- k 1) (if good (fx+ ok 1) ok)))))\n"))
+
+;; Fixture part 3: C1 future-vs-L0 race, H1 actor scratch leak, actor L1 unwind.
+(def- fixture-races-and-main () -> str
+  (cat
+    "(def- sum-chunks-ser ((id i64) (cnt i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx= cnt 0) acc (sum-chunks-ser (fx+ id 1) (fx- cnt 1) n (fx+ acc (chunk id n)))))\n"
+    "(def- wide-par8 ((n i64)) -> i64\n"
+    "  (par-let ((a (chunk 1 n)) (b (chunk 2 n)) (c (chunk 3 n)) (d (chunk 4 n))\n"
+    "            (e (chunk 5 n)) (f (chunk 6 n)) (g (chunk 7 n)) (h (chunk 8 n)))\n"
+    "    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))))\n"
+    "(def- fut-race-loop ((k i64) (want-w i64) (want-l0 i64) (ok i64)) -> i64 !actors\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let* ((f1 (future (wide-par8 4096)))\n"
+    "           (f2 (future (wide-par8 4096)))\n"
+    "           (l0 (fx+ (wide-par8 1024) (wide-par8 1024)))\n"
+    "           (r1 (force f1))\n"
+    "           (r2 (force f2))\n"
+    "           (good (and (fx= r1 want-w) (fx= r2 want-w) (fx= l0 want-l0))))\n"
+    "      (fut-race-loop (fx- k 1) want-w want-l0 (if good (fx+ ok 1) ok)))))\n"
+    "(def- parse-kb ((s0 str)) -> i64\n"
+    "  (let* ((p (s/split-str (s/trim s0) \" \"))\n"
+    "         (v (if (null p) nil (s/parse-uint (car p)))))\n"
+    "    (if (null v) -1 v)))\n"
+    "(def- actor-nested-once ((parent pid) (want i64)) -> i64 !actors\n"
+    "  (let ((got (nested4x2 2048)))\n"
+    "    (send parent (if (fx= got want) 1 0))\n"
+    "    0))\n"
+    "(def- actor-leak-loop ((k i64) (want i64) (ok i64)) -> i64 !actors\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let ((_p (spawn actor-nested-once (list (self) want)))\n"
+    "          (m (recv)))\n"
+    "      (actor-leak-loop (fx- k 1) want (fx+ ok m)))))\n"
+    "(def- actor-unwind-once ((parent pid) (slot i64)) -> i64 (!actors !try)\n"
+    "  (let* ((r (xa-try (lambda ()\n"
+    "                      (par-let ((a (trap-inner slot 1))\n"
+    "                                (b (trap-inner slot 2))\n"
+    "                                (c (trap-inner slot 3))\n"
+    "                                (d (trap-inner slot 4)))\n"
+    "                        (fx+ (fx+ a b) (fx+ c d))))))\n"
+    "         (good (and (eq (vec-ref r 0) 'err)\n"
+    "                    (equal (vec-ref r 1) \"l1-boom\")\n"
+    "                    (fx= (nested-leaves) 108))))\n"
+    "    (send parent (if good 1 0))\n"
+    "    0))\n"
+    "(def- actor-unwind-loop ((k i64) (ok i64)) -> i64 (!actors !try)\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let ((_p (spawn actor-unwind-once (list (self) (fx+ (fxand k 3) 1))))\n"
+    "          (m (recv)))\n"
+    "      (actor-unwind-loop (fx- k 1) (fx+ ok m)))))\n"
+    "(def- actor-dive-par ((d i64)) -> i64\n"
+    "  (let* ((v (if (fx= (fxand d 7) 0)\n"
+    "              (par-let ((a (chunk 1 64)) (b (chunk 2 64)))\n"
+    "                (fx+ a b))\n"
+    "              0))\n"
+    "         (s (actor-dive-par (fx+ d 1))))\n"
+    "    (fx+ (fx+ v s) (fxand d 3))))\n"
+    "(def- actor-dive-outer ((d i64)) -> i64\n"
+    "  (par-let ((a (actor-dive-par d)) (b (chunk 3 256)) (c (chunk 4 256)) (e (chunk 5 256)))\n"
+    "    (fx+ (fx+ a b) (fx+ c e))))\n"
+    "(def- actor-dive-once ((parent pid) (k i64)) -> i64 !actors\n"
+    "  (let ((x (actor-dive-outer (fxand k 7))))\n"
+    "    (send parent x)\n"
+    "    0))\n"
+    "(def- actor-dive-loop ((k i64) (ok i64)) -> i64 !actors\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let* ((p (spawn actor-dive-once (list (self) k)))\n"
+    "           (_m (monitor p))\n"
+    "           (ev (recv-timeout 5000))\n"
+    "           (good (and (not (null ev)) (fx= (nested-leaves) 108))))\n"
+    "      (actor-dive-loop (fx- k 1) (if good (fx+ ok 1) ok)))))\n"))
+
+;; Fixture part 4: sat16 (16x16 + n=17 + boundary widths), depth4, and pmap/pmap-vec/pfold with nested par-let.
+(def- fixture-sat-depth-pmap () -> str
+  (cat
+    "(def- par16 ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((v0 (chunk id n)) (v1 (chunk (fx+ id 1) n))\n"
+    "            (v2 (chunk (fx+ id 2) n)) (v3 (chunk (fx+ id 3) n))\n"
+    "            (v4 (chunk (fx+ id 4) n)) (v5 (chunk (fx+ id 5) n))\n"
+    "            (v6 (chunk (fx+ id 6) n)) (v7 (chunk (fx+ id 7) n))\n"
+    "            (v8 (chunk (fx+ id 8) n)) (v9 (chunk (fx+ id 9) n))\n"
+    "            (v10 (chunk (fx+ id 10) n)) (v11 (chunk (fx+ id 11) n))\n"
+    "            (v12 (chunk (fx+ id 12) n)) (v13 (chunk (fx+ id 13) n))\n"
+    "            (v14 (chunk (fx+ id 14) n)) (v15 (chunk (fx+ id 15) n)))\n"
+    "    (fx+ (fx+ (fx+ (fx+ v0 v1) (fx+ v2 v3)) (fx+ (fx+ v4 v5) (fx+ v6 v7)))\n"
+    "         (fx+ (fx+ (fx+ v8 v9) (fx+ v10 v11)) (fx+ (fx+ v12 v13) (fx+ v14 v15))))))\n"
+    "(def- par17 ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((v0 (chunk id n)) (v1 (chunk (fx+ id 1) n))\n"
+    "            (v2 (chunk (fx+ id 2) n)) (v3 (chunk (fx+ id 3) n))\n"
+    "            (v4 (chunk (fx+ id 4) n)) (v5 (chunk (fx+ id 5) n))\n"
+    "            (v6 (chunk (fx+ id 6) n)) (v7 (chunk (fx+ id 7) n))\n"
+    "            (v8 (chunk (fx+ id 8) n)) (v9 (chunk (fx+ id 9) n))\n"
+    "            (v10 (chunk (fx+ id 10) n)) (v11 (chunk (fx+ id 11) n))\n"
+    "            (v12 (chunk (fx+ id 12) n)) (v13 (chunk (fx+ id 13) n))\n"
+    "            (v14 (chunk (fx+ id 14) n)) (v15 (chunk (fx+ id 15) n))\n"
+    "            (v16 (chunk (fx+ id 16) n)))\n"
+    "    (fx+ v16 (fx+ (fx+ (fx+ (fx+ v0 v1) (fx+ v2 v3)) (fx+ (fx+ v4 v5) (fx+ v6 v7)))\n"
+    "                  (fx+ (fx+ (fx+ v8 v9) (fx+ v10 v11)) (fx+ (fx+ v12 v13) (fx+ v14 v15)))))))\n"
+    "(def- par15 ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((v0 (chunk id n)) (v1 (chunk (fx+ id 1) n))\n"
+    "            (v2 (chunk (fx+ id 2) n)) (v3 (chunk (fx+ id 3) n))\n"
+    "            (v4 (chunk (fx+ id 4) n)) (v5 (chunk (fx+ id 5) n))\n"
+    "            (v6 (chunk (fx+ id 6) n)) (v7 (chunk (fx+ id 7) n))\n"
+    "            (v8 (chunk (fx+ id 8) n)) (v9 (chunk (fx+ id 9) n))\n"
+    "            (v10 (chunk (fx+ id 10) n)) (v11 (chunk (fx+ id 11) n))\n"
+    "            (v12 (chunk (fx+ id 12) n)) (v13 (chunk (fx+ id 13) n))\n"
+    "            (v14 (chunk (fx+ id 14) n)))\n"
+    "    (fx+ (fx+ (fx+ (fx+ v0 v1) (fx+ v2 v3)) (fx+ (fx+ v4 v5) (fx+ v6 v7)))\n"
+    "         (fx+ (fx+ (fx+ v8 v9) (fx+ v10 v11)) (fx+ (fx+ v12 v13) v14)))))\n"
+    "(def- par7 ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((v0 (chunk id n)) (v1 (chunk (fx+ id 1) n))\n"
+    "            (v2 (chunk (fx+ id 2) n)) (v3 (chunk (fx+ id 3) n))\n"
+    "            (v4 (chunk (fx+ id 4) n)) (v5 (chunk (fx+ id 5) n))\n"
+    "            (v6 (chunk (fx+ id 6) n)))\n"
+    "    (fx+ (fx+ (fx+ v0 v1) (fx+ v2 v3)) (fx+ (fx+ v4 v5) v6))))\n"
+    "(def- sat16-all ((n i64)) -> i64\n"
+    "  (par-let ((b0 (par16 1 n)) (b1 (par16 17 n)) (b2 (par16 33 n)) (b3 (par16 49 n))\n"
+    "            (b4 (par16 65 n)) (b5 (par16 81 n)) (b6 (par16 97 n)) (b7 (par16 113 n))\n"
+    "            (b8 (par16 129 n)) (b9 (par16 145 n)) (b10 (par16 161 n)) (b11 (par16 177 n))\n"
+    "            (b12 (par16 193 n)) (b13 (par16 209 n)) (b14 (par16 225 n)) (b15 (par16 241 n)))\n"
+    "    (fx+ (fx+ (fx+ (fx+ b0 b1) (fx+ b2 b3)) (fx+ (fx+ b4 b5) (fx+ b6 b7)))\n"
+    "         (fx+ (fx+ (fx+ b8 b9) (fx+ b10 b11)) (fx+ (fx+ b12 b13) (fx+ b14 b15))))))\n"
+    "(def- sat-bounds ((n i64)) -> i64\n"
+    "  (let ((w1 (par-let ((a (par-let ((x (chunk 1 n))) x)) (b (par-let ((x (chunk 2 n))) x))) (fx+ a b)))\n"
+    "        (w2 (par-let ((a (fork2 3 n)) (b (fork2 5 n))) (fx+ a b)))\n"
+    "        (w3 (nested4x3 n))\n"
+    "        (w7 (par-let ((a (par7 1 n)) (b (par7 8 n)) (c (par7 15 n)) (d (par7 22 n)))\n"
+    "              (fx+ (fx+ a b) (fx+ c d))))\n"
+    "        (w15 (par-let ((a (par15 1 n)) (b (par15 16 n)) (c (par15 31 n)) (d (par15 46 n)))\n"
+    "               (fx+ (fx+ a b) (fx+ c d))))\n"
+    "        (w16 (sat16-all n))\n"
+    "        (w17 (par-let ((a (par17 1 n)) (b (par17 18 n)) (c (par17 35 n)) (d (par17 52 n)))\n"
+    "               (fx+ (fx+ a b) (fx+ c d)))))\n"
+    "    (fx+ (fx+ (fx+ w1 w2) (fx+ w3 w7)) (fx+ (fx+ w15 w16) w17))))\n"
+    "(def- d3-node ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((a (depth2 id n)) (b (depth2 (fx+ id 4) n))) (fx+ a b)))\n"
+    "(def- depth4-run ((n i64)) -> i64\n"
+    "  (let ((r2 (par-let ((a (d3-node 1 n)) (b (d3-node 9 n))) (fx+ a b)))\n"
+    "        (r4 (par-let ((a (d3-node 1 n)) (b (d3-node 9 n))\n"
+    "                      (c (d3-node 17 n)) (d (d3-node 25 n)))\n"
+    "              (fx+ (fx+ a b) (fx+ c d)))))\n"
+    "    (fx+ r2 r4)))\n"
+    "(def- mk-seq ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx>= i n) (reverse acc) (mk-seq (fx+ i 1) n (cons i acc))))\n"
+    "(def- sum-list ((xs (list i64)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))\n"
+    "(def- sum-vec ((v (vec i64)) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (sum-vec v (fx+ i 1) n (fx+ acc (vec-ref v i)))))\n"
+    "(def- pmap-nested-fn ((k i64)) -> i64\n"
+    "  (let ((b (fx+ (fx* k 4) 1)))\n"
+    "    (par-let ((x (chunk b 64)) (y (chunk (fx+ b 1) 64))\n"
+    "              (z (chunk (fx+ b 2) 64)) (w (chunk (fx+ b 3) 64)))\n"
+    "      (fx+ (fx+ x y) (fx+ z w)))))\n"
+    "(def- pmap-l1-run () -> i64 !actors\n"
+    "  (let* ((xs (mk-seq 0 16 nil))\n"
+    "         (s1 (sum-list (pmap pmap-nested-fn xs) 0))\n"
+    "         (v0 (vec 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))\n"
+    "         (s2 (sum-vec (pmap-vec (lambda ((k i64)) -> i64 (fx+ (pmap-nested-fn k) (nested-leaves))) v0) 0 16 0))\n"
+    "         (s3 (pfold pmap-nested-fn (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) 0 (mk-seq 0 64 nil))))\n"
+    "    (fx+ (fx+ s1 s2) s3)))\n"))
+
+;; Fixture part 5: skew straggler storm (M5) and multi-slot simultaneous trap chaos.
+(def- fixture-skew-and-traps () -> str
+  (cat
+    "(def- sk-sz ((slot i64) (heavy i64) (bn i64)) -> i64\n"
+    "  (if (fx= slot heavy) (fx* bn 20) bn))\n"
+    "(def- skew16 ((id i64) (heavy i64) (bn i64)) -> i64\n"
+    "  (par-let ((v0 (chunk id (sk-sz 0 heavy bn))) (v1 (chunk (fx+ id 1) (sk-sz 1 heavy bn)))\n"
+    "            (v2 (chunk (fx+ id 2) (sk-sz 2 heavy bn))) (v3 (chunk (fx+ id 3) (sk-sz 3 heavy bn)))\n"
+    "            (v4 (chunk (fx+ id 4) (sk-sz 4 heavy bn))) (v5 (chunk (fx+ id 5) (sk-sz 5 heavy bn)))\n"
+    "            (v6 (chunk (fx+ id 6) (sk-sz 6 heavy bn))) (v7 (chunk (fx+ id 7) (sk-sz 7 heavy bn)))\n"
+    "            (v8 (chunk (fx+ id 8) (sk-sz 8 heavy bn))) (v9 (chunk (fx+ id 9) (sk-sz 9 heavy bn)))\n"
+    "            (v10 (chunk (fx+ id 10) (sk-sz 10 heavy bn))) (v11 (chunk (fx+ id 11) (sk-sz 11 heavy bn)))\n"
+    "            (v12 (chunk (fx+ id 12) (sk-sz 12 heavy bn))) (v13 (chunk (fx+ id 13) (sk-sz 13 heavy bn)))\n"
+    "            (v14 (chunk (fx+ id 14) (sk-sz 14 heavy bn))) (v15 (chunk (fx+ id 15) (sk-sz 15 heavy bn))))\n"
+    "    (fx+ (fx+ (fx+ (fx+ v0 v1) (fx+ v2 v3)) (fx+ (fx+ v4 v5) (fx+ v6 v7)))\n"
+    "         (fx+ (fx+ (fx+ v8 v9) (fx+ v10 v11)) (fx+ (fx+ v12 v13) (fx+ v14 v15))))))\n"
+    "(def- skew-loop ((k i64) (bn i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc\n"
+    "    (let* ((h (fxand k 15))\n"
+    "           (s (par-let ((a (skew16 1 h bn))\n"
+    "                        (b (skew16 17 (fxand (fx+ h 5) 15) bn))\n"
+    "                        (c (skew16 33 (fxand (fx+ h 10) 15) bn))\n"
+    "                        (d (skew16 49 (fxand (fx+ h 15) 15) bn)))\n"
+    "                (fx+ (fx+ a b) (fx+ c d)))))\n"
+    "      (skew-loop (fx- k 1) bn (fx+ acc s)))))\n"
+    "(def- mt-branch ((id i64) (mode i64) (pos i64)) -> i64\n"
+    "  (if (or (fx= mode 3) (fx= mode pos)) (error \"mt-boom\") (chunk (fx+ id pos) 128)))\n"
+    "(def- mt-inner ((id i64) (mode i64)) -> i64\n"
+    "  (par-let ((a (mt-branch id mode 0))\n"
+    "            (b (mt-branch id mode 1))\n"
+    "            (c (mt-branch id mode 2))\n"
+    "            (d (mt-branch id (if (fx= mode 3) 3 -1) 2)))\n"
+    "    (fx+ (fx+ a b) (fx+ c d))))\n"
+    "(def- multi-trap-loop ((k i64) (want-4x2 i64) (ok i64)) -> i64 !try\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let* ((m0 (fxand k 3))\n"
+    "           (r (xa-try (lambda ()\n"
+    "                        (par-let ((a (mt-inner 1 m0))\n"
+    "                                  (b (mt-inner 11 (fxand (fx+ m0 1) 3)))\n"
+    "                                  (c (mt-inner 21 (fxand (fx+ m0 2) 3)))\n"
+    "                                  (d (mt-inner 31 (fxand (fx+ m0 3) 3))))\n"
+    "                          (fx+ (fx+ a b) (fx+ c d))))))\n"
+    "           (good (and (eq (vec-ref r 0) 'err)\n"
+    "                      (equal (vec-ref r 1) \"mt-boom\")\n"
+    "                      (fx= (nested4x2 128) want-4x2)\n"
+    "                      (fx= (nested-leaves) 108))))\n"
+    "      (multi-trap-loop (fx- k 1) want-4x2 (if good (fx+ ok 1) ok)))))\n"))
+
+;; Fixture part 6: actor_race (8 actors x 12 waves), heap_mix (heterogeneous L1 leaves + GC), fut_storm (C1).
+(def- fixture-actors-heap-fut () -> str
+  (cat
+    "(def- actor-race-once ((parent pid) (want i64)) -> i64 !actors\n"
+    "  (let ((got (fx+ (nested4x2 256) (nested4x4 128))))\n"
+    "    (send parent (if (fx= got want) 1 0))\n"
+    "    0))\n"
+    "(def- spawn-wave ((k i64) (parent pid) (want i64)) -> i64 !actors\n"
+    "  (if (fx= k 0) 0\n"
+    "    (let ((_p (spawn actor-race-once (list parent want))))\n"
+    "      (spawn-wave (fx- k 1) parent want))))\n"
+    "(def- recv-wave ((k i64) (acc i64)) -> i64 !actors\n"
+    "  (if (fx= k 0) acc (recv-wave (fx- k 1) (fx+ acc (recv)))))\n"
+    "(def- actor-race-waves ((w i64) (want i64) (ok i64)) -> i64 !actors\n"
+    "  (if (fx= w 0) ok\n"
+    "    (let ((_s (spawn-wave 8 (self) want))\n"
+    "          (got (recv-wave 8 0)))\n"
+    "      (actor-race-waves (fx- w 1) want (fx+ ok got)))))\n"
+    "(def- mk-rep-str ((k i64) (chunk str) (acc str)) -> str\n"
+    "  (if (fx= k 0) acc (mk-rep-str (fx- k 1) chunk (cat acc chunk))))\n"
+    "(def- mk-pvec-n ((i i64) (n i64) (base i64) (pv (pvec i64))) -> (pvec i64)\n"
+    "  (if (fx>= i n) pv (mk-pvec-n (fx+ i 1) n base (pvec-push pv (fx+ base i)))))\n"
+    "(def- mk-hm-leaf ((tag i64)) -> any\n"
+    "  (let ((u (u8-vec-make 65536 (fxand tag 127)))\n"
+    "        (f (f64-vec-make 1024 (if (fx= (fxand tag 1) 0) 2.5 3.75)))\n"
+    "        (c (list tag (list (fx+ tag 1) (fx+ tag 2))))\n"
+    "        (t0 (cat \"hm-\" (str tag) \"-\" (mk-rep-str 16 \"ab\" \"\")))\n"
+    "        (p (mk-pvec-n 0 40 (fx* tag 100) (pvec-empty))))\n"
+    "    (list u f c t0 p)))\n"
+    "(def- chk-hm-leaf ((obj any) (tag i64)) -> i64\n"
+    "  (let* ((u (nth 0 obj)) (f (nth 1 obj)) (c (nth 2 obj)) (t0 (nth 3 obj)) (p (nth 4 obj))\n"
+    "         (ub (fxand tag 127))\n"
+    "         (fv (if (fx= (fxand tag 1) 0) 2.5 3.75))\n"
+    "         (want-s (cat \"hm-\" (str tag) \"-\" (mk-rep-str 16 \"ab\" \"\")))\n"
+    "         (ok (and (fx= (u8-vec-len u) 65536)\n"
+    "                  (fx= (u8-vec-ref u 0) ub) (fx= (u8-vec-ref u 32768) ub) (fx= (u8-vec-ref u 65535) ub)\n"
+    "                  (fx= (f64-vec-len f) 1024)\n"
+    "                  (f64= (f64-vec-ref f 0) fv) (f64= (f64-vec-ref f 512) fv) (f64= (f64-vec-ref f 1023) fv)\n"
+    "                  (fx= (nth 0 c) tag) (fx= (nth 0 (nth 1 c)) (fx+ tag 1)) (fx= (nth 1 (nth 1 c)) (fx+ tag 2))\n"
+    "                  (equal t0 want-s)\n"
+    "                  (fx= (pvec-len p) 40)\n"
+    "                  (fx= (pvec-ref p 0) (fx* tag 100))\n"
+    "                  (fx= (pvec-ref p 31) (fx+ (fx* tag 100) 31))\n"
+    "                  (fx= (pvec-ref p 32) (fx+ (fx* tag 100) 32))\n"
+    "                  (fx= (pvec-ref p 39) (fx+ (fx* tag 100) 39)))))\n"
+    "    (if ok 1 (error \"heap-mix-corrupt\"))))\n"
+    "(def- heap-mix-run () -> i64\n"
+    "  (let* ((res (par-let ((a (par-let ((x (mk-hm-leaf 1)) (y (mk-hm-leaf 2))\n"
+    "                                     (z (mk-hm-leaf 3)) (w (mk-hm-leaf 4))) (list x y z w)))\n"
+    "                        (b (par-let ((x (mk-hm-leaf 5)) (y (mk-hm-leaf 6))\n"
+    "                                     (z (mk-hm-leaf 7)) (w (mk-hm-leaf 8))) (list x y z w)))\n"
+    "                        (c (par-let ((x (mk-hm-leaf 9)) (y (mk-hm-leaf 10))\n"
+    "                                     (z (mk-hm-leaf 11)) (w (mk-hm-leaf 12))) (list x y z w)))\n"
+    "                        (d (par-let ((x (mk-hm-leaf 13)) (y (mk-hm-leaf 14))\n"
+    "                                     (z (mk-hm-leaf 15)) (w (mk-hm-leaf 16))) (list x y z w))))\n"
+    "                (list a b c d)))\n"
+    "         (_g (churn-gc 96 0))\n"
+    "         (a (nth 0 res)) (b (nth 1 res)) (c (nth 2 res)) (d (nth 3 res)))\n"
+    "    (fx+ (fx+ (fx+ (fx+ (chk-hm-leaf (nth 0 a) 1) (chk-hm-leaf (nth 1 a) 2))\n"
+    "                   (fx+ (chk-hm-leaf (nth 2 a) 3) (chk-hm-leaf (nth 3 a) 4)))\n"
+    "              (fx+ (fx+ (chk-hm-leaf (nth 0 b) 5) (chk-hm-leaf (nth 1 b) 6))\n"
+    "                   (fx+ (chk-hm-leaf (nth 2 b) 7) (chk-hm-leaf (nth 3 b) 8))))\n"
+    "         (fx+ (fx+ (fx+ (chk-hm-leaf (nth 0 c) 9) (chk-hm-leaf (nth 1 c) 10))\n"
+    "                   (fx+ (chk-hm-leaf (nth 2 c) 11) (chk-hm-leaf (nth 3 c) 12)))\n"
+    "              (fx+ (fx+ (chk-hm-leaf (nth 0 d) 13) (chk-hm-leaf (nth 1 d) 14))\n"
+    "                   (fx+ (chk-hm-leaf (nth 2 d) 15) (chk-hm-leaf (nth 3 d) 16)))))))\n"
+    "(def- l0-l1-rounds ((k i64) (want i64) (ok i64)) -> i64\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let ((got (fx+ (nested4x4 128) (par-let ((a (fork2 1 128)) (b (fork2 3 128))\n"
+    "                                              (c (fork2 5 128)) (d (fork2 7 128))\n"
+    "                                              (e (fork2 9 128)) (f (fork2 11 128))\n"
+    "                                              (g (fork2 13 128)) (h (fork2 15 128)))\n"
+    "                                      (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))))))\n"
+    "      (l0-l1-rounds (fx- k 1) want (if (fx= got want) (fx+ ok 1) ok)))))\n"
+    "(def- fut-storm-run () -> i64 !actors\n"
+    "  (let* ((want-f (sum-chunks-ser 1 16 1024 0))\n"
+    "         (want-l (fx+ (sum-chunks-ser 1 16 128 0) (sum-chunks-ser 1 16 128 0)))\n"
+    "         (f0 (future (par16 1 1024))) (f1 (future (par16 1 1024)))\n"
+    "         (f2 (future (par16 1 1024))) (f3 (future (par16 1 1024)))\n"
+    "         (f4 (future (par16 1 1024))) (f5 (future (par16 1 1024)))\n"
+    "         (f6 (future (par16 1 1024))) (f7 (future (par16 1 1024)))\n"
+    "         (lok (l0-l1-rounds 40 want-l 0))\n"
+    "         (fok (fx+ (fx+ (fx+ (if (fx= (force f0) want-f) 1 0) (if (fx= (force f1) want-f) 1 0))\n"
+    "                        (fx+ (if (fx= (force f2) want-f) 1 0) (if (fx= (force f3) want-f) 1 0)))\n"
+    "                   (fx+ (fx+ (if (fx= (force f4) want-f) 1 0) (if (fx= (force f5) want-f) 1 0))\n"
+    "                        (fx+ (if (fx= (force f6) want-f) 1 0) (if (fx= (force f7) want-f) 1 0))))))\n"
+    "    (fx+ lok fok)))\n"))
+
+;; Fixture CLI dispatcher for all original and aggressive modes.
+(def- fixture-main () -> str
+  (cat
+    "(def- last-str ((xs (list str)) (dflt str)) -> str\n"
+    "  (cond ((null xs) dflt) ((null (cdr xs)) (car xs)) (t (last-str (cdr xs) dflt))))\n"
+    "(def main () -> i64 (!actors !io !fs-ro !try)\n"
+    "  (let* ((args (sys-argv)) (cmd (last-str args \"vmlim\")))\n"
+    "    (cond ((equal cmd \"cold4x2\")\n"
+    "           (print (cat (str (nested4x2 32768)) \" \" (read-proc-field \"Threads:\"))))\n"
+    "          ((equal cmd \"matrix\")\n"
+    "           (print (cat (str (nested4x2 4096)) \":\" (str (nested2x2 4096)) \":\"\n"
+    "                       (str (nested4x3 2048)) \":\" (str (nested4x4 2048)) \":\"\n"
+    "                       (str (nested2x2x2 2048)) \":\" (str (nested-leaves)) \":\"\n"
+    "                       (str (rep-4x2 8 2048 0)))))\n"
+    "          ((equal cmd \"traps\") (print (cat \"TRAPS \" (str (traps-loop 40 0)))))\n"
+    "          ((equal cmd \"dives\") (print (cat \"DIVES \" (str (dives-loop 20 0)))))\n"
+    "          ((equal cmd \"futrace\")\n"
+    "           (let* ((ww (sum-chunks-ser 1 8 4096 0))\n"
+    "                  (wl (fx* 2 (sum-chunks-ser 1 8 1024 0)))\n"
+    "                  (ok (fut-race-loop 20 ww wl 0)))\n"
+    "             (print (cat \"FUTRACE \" (str ok) \" \" (read-proc-field \"Threads:\")))))\n"
+    "          ((equal cmd \"actorleak\")\n"
+    "           (let* ((want (nested4x2 2048))\n"
+    "                  (w0 (actor-leak-loop 4 want 0))\n"
+    "                  (vm0 (parse-kb (read-proc-field \"VmSize:\")))\n"
+    "                  (ok (actor-leak-loop 40 want 0))\n"
+    "                  (vm1 (parse-kb (read-proc-field \"VmSize:\")))\n"
+    "                  (delta (if (or (fx< vm0 0) (fx< vm1 0)) \"NA\"\n"
+    "                           (str (if (fx< vm1 vm0) 0 (fx- vm1 vm0))))))\n"
+    "             (print (cat \"ACTORLEAK \" (str (fx+ w0 ok)) \" \" delta))))\n"
+    "          ((equal cmd \"actorunwind\")\n"
+    "           (let ((ok1 (actor-unwind-loop 16 0))\n"
+    "                 (ok2 (actor-dive-loop 4 0)))\n"
+    "             (print (cat \"ACTORUNWIND \" (str (fx+ ok1 ok2))))))\n"
+    "          ((equal cmd \"sat16\") (print (cat \"SAT16 \" (str (sat-bounds 64)))))\n"
+    "          ((equal cmd \"depth4\") (print (cat \"DEPTH4 \" (str (depth4-run 128)))))\n"
+    "          ((equal cmd \"pmap_l1\") (print (cat \"PMAP_L1 \" (str (pmap-l1-run)))))\n"
+    "          ((equal cmd \"skew\") (print (cat \"SKEW \" (str (skew-loop 16 128 0)))))\n"
+    "          ((equal cmd \"multi_trap\")\n"
+    "           (print (cat \"MULTI_TRAP \" (str (multi-trap-loop 60 (nested4x2 128) 0)))))\n"
+    "          ((equal cmd \"actor_race\")\n"
+    "           (let* ((want (fx+ (nested4x2 256) (nested4x4 128)))\n"
+    "                  (vm0 (parse-kb (read-proc-field \"VmSize:\")))\n"
+    "                  (ok (actor-race-waves 12 want 0))\n"
+    "                  (vm1 (parse-kb (read-proc-field \"VmSize:\")))\n"
+    "                  (delta (if (or (fx< vm0 0) (fx< vm1 0)) \"NA\"\n"
+    "                           (str (if (fx< vm1 vm0) 0 (fx- vm1 vm0))))))\n"
+    "             (print (cat \"ACTOR_RACE \" (str ok) \" \" delta))))\n"
+    "          ((equal cmd \"heap_mix\") (print (cat \"HEAP_MIX \" (str (heap-mix-run)))))\n"
+    "          ((equal cmd \"fut_storm\")\n"
+    "           (let ((ok (fut-storm-run)))\n"
+    "             (print (cat \"FUT_STORM \" (str ok) \" \" (read-proc-field \"Threads:\")))))\n"
+    "          (t (print (cat \"VMLIM \" (str (nested4x2 2048)) \":\" (str (nested-leaves))))))\n"
+    "    0))\n"))
+
+;; Run fixture binary under ALIEN_POOL_MAX_WORKERS=w with optional stack/virtual-mem ulimit in KiB.
+(def- run-mode ((bin str) (w i64) (mode str) (stack-kb i64) (vm-kb i64) (flags (list str))) -> str !exec
+  (let ((ulim (cat (if (fx> stack-kb 0) (cat "ulimit -s " (str stack-kb) " && ") "")
+                   (if (fx> vm-kb 0) (cat "ulimit -v " (str vm-kb) " && ") ""))))
+    (run-ok (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w))
+                          "/bin/sh" "-c" (cat ulim "exec \"$@\"") "_" bin)
+                    (append flags (list "--call" "main" "--" mode)))
+            (cat mode " w=" (str w)))))
+
+;; Assert exact first line matches want.
+(def- expect ((bin str) (tag str) (w i64) (mode str) (stack-kb i64) (flags (list str)) (want str)) -> i64 (!io !exec)
+  (let ((got (first-line (run-mode bin w mode stack-kb 0 flags))))
+    (if (not (equal got want))
+      (error (cat tag " w=" (str w) " " mode ": got " got ", want " want)))
+    (print (cat "PASS " tag " w=" (str w) " " mode " " got))
+    0))
+
+;; Check cold-start thread count (when /proc/self/status is available) and checksum of nested 4x2.
+(def- check-cold4x2 ((bin str) (tag str) (w i64) (want-sum str) (min-thr i64) (flags (list str))) -> i64 (!io !exec)
+  (let* ((got (first-line (run-mode bin w "cold4x2" 0 0 flags)))
+         (parts (s/split-str got " "))
+         (sum (car parts))
+         (tstr (nth 1 parts)))
+    (if (not (equal sum want-sum))
+      (error (cat tag " w=" (str w) " cold4x2 sum: got " sum ", want " want-sum)))
+    (if (equal tstr "NA")
+      (print (cat "[SKIP] " tag " w=" (str w) " thread-count check (no /proc/self/status)"))
+      (let ((thr (s/parse-uint tstr)))
+        (if (or (null thr) (fx< thr min-thr))
+          (error (cat tag " w=" (str w) " cold4x2 threads: got " tstr ", want >=" (str min-thr))))))
+    (print (cat "PASS " tag " w=" (str w) " cold4x2 sum=" sum " threads=" tstr))
+    0))
+
+;; Check H1 repeated short-lived actor nested par-let checksums and flat VmSize on Linux.
+(def- check-actor-leak ((bin str) (tag str) (w i64)) -> i64 (!io !exec)
+  (let* ((got (first-line (run-mode bin w "actorleak" 0 0 nil)))
+         (parts (s/split-str got " "))
+         (ok (nth 1 parts))
+         (dstr (nth 2 parts)))
+    (if (not (equal ok "44"))
+      (error (cat tag " w=" (str w) " actorleak ok: got " ok ", want 44")))
+    (if (equal dstr "NA")
+      (print (cat "[SKIP] " tag " w=" (str w) " actorleak VmSize delta (no /proc/self/status)"))
+      (let ((delta (s/parse-uint dstr)))
+        (if (or (null delta) (fx> delta 65536))
+          (error (cat tag " w=" (str w) " actorleak VmSize grew by " dstr " KiB (limit 65536 KiB)")))))
+    (print (cat "PASS " tag " w=" (str w) " actorleak ok=" ok " delta_kb=" dstr))
+    0))
+
+;; Check cold-start future-vs-L0 race checksums and pool growth (when /proc/self/status readable).
+(def- check-fut-mode ((bin str) (tag str) (w i64) (mode str) (want-pfx str) (ncpu i64) (flags (list str))) -> i64 (!io !exec)
+  (let* ((got (first-line (run-mode bin w mode 0 0 flags)))
+         (parts (s/split-str got " "))
+         (head (cat (car parts) " " (nth 1 parts)))
+         (tstr (nth 2 parts)))
+    (if (not (equal head want-pfx))
+      (error (cat tag " w=" (str w) " " mode ": got " got ", want " want-pfx)))
+    (if (equal tstr "NA")
+      (print (cat "[SKIP] " tag " w=" (str w) " " mode " growth check (no /proc/self/status)"))
+      (let ((thr (s/parse-uint tstr)))
+        (if (and (fx>= ncpu 2) (or (null thr) (fx< thr 2)))
+          (error (cat tag " w=" (str w) " " mode " threads: got " tstr ", want >=2")))))
+    (print (cat "PASS " tag " w=" (str w) " " mode " " head " threads=" tstr))
+    0))
+
+;; Check tight virtual-memory serial fallback parity (122880, 131072, and 163840 KiB on Linux).
+(def- check-vmlim ((bin str) (tag str) (want str) (is-linux bool)) -> i64 (!io !exec)
+  (if (not is-linux)
+    (let ((got (first-line (run-mode bin 4 "vmlim" 0 0 nil))))
+      (if (not (equal got want))
+        (error (cat tag " vmlim parity: got " got ", want " want)))
+      (print (cat "[SKIP] " tag " ulimit -v limit enforcement (non-Linux host); parity PASS"))
+      0)
+    (let ((g1 (first-line (run-mode bin 4 "vmlim" 0 122880 nil)))
+          (g2 (first-line (run-mode bin 4 "vmlim" 0 131072 nil)))
+          (g3 (first-line (run-mode bin 4 "vmlim" 0 163840 nil))))
+      (if (or (not (equal g1 want)) (not (equal g2 want)) (not (equal g3 want)))
+        (error (cat tag " ulimit -v vmlim mismatch: " g1 " / " g2 " / " g3 ", want " want)))
+      (print (cat "PASS " tag " ulimit -v 122880/131072/163840 vmlim " want))
+      0)))
+
+;; Check actor_race (8 concurrent actors x 12 waves = 96) checksums and flat VmSize on Linux.
+(def- check-actor-race ((bin str) (tag str) (w i64) (flags (list str))) -> i64 (!io !exec)
+  (let* ((got (first-line (run-mode bin w "actor_race" 0 0 flags)))
+         (parts (s/split-str got " "))
+         (ok (nth 1 parts))
+         (dstr (nth 2 parts)))
+    (if (not (equal ok "96"))
+      (error (cat tag " w=" (str w) " actor_race ok: got " ok ", want 96")))
+    (if (equal dstr "NA")
+      (print (cat "[SKIP] " tag " w=" (str w) " actor_race VmSize delta (no /proc/self/status)"))
+      (let ((delta (s/parse-uint dstr)))
+        (if (or (null delta) (fx> delta 65536))
+          (error (cat tag " w=" (str w) " actor_race VmSize grew by " dstr " KiB (limit 65536 KiB)")))))
+    (print (cat "PASS " tag " w=" (str w) " actor_race ok=" ok " delta_kb=" dstr))
+    0))
+
+;; Run the 8 aggressive L1 stress modes across w=4, w=8, w=16, and --gc-size 65536.
+(def- check-aggressive ((bin str) (opt str) (ncpu i64)) -> i64 (!io !exec)
+  (let ((gc64 (list "--gc-size" "65536"))
+        (want-sat (first-line (run-mode bin 1 "sat16" 0 0 nil)))
+        (want-d4 (first-line (run-mode bin 1 "depth4" 0 0 nil)))
+        (want-pm (first-line (run-mode bin 1 "pmap_l1" 0 0 nil)))
+        (want-sk (first-line (run-mode bin 1 "skew" 0 0 nil))))
+    (expect bin opt 4 "sat16" 0 nil want-sat)
+    (expect bin opt 8 "sat16" 0 nil want-sat)
+    (expect bin opt 8 "sat16" 0 gc64 want-sat)
+    (expect bin opt 16 "sat16" 0 nil want-sat)
+    (expect bin opt 16 "sat16" 0 gc64 want-sat)
+    (expect bin opt 4 "depth4" 0 nil want-d4)
+    (expect bin opt 8 "depth4" 0 nil want-d4)
+    (expect bin opt 8 "depth4" 0 gc64 want-d4)
+    (expect bin opt 4 "pmap_l1" 0 nil want-pm)
+    (expect bin opt 8 "pmap_l1" 0 nil want-pm)
+    (expect bin opt 8 "pmap_l1" 0 gc64 want-pm)
+    (expect bin opt 4 "skew" 0 nil want-sk)
+    (expect bin opt 8 "skew" 0 nil want-sk)
+    (expect bin opt 8 "skew" 0 gc64 want-sk)
+    (expect bin opt 8 "multi_trap" 0 nil "MULTI_TRAP 60")
+    (expect bin opt 8 "multi_trap" 0 gc64 "MULTI_TRAP 60")
+    (check-actor-race bin opt 8 nil)
+    (check-actor-race bin opt 8 gc64)
+    (expect bin opt 8 "heap_mix" 0 nil "HEAP_MIX 16")
+    (expect bin opt 8 "heap_mix" 0 gc64 "HEAP_MIX 16")
+    (check-fut-mode bin opt 8 "fut_storm" "FUT_STORM 48" ncpu nil)
+    (check-fut-mode bin opt 8 "fut_storm" "FUT_STORM 48" ncpu gc64)
+    (check-fut-mode bin opt 16 "fut_storm" "FUT_STORM 48" ncpu nil)))
+
+;; Run the full matrix for one optimization level against the T=1 baseline outputs.
+(def- check-level ((alien str) (td str) (src str) (opt str) (ncpu i64) (is-linux bool)) -> i64 (!io !exec)
+  (let* ((bin (sh/path-join td (cat "l1_nested" opt)))
+         (gc64 (list "--gc-size" "65536"))
+         (_c (run-ok (list alien opt "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bin) (cat "compile " opt)))
+         (c1 (s/split-str (first-line (run-mode bin 1 "cold4x2" 0 0 nil)) " "))
+         (want-cold (car c1))
+         (want-mat (first-line (run-mode bin 1 "matrix" 0 0 nil)))
+         (want-vm (first-line (run-mode bin 1 "vmlim" 0 0 nil)))
+         (want-t4 (if (fx>= ncpu 4) 4 ncpu))
+         (want-t8 (if (fx>= ncpu 8) 8 ncpu)))
+    (if (and (not (equal (nth 1 c1) "NA")) (not (equal (nth 1 c1) "1")))
+      (error (cat opt " w=1 cold4x2 expected 1 thread, got " (nth 1 c1))))
+    (check-cold4x2 bin opt 4 want-cold want-t4 nil)
+    (check-cold4x2 bin opt 8 want-cold want-t8 nil)
+    (check-cold4x2 bin opt 8 want-cold want-t8 gc64)
+    (expect bin opt 4 "matrix" 0 nil want-mat)
+    (expect bin opt 8 "matrix" 0 nil want-mat)
+    (expect bin opt 8 "matrix" 0 gc64 want-mat)
+    (expect bin opt 8 "traps" 0 nil "TRAPS 40")
+    (expect bin opt 8 "traps" 0 gc64 "TRAPS 40")
+    (expect bin opt 8 "dives" 512 nil "DIVES 20")
+    (expect bin opt 4 "dives" 512 nil "DIVES 20")
+    (check-fut-mode bin opt 8 "futrace" "FUTRACE 20" ncpu nil)
+    (check-actor-leak bin opt 8)
+    (expect bin opt 8 "actorunwind" 512 nil "ACTORUNWIND 20")
+    (check-vmlim bin opt want-vm is-linux)
+    (check-aggressive bin opt ncpu)))
+
+;; Popcount one hex nibble character (0-9, a-f, A-F).
+(def- hex-popcnt ((ch i64)) -> i64
+  (let ((v (cond ((and (fx>= ch 48) (fx<= ch 57)) (fx- ch 48))
+                 ((and (fx>= ch 97) (fx<= ch 102)) (fx- ch 87))
+                 ((and (fx>= ch 65) (fx<= ch 70)) (fx- ch 55))
+                 (t 0))))
+    (fx+ (fx+ (fxand v 1) (fxand (fxshr v 1) 1))
+         (fx+ (fxand (fxshr v 2) 1) (fxand (fxshr v 3) 1)))))
+
+;; Popcount all hex nibbles in a Linux Cpus_allowed mask string (ignoring commas/whitespace).
+(def- mask-popcnt ((ms str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (mask-popcnt ms (fx+ i 1) n (fx+ acc (hex-popcnt (byte ms i))))))
+
+;; Extract effective CPU affinity count from /proc/self/status Cpus_allowed line.
+(def- parse-cpus-allowed ((xs (list str))) -> i64
+  (cond ((null xs) 0)
+        ((fx= (string-find (car xs) "Cpus_allowed:" 0) 0)
+         (let ((ms (s/trim (sub (car xs) 13 (len (car xs))))))
+           (mask-popcnt ms 0 (len ms) 0)))
+        (t (parse-cpus-allowed (cdr xs)))))
+
+;; Read effective CPU affinity count (Linux Cpus_allowed, Darwin sysctl hw.ncpu, fallback 1).
+(def- count-cpus () -> i64 (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (eq (vec-ref r 0) 'ok)
+      (let ((n (parse-cpus-allowed (s/split-lines (vec-ref r 1)))))
+        (if (fx> n 0) n 1))
+      (let ((sr (sys-exec (list "/usr/sbin/sysctl" "-n" "hw.ncpu") "")))
+        (if (fx= (nth 0 sr) 0)
+          (let ((n (s/parse-uint (first-line (nth 1 sr)))))
+            (if (or (null n) (fx<= n 0)) 1 n))
+          1)))))
+
+;; Entry point: x86-64/host -O1/-O2/GC64K matrix plus AArch64 compile and optional qemu run.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien (sh/path-join (sys-getcwd) "build/alien"))
+         (qemu (sh/find-qemu-aarch64))
+         (osr (sys-exec (list "uname" "-s") ""))
+         (is-linux (and (fx= (nth 0 osr) 0) (equal (first-line (nth 1 osr)) "Linux")))
+         (ncpu (count-cpus)))
+    (sh/with-temp-dir "par-pool-l1-nested-"
+      (lambda ((td str)) -> i64
+        (let ((src (sh/path-join td "l1_nested.aln"))
+              (ba64 (sh/path-join td "l1_nested_a64")))
+          (write-file src (cat (fixture-core)
+                                 (cat (fixture-leaves-and-traps)
+                                      (cat (fixture-races-and-main)
+                                           (cat (fixture-sat-depth-pmap)
+                                                (cat (fixture-skew-and-traps)
+                                                     (cat (fixture-actors-heap-fut)
+                                                          (fixture-main))))))))
+          (check-level alien td src "-O1" ncpu is-linux)
+          (check-level alien td src "-O2" ncpu is-linux)
+          (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" "lib"
+                        "--file" src "--bin" ba64)
+                  "compile a64")
+          (if (null qemu)
+            (print "[SKIP] par_pool_l1_nested aarch64 run: qemu-aarch64 not found")
+            (let* ((a1 (s/split-str (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
+                                                              qemu ba64 "--call" "main" "--" "cold4x2")
+                                                        "run a64 w=1")) " "))
+                   (a4 (s/split-str (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                              qemu ba64 "--call" "main" "--" "cold4x2")
+                                                        "run a64 w=4")) " "))
+                   (m1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
+                                                 qemu ba64 "--call" "main" "--" "matrix")
+                                           "run a64 matrix w=1")))
+                   (m4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                 qemu ba64 "--call" "main" "--" "matrix")
+                                           "run a64 matrix w=4")))
+                   (t4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                 qemu ba64 "--call" "main" "--" "traps")
+                                           "run a64 traps w=4")))
+                   (s1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
+                                                 qemu ba64 "--call" "main" "--" "sat16")
+                                           "run a64 sat16 w=1")))
+                   (s4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                 qemu ba64 "--call" "main" "--" "sat16")
+                                           "run a64 sat16 w=4")))
+                   (want-t4 (if (fx>= ncpu 4) 4 ncpu))
+                   (thr4 (s/parse-uint (nth 1 a4))))
+              (if (not (equal (car a1) (car a4)))
+                (error (cat "a64 cold4x2 mismatch: " (car a1) " vs " (car a4))))
+              (if (and (not (equal (nth 1 a4) "NA")) (or (null thr4) (fx< thr4 want-t4)))
+                (error (cat "a64 cold4x2 threads: got " (nth 1 a4) ", want >=" (str want-t4))))
+              (if (not (equal m1 m4))
+                (error (cat "a64 matrix mismatch: " m1 " vs " m4)))
+              (if (not (equal t4 "TRAPS 40"))
+                (error (cat "a64 traps failed: " t4)))
+              (if (not (equal s1 s4))
+                (error (cat "a64 sat16 mismatch: " s1 " vs " s4)))
+              (print (cat "PASS aarch64 cold4x2/matrix/traps/sat16 sum=" (car a4) " threads=" (nth 1 a4)))))
+          (print (cat "PASS par_pool_l1_nested_test: ncpu=" (str ncpu) " all checks verified"))
+          0)))))
