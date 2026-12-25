@@ -1,7 +1,8 @@
 ;;; tests/dw/dw_par_q3_test.aln -- Parity, determinism & edge tests for the parallel DW group-bys
 ;;; Q3 parity against the serial engine at T=1/2/3/4/8/16: empty and one-lane tables, dense positive
-;;; and general paths, both 65,536-slot tiles up to max-i61 and down to min-i61, large k, Tier-2
-;;; hash tables, both overflow fallbacks and a probe cluster that wraps past the table end.
+;;; and general paths, single-pass up to 131,069 slots (>= 128 MiB cap) and 65,536-slot tiles up to
+;;; max-i61 and down to min-i61, large k, Tier-2 hash tables, both overflow fallbacks and a probe
+;;; cluster that wraps past the table end.
 ;;; Lane-order witnesses for Q2, Q3 and Q4 put cancellation terms at lane edges, so the fixed tree,
 ;;; the linear fold and the reversed lane order all give different sums.
 ;;; Special values (NaN payloads, -0.0, infinities, NULLs) must match bit for bit at every width.
@@ -185,10 +186,12 @@
                        (cons 50 (block 1 -1 big)))
                  big 10000000000000002.0 big 10000000000000004.0)))
 
-;; Cover the one-tile, two-tile and hash paths of the general and positive kernels.
+;; Cover the single-pass (<= 131,069 when max-mem-bytes >= 128 MiB), tiled (key 131070), and hash paths.
 (def- test-order ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
-  (and (q3-cancel-ok b cfg 100) (q3-cancel-ok b cfg 65535) (q3-cancel-ok b cfg 200000)
-       (q3-round-ok b cfg 100) (q3-round-ok b cfg 65535) (q3-round-ok b cfg 200000)))
+  (and (q3-cancel-ok b cfg 100) (q3-cancel-ok b cfg 65535) (q3-cancel-ok b cfg 131070)
+       (q3-cancel-ok b cfg 200000)
+       (q3-round-ok b cfg 100) (q3-round-ok b cfg 65535) (q3-round-ok b cfg 131070)
+       (q3-round-ok b cfg 200000)))
 
 ;; Budgets below the lane tables and non-strict T=1 use the serial fold. Non-strict T>1 does not.
 (def- test-config ((b i64-vec) (cfg s/DwExecConfig) (loose s/DwExecConfig)) -> bool (!actors)
@@ -219,10 +222,17 @@
     (and (tile-ok b cfg (- mx 65536) 65537 n v) (tile-ok b cfg (- mx 131071) 131072 n v)
          (tile-ok b cfg mn 65537 n v) (tile-ok b cfg mn 131072 n v))))
 
-;; A negative term picks the general kernel and a positive one the fused kernel.
+;; A negative term picks the general kernel and a positive one the fused kernel. Cover base 0,
+;; offsets around the 131,069 single-pass / 1 MiB LOS boundary (131,069/131,070/131,072), and
+;; the 131,073 Tier-2 sparse fallback.
 (def- test-tiles ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
   (and (tiles-ok b cfg 21 7.0) (tiles-ok b cfg 21 -7.0)
-       (tiles-ok b cfg 72 7.0) (tiles-ok b cfg 72 -7.0)))
+       (tiles-ok b cfg 72 7.0) (tiles-ok b cfg 72 -7.0)
+       (tile-ok b cfg 0 131069 72 7.0) (tile-ok b cfg 0 131069 72 -7.0)
+       (tile-ok b cfg 0 131070 72 7.0) (tile-ok b cfg 0 131070 72 -7.0)
+       (tile-ok b cfg 0 131072 72 7.0) (tile-ok b cfg 0 131072 72 -7.0)
+       (tile-ok b cfg 17 131072 72 7.0) (tile-ok b cfg 17 131072 72 -7.0)
+       (tile-ok b cfg 0 131073 72 7.0) (tile-ok b cfg 17 131073 72 -7.0)))
 
 ;; Same values and counts, bit for bit.
 (def- groups-same ((a (pair i64-vec f64-vec)) (b (pair i64-vec f64-vec)) (i i64)) -> bool
@@ -797,16 +807,112 @@
   (if (and (nulls-ok 4096 2048 8388608 (list 2 8)) (nulls-ok 4096 2048 268435456 (list 1 2 8)))
     "HEAP_OK" "BAD"))
 
-;; Run fn of this binary with a 64 KiB nursery under a hard heap cap.
-(def- capped-ok ((fn-name str) (cap str)) -> bool (!io !exec)
+;; Build one stripe of nch independently allocated 2,048-row dense chunks.
+(def- make-indep-chunks ((si i64) (nch i64) (span i64) (neg bool) (ci i64)
+                         (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= ci nch) acc
+    (let ((ch (fill-dense-chunk (fx* (fx+ (fx* si nch) ci) 2048) 0 2048 0 span neg
+                                (i64-vec-make 2048 0) (s/dw-make-f64-vec-mut 2048 0.0))))
+      (make-indep-chunks si nch span neg (fx+ ci 1) (pvec-push acc ch)))))
+
+;; Build a multi-stripe table of ns x nch independently allocated 2,048-row dense chunks.
+(def- make-indep-tbl ((sc s/DwSchema) (ns i64) (nch i64) (span i64) (neg bool) (si i64)
+                      (acc (pvec c/DwStripe))) -> c/DwTable
+  (if (fx>= si ns) (c/dw-table-from-stripes sc acc)
+    (let* ((chs (make-indep-chunks si nch span neg 0 (pvec-empty)))
+           (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0)))
+      (make-indep-tbl sc ns nch span neg (fx+ si 1) (pvec-push acc st)))))
+
+;; Check all 20 groups on ns x nch independently allocated 2,048-row dense chunks under a memory cap.
+(def- dense-cap-case ((ns i64) (nch i64) (span i64) (mem i64) (neg bool)) -> bool (!actors)
+  (let* ((tbl (make-indep-tbl (q3-schema) ns nch span neg 0 (pvec-empty)))
+         (cfg (s/make-dwexecconfig 1048576 mem 50000000 10000000 305419896 t nil 1))
+         (sb (s/dw-sbbf-make-table))
+         (ref (ea/dw-exec-radix-group-topn sb cfg tbl 0 1 20)))
+    (and (fx= (len ref) 20)
+         (topk-eq ref (ep/dw-par-q3-topn sb cfg tbl 0 1 20 2))
+         (topk-eq ref (ep/dw-par-q3-topn sb cfg tbl 0 1 20 4))
+         (topk-eq ref (ep/dw-par-q3-topn sb cfg tbl 0 1 20 8)))))
+
+;; Capped-heap 16 MiB regression covering span=131,069 (budget tiling), span=131,070 (LOS cutoff at
+;; 128 MiB config), and span=131,072 (tiled), both positive and general kernels.
+(def heap-dense-16m () -> str (!actors)
+  (if (and (dense-cap-case 8 32 131069 16777216 nil)
+           (dense-cap-case 8 32 131069 16777216 t)
+           (dense-cap-case 8 32 131070 134217728 nil)
+           (dense-cap-case 8 32 131070 134217728 t)
+           (dense-cap-case 8 32 131072 16777216 nil)
+           (dense-cap-case 8 32 131072 16777216 t))
+    "HEAP_OK" "BAD"))
+
+;; Capped-heap 32 MiB regression: 24-stripe (~24 MiB) numeric table at span=131,069 with
+;; max-mem-bytes=33,554,432 must tile (single-pass requires >= 128 MiB cap).
+(def heap-dense-32m () -> str (!actors)
+  (if (and (dense-cap-case 24 32 131069 33554432 nil)
+           (dense-cap-case 24 32 131069 33554432 t))
+    "HEAP_OK" "BAD"))
+
+;; Capped-heap 64 MiB regression: 56-stripe numeric table at span=131,069 with
+;; max-mem-bytes=67,108,864 must stay tiled (single-pass requires >= 128 MiB cap).
+(def heap-dense-64m () -> str (!actors)
+  (if (and (dense-cap-case 56 32 131069 67108864 nil)
+           (dense-cap-case 56 32 131069 67108864 t))
+    "HEAP_OK" "BAD"))
+
+;; Skip leading ASCII space/tab bytes starting at i in s.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 9)) (skip-ws s (fx+ i 1) n) i))))
+
+;; Read Threads count from /proc/self/status on Linux using anchored "\nThreads:", or -1 when absent.
+(def- proc-threads () -> i64 (!fs-ro !try)
+  (if (not (sh/file-p "/proc/self/status")) -1
+    (let* ((s (sh/read-file-or "/proc/self/status" ""))
+           (i (string-find s "\nThreads:" 0))
+           (e (if (fx< i 0) -1 (string-find s "\n" (fx+ i 9)))))
+      (if (fx< e 0) -1 (int (sub s (skip-ws s (fx+ i 9) e) e))))))
+
+;; Fresh-process check that 8-lane dense Q3 stays bounded by w workers (no pmap-vec bypass).
+(def- bounded-w-ok ((w i64)) -> bool (!fs-ro !actors !try)
+  (let* ((tbl (make-dense-tbl (q3-schema) 72 2048 0 50000 nil 0 (pvec-empty)))
+         (cfg (s/dw-default-config))
+         (sb (s/dw-sbbf-make-table))
+         (ref (ea/dw-exec-radix-group-topn sb cfg tbl 0 1 20))
+         (thr0 (proc-threads))
+         (got (ep/dw-par-q3-topn sb cfg tbl 0 1 20 w))
+         (thr (proc-threads)))
+    (and (fx= (len ref) 20) (topk-eq ref got)
+         (or (fx< thr0 0) (fx< thr 0) (fx<= (fx- thr thr0) (fx- w 1))))))
+
+;; Fresh-process entry point verifying w=2 bounded worker count and exact parity.
+(def threads-w2 () -> str (!fs-ro !actors !try) (if (bounded-w-ok 2) "THR_OK" "BAD"))
+
+;; Fresh-process entry point verifying w=3 bounded worker count and exact parity.
+(def threads-w3 () -> str (!fs-ro !actors !try) (if (bounded-w-ok 3) "THR_OK" "BAD"))
+
+;; Run fn of this binary with a 64 KiB nursery under a hard heap cap and check for want marker.
+(def- subproc-ok ((fn-name str) (cap str) (want str)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list "/usr/bin/env" (cat "ALIEN_MAX_HEAP=" cap) (car (sys-argv))
                                "--gc-size" "65536" "--call" fn-name) ""))
-         (ok (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "HEAP_OK" 0) 0))))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) want 0) 0))))
     (if (not ok) (print fn-name " under " cap ": " r) nil)
     ok))
+
+;; Run fn of this binary under a hard heap cap expecting HEAP_OK.
+(def- capped-ok ((fn-name str) (cap str)) -> bool (!io !exec)
+  (subproc-ok fn-name cap "HEAP_OK"))
+
+;; Run all hard-capped heap regressions.
 (def- test-heap () -> bool (!io !exec)
   (and (capped-ok "heap-32m" "33554432") (capped-ok "heap-16m" "16777216")
-       (capped-ok "heap-stripes" "16777216")))
+       (capped-ok "heap-stripes" "16777216") (capped-ok "heap-dense-16m" "16777216")
+       (capped-ok "heap-dense-32m" "33554432") (capped-ok "heap-dense-64m" "67108864")))
+
+;; Run fresh-process bounded-worker checks for w=2 and w=3.
+(def- test-threads () -> bool (!io !exec)
+  (and (subproc-ok "threads-w2" "268435456" "THR_OK")
+       (subproc-ok "threads-w3" "268435456" "THR_OK")))
 
 ;; Run all parallel edge and parity tests.
 (def main () -> i64 (!io !exec !actors !try)
@@ -888,19 +994,20 @@
          (limits (test-limits sbbf cfg))
          (large-k (test-large-k sbbf cfg))
          (stripes (test-stripes sbbf cfg))
+         (threads (test-threads))
          ;; 12. Nullable chunks of one, several and partial windows, then under a capped heap.
          (nulls (and (nulls-ok 72 2048 268435456 (widths)) (nulls-ok 30 6000 268435456 (widths))
                      (nulls-ok 72 2048 8388608 (widths)) (nulls-ok 30 6000 8388608 (widths))
                      (nulls-ok 30 6000 1048576 (widths)) (test-heap)))
          (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk
                       ok-bigk ok-ns many top tiles groups q4-lut specials config wrap limits
-                      large-k stripes nulls)))
+                      large-k stripes threads nulls)))
     (print "empty=" ok-empty " sm=" ok-sm " md=" ok-md " few=" ok-few
            " neg=" ok-neg " t2=" ok-t2 " t2_ovf=" ok-t2-ovf " hi=" ok-hi " negk=" ok-negk
            " bigk=" ok-bigk " nostrict=" ok-ns " many=" many " top=" top " tiles=" tiles
            " groups=" groups " q4_lut=" q4-lut " specials=" specials " config=" config
            " wrap=" wrap " limits=" limits " large_k=" large-k " stripes=" stripes
-           " nulls=" nulls)
+           " threads=" threads " nulls=" nulls)
     (if all-ok
       (progn (print "DW_PAR_Q3_OK ALL_TESTS_PASSED") 0)
       (error "DW_PAR_Q3_FAIL"))))
