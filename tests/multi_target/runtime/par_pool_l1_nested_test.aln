@@ -11,10 +11,20 @@
 ;;;   (d) Cold-start pool thread witness for 4x2 under ALIEN_POOL_MAX_WORKERS=8 (no prior pmap).
 ;;;   (e) C1: future running a wide par-let racing a concurrent L0 job loop.
 ;;;   (f) H1: repeated short-lived actors executing nested par-let with flat VmSize on Linux.
-;;;   (g) Active L1 slot unwind inside a spawned actor on caught inner error and on stack-overflow
-;;;       dive under ulimit -s 512 (exercising rt_w2p_actor_catch save_buf+2992 drain).
+;;;   (g) Active L1 slot unwind stress inside a spawned actor on caught inner error and on
+;;;       stack-overflow dive under ulimit -s 512 (note: rt_pool_exec_task wraps kind=1 tasks
+;;;       in rt_b_xa_try and can_l1 reserves 16 KiB stack headroom, so rt_w2p_actor_catch
+;;;       save_buf+2992 drain is a defensive guard unreachable from safe pure Alien code).
 ;;;   (h) Tight-memory ulimit -v serial fallback parity check (122880, 131072, 163840 KiB on Linux).
 ;;;   (i) AArch64 cross-compile + qemu-aarch64 cold4x2, matrix, traps, and worker-count check.
+;;;   (j) H2 TOCTOU RLIMIT_AS storm: 20x rounds per tier at ulimit -v 122880/131072/163840/180224
+;;;       KiB with ALIEN_POOL_MAX_WORKERS=4 and 8, asserting zero OOMs after L0-only warmup.
+;;;   (k) L1-slot reachability proof (anti-fallback, kills can_l1=0 and l1base=0): cold 2x2
+;;;       growth witness (Threads >= min(4, ncpu) vs 2 if L1 disabled) plus Linux strace mmap
+;;;       fingerprints for rt_pool_l1_inline_job (8192), PROT_NONE probe (24 MiB), and L1 scratch.
+;;;   (l) Direct actor L1 stack-dive + deep-list xfer-fail-msg stress under ulimit -s 512.
+;;;   (m) Multi-future --lib shutdown torture (--lib-tc=gs and --lib-tc=r15): 4 concurrent delayed
+;;;       unforced futures racing rt_lib_stop_pool + dlclose with zero late workers or crashes.
 ;;; Aggressive stress modes (all verified at -O1, -O2, and -O2 --gc-size 65536):
 ;;;   sat16:      16x16 L1 saturation, n=17 serial fallback, and widths 1,2,3,7,15,16,17.
 ;;;   depth4:     depth-3/4 nested storm (2x2x2x2, 4x2x2x2) exercising TC+70008 = -1.
@@ -446,7 +456,58 @@
     "                        (fx+ (if (fx= (force f6) want-f) 1 0) (if (fx= (force f7) want-f) 1 0))))))\n"
     "    (fx+ lok fok)))\n"))
 
-;; Fixture CLI dispatcher for all original and aggressive modes.
+;; Fixture part 7: red-team H2 TOCTOU storm, cold2x2 L1 reachability witness, and actor_sb1 stress.
+(def- fixture-redteam () -> str
+  (cat
+    "(def- rt-burn ((n i64) (st i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (rt-burn (fx- n 1) (step st) (fx+ acc (fxand st 7)))))\n"
+    "(def- rt-fork2 ((id i64)) -> i64\n"
+    "  (par-let ((a (rt-burn 200000 id 0)) (b (rt-burn 200000 (fx+ id 1) 0))) (fx+ a b)))\n"
+    "(def- rt-leaf-128k ((id i64)) -> u8-vec (u8-vec-make 131072 (fxand id 127)))\n"
+    "(def- rt-leaf-pair ((k i64) (bn i64)) -> any\n"
+    "  (let ((_w (if (fx> bn 0) (rt-burn bn 1 0) 0)))\n"
+    "    (par-let ((x (rt-leaf-128k k)) (y (rt-leaf-128k (fx+ k 1)))) (list x y))))\n"
+    "(def- vmlim-storm ((bn i64)) -> i64\n"
+    "  (let* ((_warm (par-let ((w0 (rt-burn 100000 1 0)) (w1 (rt-burn 100000 2 0))\n"
+    "                          (w2 (rt-burn 100000 3 0)) (w3 (rt-burn 100000 4 0)))\n"
+    "                  (fx+ (fx+ w0 w1) (fx+ w2 w3))))\n"
+    "         (res (par-let ((a (rt-leaf-pair 1 bn)) (b (rt-leaf-pair 3 bn))\n"
+    "                        (c (rt-leaf-pair 5 bn)) (d (rt-leaf-pair 7 bn)))\n"
+    "                (list a b c d)))\n"
+    "         (a (nth 0 res)) (b (nth 1 res)) (c (nth 2 res)) (d (nth 3 res)))\n"
+    "    (fx+ (fx+ (u8-vec-ref (nth 0 a) 0) (u8-vec-ref (nth 1 b) 0))\n"
+    "         (fx+ (u8-vec-ref (nth 0 c) 0) (u8-vec-ref (nth 1 d) 0)))))\n"
+    "(def- actor-dive-dir ((d i64)) -> i64\n"
+    "  (let* ((v (par-let ((a (par-let ((x 1) (y 2)) (fx+ x y)))\n"
+    "                      (b (par-let ((x 3) (y 4)) (fx+ x y))))\n"
+    "              (fx+ a b)))\n"
+    "         (s (actor-dive-dir (fx+ d 1))))\n"
+    "    (fx+ (fx+ v s) (fxand d 3))))\n"
+    "(def- actor-dive-dir-once ((parent pid)) -> i64 !actors\n"
+    "  (let ((x (actor-dive-dir 0)))\n"
+    "    (send parent x)\n"
+    "    0))\n"
+    "(def- mk-deep ((n i64) (acc any)) -> any\n"
+    "  (if (fx<= n 0) acc (mk-deep (fx- n 1) (cons n acc))))\n"
+    "(def- actor-deep-once ((parent pid)) -> i64 (!actors !try)\n"
+    "  (let* ((r (xa-try (lambda ()\n"
+    "                      (par-let ((a (par-let ((x (mk-deep 300 nil)) (y 2)) (list x y)))\n"
+    "                                (b (par-let ((x 3) (y 4)) (fx+ x y))))\n"
+    "                        (list a b)))))\n"
+    "         (ok (and (or (eq (vec-ref r 0) 'ok) (eq (vec-ref r 0) 'err))\n"
+    "                  (fx= (nested-leaves) 108))))\n"
+    "    (send parent (if ok 1 0))\n"
+    "    0))\n"
+    "(def- actor-sb1-run () -> i64 (!actors !try)\n"
+    "  (let* ((_p1 (spawn actor-deep-once (list (self))))\n"
+    "         (m1 (recv))\n"
+    "         (p2 (spawn actor-dive-dir-once (list (self))))\n"
+    "         (_m2 (monitor p2))\n"
+    "         (ev2 (recv-timeout 5000))\n"
+    "         (ok2 (if (and (not (null ev2)) (fx= (nested-leaves) 108)) 1 0)))\n"
+    "    (fx+ m1 ok2)))\n"))
+
+;; Fixture CLI dispatcher for all original, aggressive, and red-team modes.
 (def- fixture-main () -> str
   (cat
     "(def- last-str ((xs (list str)) (dflt str)) -> str\n"
@@ -455,6 +516,15 @@
     "  (let* ((args (sys-argv)) (cmd (last-str args \"vmlim\")))\n"
     "    (cond ((equal cmd \"cold4x2\")\n"
     "           (print (cat (str (nested4x2 32768)) \" \" (read-proc-field \"Threads:\"))))\n"
+    "          ((equal cmd \"cold2x2\")\n"
+    "           (let ((sum (par-let ((x (rt-fork2 1)) (y (rt-fork2 3))) (fx+ x y))))\n"
+    "             (print (cat \"COLD2X2 \" (str sum) \" \" (read-proc-field \"Threads:\")))))\n"
+    "          ((equal cmd \"vmlim_storm_b0\")\n"
+    "           (print (cat \"VMLIM_STORM \" (str (vmlim-storm 0)))))\n"
+    "          ((equal cmd \"vmlim_storm_b5k\")\n"
+    "           (print (cat \"VMLIM_STORM \" (str (vmlim-storm 5000)))))\n"
+    "          ((equal cmd \"actor_sb1\")\n"
+    "           (print (cat \"ACTOR_SB1 \" (str (actor-sb1-run)))))\n"
     "          ((equal cmd \"matrix\")\n"
     "           (print (cat (str (nested4x2 4096)) \":\" (str (nested2x2 4096)) \":\"\n"
     "                       (str (nested4x3 2048)) \":\" (str (nested4x4 2048)) \":\"\n"
@@ -629,8 +699,184 @@
     (check-fut-mode bin opt 8 "fut_storm" "FUT_STORM 48" ncpu gc64)
     (check-fut-mode bin opt 16 "fut_storm" "FUT_STORM 48" ncpu nil)))
 
+;; Run fixture binary returning (list rc stdout stderr) without raising on non-zero exit.
+(def- run-mode-raw ((bin str) (w i64) (mode str) (stack-kb i64) (vm-kb i64) (flags (list str))) -> (list any) !exec
+  (let ((ulim (cat (if (fx> stack-kb 0) (cat "ulimit -s " (str stack-kb) " && ") "")
+                   (if (fx> vm-kb 0) (cat "ulimit -v " (str vm-kb) " && ") ""))))
+    (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w))
+                            "/bin/sh" "-c" (cat ulim "exec \"$@\"") "_" bin)
+                      (append flags (list "--call" "main" "--" mode)))
+              "")))
+
+;; Locate an executable on PATH, returning "" if absent.
+(def- find-tool ((name str)) -> str !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (nth 0 r) 0) (s/trim (first-line (nth 1 r))) "")))
+
+;; Run n rounds of mode under ulimit -v vm-kb and ALIEN_POOL_MAX_WORKERS=w, failing on any OOM or mismatch.
+(def- vmlim-storm-rounds ((bin str) (tag str) (w i64) (mode str) (vm-kb i64) (want str) (n i64) (k i64)) -> i64 !exec
+  (if (fx>= k n) 0
+    (let* ((r (run-mode-raw bin w mode 0 vm-kb nil))
+           (rc (nth 0 r))
+           (got (first-line (nth 1 r))))
+      (if (or (not (fx= rc 0)) (not (equal got want)))
+        (error (cat tag " H2 TOCTOU storm FAIL w=" (str w) " mode=" mode
+                    " ulimit-v=" (str vm-kb) " try=" (str (fx+ k 1)) "/" (str n)
+                    " rc=" (str rc) " out=" got " err=" (s/trim (nth 2 r))))
+        (vmlim-storm-rounds bin tag w mode vm-kb want n (fx+ k 1))))))
+
+;; Run 20x rounds of vmlim_storm across 122880/131072/163840/180224 KiB at w=4 and w=8 (plus b5k at race tiers).
+(def- check-vmlim-storm ((bin str) (tag str) (want str) (is-linux bool)) -> i64 (!io !exec)
+  (if (not is-linux)
+    (let ((got (first-line (run-mode bin 4 "vmlim_storm_b0" 0 0 nil))))
+      (if (not (equal got want))
+        (error (cat tag " vmlim_storm parity: got " got ", want " want)))
+      (print (cat "[SKIP] " tag " vmlim_storm ulimit -v (non-Linux); parity PASS"))
+      0)
+    (let* ((_a (vmlim-storm-rounds bin tag 4 "vmlim_storm_b0" 122880 want 20 0))
+           (_b (vmlim-storm-rounds bin tag 4 "vmlim_storm_b0" 131072 want 20 0))
+           (_c (vmlim-storm-rounds bin tag 4 "vmlim_storm_b0" 163840 want 20 0))
+           (_d (vmlim-storm-rounds bin tag 4 "vmlim_storm_b0" 180224 want 20 0))
+           (_e (vmlim-storm-rounds bin tag 8 "vmlim_storm_b0" 122880 want 20 0))
+           (_f (vmlim-storm-rounds bin tag 8 "vmlim_storm_b0" 131072 want 20 0))
+           (_g (vmlim-storm-rounds bin tag 8 "vmlim_storm_b0" 163840 want 20 0))
+           (_h (vmlim-storm-rounds bin tag 8 "vmlim_storm_b0" 180224 want 20 0))
+           (_i (vmlim-storm-rounds bin tag 4 "vmlim_storm_b5k" 163840 want 20 0))
+           (_j (vmlim-storm-rounds bin tag 4 "vmlim_storm_b5k" 180224 want 20 0))
+           (_k (vmlim-storm-rounds bin tag 8 "vmlim_storm_b5k" 163840 want 20 0))
+           (_l (vmlim-storm-rounds bin tag 8 "vmlim_storm_b5k" 180224 want 20 0)))
+      (print (cat "PASS " tag " vmlim_storm 240/240 (20x @ 122880/131072/163840/180224, w=4/8, b0/b5k)"))
+      0)))
+
+;; Verify L1-slot reachability via cold2x2 thread growth (kills can_l1=0) and Linux strace mmap proof (kills l1base=0 too).
+(def- check-l1-reach ((bin str) (tag str) (ncpu i64) (is-linux bool) (strace-bin str)) -> i64 (!io !exec)
+  (let* ((want-t4 (if (fx>= ncpu 4) 4 ncpu))
+         (c1 (s/split-str (first-line (run-mode bin 1 "cold2x2" 0 0 nil)) " "))
+         (c4 (s/split-str (first-line (run-mode bin 4 "cold2x2" 0 0 nil)) " "))
+         (c8 (s/split-str (first-line (run-mode bin 8 "cold2x2" 0 0 nil)) " "))
+         (want-sum (nth 1 c1))
+         (t4s (nth 2 c4))
+         (t8s (nth 2 c8)))
+    (if (or (not (equal (nth 1 c4) want-sum)) (not (equal (nth 1 c8) want-sum)))
+      (error (cat tag " cold2x2 sum mismatch: w1=" want-sum " w4=" (nth 1 c4) " w8=" (nth 1 c8))))
+    (if (equal t4s "NA")
+      (print (cat "[SKIP] " tag " cold2x2 thread-growth L1 check (no /proc/self/status)"))
+      (let ((t4 (s/parse-uint t4s)) (t8 (s/parse-uint t8s)))
+        (if (or (null t4) (fx< t4 want-t4) (null t8) (fx< t8 want-t4))
+          (error (cat tag " L1 reach FAIL cold2x2 threads: w4=" t4s " w8=" t8s " want>=" (str want-t4) " (serial fallback?)")))))
+    (if (and is-linux (not (equal strace-bin "")))
+      (let* ((sr (sys-exec (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" strace-bin "-f" "-e" "trace=mmap"
+                                 bin "--call" "main" "--" "cold2x2") ""))
+             (err (nth 2 sr))
+             (has-l1tab (fx>= (string-find err "mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS" 0) 0))
+             (has-probe (fx>= (string-find err "mmap(NULL, 25165824, PROT_NONE" 0) 0))
+             (has-sc1 (fx>= (string-find err "mmap(NULL, 16777216, PROT_READ|PROT_WRITE" 0) 0)))
+        (if (not (fx= (nth 0 sr) 0))
+          (error (cat tag " strace cold2x2 failed rc=" (str (nth 0 sr)) ": " err)))
+        (if (or (not has-l1tab) (not has-probe) (not has-sc1))
+          (error (cat tag " L1 reach strace FAIL: l1tab=" (if has-l1tab "1" "0")
+                      " probe24m=" (if has-probe "1" "0") " scratch16m=" (if has-sc1 "1" "0")))))
+      (print (cat "[SKIP] " tag " L1 reach strace mmap proof (no Linux strace)")))
+    (print (cat "PASS " tag " L1-reach cold2x2 sum=" want-sum " t4=" t4s " t8=" t8s))
+    0))
+
+;; Alien shared-library fixture launching 4 concurrent delayed unforced futures running wide8 + nested4x2.
+(def- lib-shutdown-src-aln () -> str
+  (cat
+    "(def- step ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))\n"
+    "(def- burn ((n i64) (seed i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (burn (fx- n 1) (step seed) (fx+ acc (fxand seed 7)))))\n"
+    "(def- fork2 ((id i64) (n i64)) -> i64\n"
+    "  (par-let ((a (burn n id 0)) (b (burn n (fx+ id 1) 0))) (fx+ a b)))\n"
+    "(def- wide8 ((n i64)) -> i64\n"
+    "  (par-let ((a (burn n 1 0)) (b (burn n 2 0)) (c (burn n 3 0)) (d (burn n 4 0))\n"
+    "            (e (burn n 5 0)) (f (burn n 6 0)) (g (burn n 7 0)) (h (burn n 8 0)))\n"
+    "    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))))\n"
+    "(def- nested4x2 ((n i64)) -> i64\n"
+    "  (par-let ((a (fork2 1 n)) (b (fork2 3 n)) (c (fork2 5 n)) (d (fork2 7 n)))\n"
+    "    (fx+ (fx+ a b) (fx+ c d))))\n"
+    "(def kick ((delay-iters i64) (work-iters i64)) -> i64\n"
+    "  (par-let ((a (let ((_f1 (future (let ((_d (burn delay-iters 91 0))) (wide8 work-iters))))\n"
+    "                     (_f2 (future (let ((_d (burn (fx* delay-iters 2) 92 0))) (nested4x2 work-iters))))\n"
+    "                     (_f3 (future (let ((_d (burn (fx* delay-iters 3) 93 0))) (wide8 work-iters))))\n"
+    "                     (_f4 (future (let ((_d (burn (fx* delay-iters 4) 94 0))) (nested4x2 work-iters)))))\n"
+    "                 1))\n"
+    "            (b (burn 500 12 0)))\n"
+    "    (fx+ a b)))\n"
+    "(export-c \"kick\" kick ((delay-iters i64) (work-iters i64)) -> i64)\n"))
+
+;; C dlopen/pthread/shutdown/dlclose torture host for multi-future --lib shutdown verification.
+(def- lib-shutdown-src-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <dlfcn.h>\n#include <pthread.h>\n#include <stdio.h>\n"
+    "#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+    "typedef int (*i_fn)(void);\ntypedef long (*k_fn)(long, long);\n"
+    "struct args { k_fn kick; i_fn det; long d; long w; int drc; };\n"
+    "static long proc_num(const char *k) {\n"
+    "  FILE *f = fopen(\"/proc/self/status\", \"r\"); if (!f) return -1;\n"
+    "  char b[256]; size_t kl = strlen(k); long v = -1;\n"
+    "  while (fgets(b, sizeof(b), f)) { if (!strncmp(b, k, kl)) { v = strtol(b + kl, NULL, 10); break; } }\n"
+    "  fclose(f); return v;\n}\n"
+    "static void *caller(void *p) { struct args *a = (struct args *)p; (void)a->kick(a->d, a->w); a->drc = a->det(); return NULL; }\n"
+    "int main(int argc, char **argv) {\n"
+    "  if (argc < 4) return 2;\n"
+    "  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL); if (!h) { fprintf(stderr, \"%s\\n\", dlerror()); return 2; }\n"
+    "  i_fn fi = (i_fn)dlsym(h, \"alien_lib_init\");\n"
+    "  i_fn fd = (i_fn)dlsym(h, \"alien_lib_thread_detach\");\n"
+    "  i_fn fs = (i_fn)dlsym(h, \"alien_lib_shutdown\");\n"
+    "  k_fn fk = (k_fn)dlsym(h, \"kick\");\n"
+    "  if (!fi || !fd || !fs || !fk) return 2;\n"
+    "  int irc = fi(); if (irc != 0) return 2;\n"
+    "  long t0 = proc_num(\"Threads:\");\n"
+    "  struct args a = { fk, fd, strtol(argv[2], NULL, 10), strtol(argv[3], NULL, 10), -99 };\n"
+    "  pthread_t th; if (pthread_create(&th, NULL, caller, &a) != 0) return 2;\n"
+    "  pthread_join(th, NULL);\n"
+    "  int src = fs(); usleep(50000);\n"
+    "  long t1 = proc_num(\"Threads:\");\n"
+    "  dlclose(h); usleep(50000);\n"
+    "  printf(\"init=%d detach=%d shutdown=%d thr0=%ld thr1=%ld alive=1\\n\", irc, a.drc, src, t0, t1);\n"
+    "  return (a.drc != 0 || src != 0 || t1 > t0) ? 1 : 0;\n}\n"))
+
+;; Run all delay tiers against one compiled --lib .so and verify clean shutdown + dlclose.
+(def- run-lib-shutdown-delays ((host str) (so str) (tc str) (delays (list i64))) -> i64 !exec
+  (if (null delays) 0
+    (let* ((d (str (car delays)))
+           (r (sys-exec (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=8" host so d "200000") ""))
+           (out (first-line (nth 1 r))))
+      (if (or (not (fx= (nth 0 r) 0)) (fx< (string-find out "alive=1" 0) 0))
+        (error (cat "lib-shutdown FAIL tc=" tc " delay=" d " rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r)))
+        (run-lib-shutdown-delays host so tc (cdr delays))))))
+
+;; Compile and run multi-future --lib shutdown torture for both --lib-tc=gs and --lib-tc=r15.
+(def- check-lib-shutdown ((alien str) (td str) (is-linux bool)) -> i64 (!io !fs !exec)
+  (let ((cc (find-tool "cc")))
+    (if (or (not is-linux) (equal cc ""))
+      (progn (print "[SKIP] multi-future --lib shutdown torture (requires Linux + cc)") 0)
+      (let* ((lsrc (sh/path-join td "c1_multi_fut.aln"))
+             (csrc (sh/path-join td "c1_lib_shutdown.c"))
+             (host (sh/path-join td "c1_lib_shutdown"))
+             (ogs (sh/path-join td "c1_gs.o"))
+             (or15 (sh/path-join td "c1_r15.o"))
+             (sgs (sh/path-join td "lib_c1_gs.so"))
+             (sr15 (sh/path-join td "lib_c1_r15.so"))
+             (delays (list 0 50000 250000 1000000 2000000)))
+        (write-file lsrc (lib-shutdown-src-aln))
+        (write-file csrc (lib-shutdown-src-c))
+        (run-ok (list cc "-O2" "-Wall" "-Wextra" "-pthread" "-o" host csrc "-ldl") "compile c1 host")
+        (run-ok (list alien "-O2" "--lib" "--lib-dir" "lib" "--lib-tc=gs" "--verify-ir"
+                      "--file" lsrc "--out-obj" ogs) "compile c1 gs")
+        (run-ok (list cc "-shared" "-o" sgs ogs "-lpthread") "link c1 gs")
+        (run-lib-shutdown-delays host sgs "gs" delays)
+        (run-ok (list alien "-O2" "--lib" "--lib-dir" "lib" "--lib-tc=r15" "--verify-ir"
+                      "--file" lsrc "--out-obj" or15) "compile c1 r15")
+        (run-ok (list cc "-shared" "-o" sr15 or15 "-lpthread") "link c1 r15")
+        (run-lib-shutdown-delays host sr15 "r15" delays)
+        (print "PASS multi-future --lib shutdown torture (--lib-tc=gs & r15, 4 futures x 5 delays each)")
+        0))))
+
 ;; Run the full matrix for one optimization level against the T=1 baseline outputs.
-(def- check-level ((alien str) (td str) (src str) (opt str) (ncpu i64) (is-linux bool)) -> i64 (!io !exec)
+(def- check-level ((alien str) (td str) (src str) (opt str) (ncpu i64) (is-linux bool) (strace-bin str)) -> i64 (!io !exec)
   (let* ((bin (sh/path-join td (cat "l1_nested" opt)))
          (gc64 (list "--gc-size" "65536"))
          (_c (run-ok (list alien opt "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bin) (cat "compile " opt)))
@@ -638,6 +884,7 @@
          (want-cold (car c1))
          (want-mat (first-line (run-mode bin 1 "matrix" 0 0 nil)))
          (want-vm (first-line (run-mode bin 1 "vmlim" 0 0 nil)))
+         (want-storm (first-line (run-mode bin 1 "vmlim_storm_b0" 0 0 nil)))
          (want-t4 (if (fx>= ncpu 4) 4 ncpu))
          (want-t8 (if (fx>= ncpu 8) 8 ncpu)))
     (if (and (not (equal (nth 1 c1) "NA")) (not (equal (nth 1 c1) "1")))
@@ -645,6 +892,7 @@
     (check-cold4x2 bin opt 4 want-cold want-t4 nil)
     (check-cold4x2 bin opt 8 want-cold want-t8 nil)
     (check-cold4x2 bin opt 8 want-cold want-t8 gc64)
+    (check-l1-reach bin opt ncpu is-linux strace-bin)
     (expect bin opt 4 "matrix" 0 nil want-mat)
     (expect bin opt 8 "matrix" 0 nil want-mat)
     (expect bin opt 8 "matrix" 0 gc64 want-mat)
@@ -655,7 +903,9 @@
     (check-fut-mode bin opt 8 "futrace" "FUTRACE 20" ncpu nil)
     (check-actor-leak bin opt 8)
     (expect bin opt 8 "actorunwind" 512 nil "ACTORUNWIND 20")
+    (expect bin opt 8 "actor_sb1" 512 nil "ACTOR_SB1 2")
     (check-vmlim bin opt want-vm is-linux)
+    (check-vmlim-storm bin opt want-storm is-linux)
     (check-aggressive bin opt ncpu)))
 
 ;; Popcount one hex nibble character (0-9, a-f, A-F).
@@ -695,6 +945,7 @@
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien (sh/path-join (sys-getcwd) "build/alien"))
          (qemu (sh/find-qemu-aarch64))
+         (strace-bin (find-tool "strace"))
          (osr (sys-exec (list "uname" "-s") ""))
          (is-linux (and (fx= (nth 0 osr) 0) (equal (first-line (nth 1 osr)) "Linux")))
          (ncpu (count-cpus)))
@@ -708,9 +959,11 @@
                                            (cat (fixture-sat-depth-pmap)
                                                 (cat (fixture-skew-and-traps)
                                                      (cat (fixture-actors-heap-fut)
-                                                          (fixture-main))))))))
-          (check-level alien td src "-O1" ncpu is-linux)
-          (check-level alien td src "-O2" ncpu is-linux)
+                                                          (cat (fixture-redteam)
+                                                               (fixture-main)))))))))
+          (check-level alien td src "-O1" ncpu is-linux strace-bin)
+          (check-level alien td src "-O2" ncpu is-linux strace-bin)
+          (check-lib-shutdown alien td is-linux)
           (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" "lib"
                         "--file" src "--bin" ba64)
                   "compile a64")
