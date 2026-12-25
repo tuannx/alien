@@ -344,10 +344,209 @@
                   " Err + " (str (i64-vec-ref tally (fx+ (fx* 3 j) 2))) " Ok results, 0 raises"))
       (report tally (fx+ j 1)))))
 
-;; Runs the 56,000-case hostile fuzz and prints per-family counts; any raise aborts before SCICOMP_FUZZ_OK.
+;; Independent naive CSR SpMV reference (never invokes the grid2d fast path).
+(def- naive-row-dot ((ai i32-vec) (ad f64-vec) (x f64-vec) (k i64) (kend i64) (acc f64)) -> f64
+  (if (fx>= k kend) acc
+    (let ((c (i32-vec-ref ai k)))
+      (naive-row-dot ai ad x (fx+ k 1) kend (f64+ acc (f64* (f64-vec-ref ad k) (f64-vec-ref x c)))))))
+
+;; Row loop for naive-spmv accumulating exact CSR row dot products into out.
+(def- naive-spmv-lp ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec) (r i64) (nr i64)
+                     (out !f64-vec)) -> f64-vec
+  (if (fx>= r nr) out
+    (let ((s (naive-row-dot ai ad x (i32-vec-ref ap r) (i32-vec-ref ap (fx+ r 1)) 0.0)))
+      (naive-spmv-lp ap ai ad x (fx+ r 1) nr (f64-vec-set out r s)))))
+
+;; Compute reference CSR SpMV y = A*x without any structured-grid fast path.
+(def- naive-spmv ((a sp/CsrMatrix) (x f64-vec)) -> f64-vec
+  (let ((nr (sp/csrmatrix-nrows a)))
+    (naive-spmv-lp (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a) (sp/csrmatrix-data a) x 0 nr
+                   (f64-vec-make nr 0.0))))
+
+;; Elementwise IEEE-754 bit equality loop over [i, n).
+(def- bits-eq-lp ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (and (u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+           (bits-eq-lp a b (fx+ i 1) n))))
+
+;; Strict IEEE-754 bit-for-bit vector equality (distinguishes NaN payloads and +0.0 vs -0.0).
+(def- bits-eq? ((a f64-vec) (b f64-vec)) -> bool
+  (let ((n (f64-vec-len a))) (and (fx= n (f64-vec-len b)) (bits-eq-lp a b 0 n))))
+
+;; True when every lane of v is finite.
+(def- all-finite? ((v f64-vec) (i i64)) -> bool
+  (or (fx>= i (f64-vec-len v))
+      (let ((f (f64-vec-ref v i)))
+        (and (f64= f f) (not (f64= f (f64/ 1.0 0.0))) (not (f64= f (f64/ -1.0 0.0)))
+             (all-finite? v (fx+ i 1))))))
+
+;; Fill probe vector with distinct non-zero dyadic magnitudes so 1-ULP ad mutations stay visible.
+(def- probe-x-lp ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((k (fx+ 1 (fxmod (fx* (fx+ i 7) 2654435761) 1019)))
+           (val (f64+ 1.0 (f64* (f64 k) 0.125))))
+      (probe-x-lp (f64-vec-set v i (if (fx= (fxand i 1) 0) val (f64- 0.0 val))) (fx+ i 1) n))))
+
+;; Deterministic distinguishing probe vector for forged grid2d SpMV checks.
+(def- probe-x ((n i64)) -> f64-vec (probe-x-lp (f64-vec-make n 0.0) 0 n))
+
+;; Copy f64 lanes from src into dst over [i, n).
+(def- copy-f64-lp ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n) dst (copy-f64-lp src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+
+;; Return a copy of src with index idx replaced by val.
+(def- copy-f64-set ((src f64-vec) (idx i64) (val f64)) -> f64-vec
+  (let ((n (f64-vec-len src)))
+    (f64-vec-set (copy-f64-lp src 0 n (f64-vec-make n 0.0)) idx val)))
+
+;; Copy i32 lanes from src into dst over [i, n).
+(def- copy-i32-lp ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+  (if (fx>= i n) dst (copy-i32-lp src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+;; Return a copy of i32-vec src with index idx replaced by val.
+(def- copy-i32-set ((src i32-vec) (idx i64) (val i64)) -> i32-vec
+  (let ((n (i32-vec-len src)))
+    (i32-vec-set (copy-i32-lp src 0 n (i32-vec-make n 0)) idx val)))
+
+;; Forged CSR matrix must match naive CSR oracle bit-for-bit (or both non-finite -> Err) on serial and parallel SpMV.
+(def- forged-spmv-ok? ((a sp/CsrMatrix) (x f64-vec)) -> bool
+  (let* ((ref (naive-spmv a x))
+         (fin (all-finite? ref 0))
+         (r1 (sp/csr-spmv a x))
+         (r2 (sp/csr-spmv-par a x)))
+    (if fin
+      (match (cons r1 r2)
+        ((cons (r/Ok y1) (r/Ok y2)) (and (bits-eq? y1 ref) (bits-eq? y2 ref)))
+        (_ nil))
+      (and (match r1 ((r/Err _) t) (_ nil)) (match r2 ((r/Err _) t) (_ nil))))))
+
+;; Hostile ad forgery values: 1-ULP delta, qNaN, +Inf, -Inf, -0.0.
+(def- forge-val ((base f64) (k i64)) -> f64
+  (cond ((fx= k 0) (bits->f64 (u64+ (f64->bits base) (u64 1))))
+        ((fx= k 1) (f64/ 0.0 0.0))
+        ((fx= k 2) (f64/ 1.0 0.0))
+        ((fx= k 3) (f64/ -1.0 0.0))
+        (t -0.0)))
+
+;; Build an unsealed forged copy of Poisson grid a with ad[pos] replaced by forge-val(old, vk).
+(def- forge-ad-ok? ((a sp/CsrMatrix) (x f64-vec) (pos i64) (vk i64)) -> bool
+  (let* ((ad (sp/csrmatrix-data a)) (nnz (f64-vec-len ad)))
+    (if (or (fx< pos 0) (fx>= pos nnz)) t
+      (let* ((nv (forge-val (f64-vec-ref ad pos) vk))
+             (fa (sp/make-csrmatrix (sp/csrmatrix-nrows a) (sp/csrmatrix-ncols a)
+                                    (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a)
+                                    (copy-f64-set ad pos nv))))
+        (forged-spmv-ok? fa x)))))
+
+;; Forge relative offset off in row 1 AND across every interior row [2, h-1) so only row1-ok? catches it.
+(def- forge-rows-lp ((ad !f64-vec) (ap i32-vec) (w i64) (r i64) (rend i64) (off i64) (vk i64)) -> f64-vec
+  (if (fx>= r rend) ad
+    (let ((p (fx+ (i32-vec-ref ap r) off)))
+      (forge-rows-lp (f64-vec-set ad p (forge-val (f64-vec-ref ad p) vk)) ap w (fx+ r w) rend off vk))))
+
+;; Verify isolated row-1 periodic forgery matches naive oracle on both serial and parallel SpMV.
+(def- forge-row1-iso-ok? ((a sp/CsrMatrix) (x f64-vec) (w i64) (off i64) (vk i64)) -> bool
+  (let* ((ap (sp/csrmatrix-indptr a)) (ad (sp/csrmatrix-data a))
+         (nr (sp/csrmatrix-nrows a)) (nc (sp/csrmatrix-ncols a))
+         (fad (forge-rows-lp (copy-f64-lp ad 0 (f64-vec-len ad) (f64-vec-make (f64-vec-len ad) 0.0))
+                             ap w w (fx- nr w) off vk)))
+    (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (sp/csrmatrix-indices a) fad) x)))
+
+;; Test all 5 hostile forgery values at one offset inside a periodic slice [base, base+lim).
+(def- check-off ((a sp/CsrMatrix) (x f64-vec) (base i64) (lim i64) (off i64) (vk i64)) -> bool
+  (cond ((or (fx< off 0) (fx>= off lim)) t)
+        ((fx>= vk 5) t)
+        (t (and (forge-ad-ok? a x (fx+ base off) vk)
+                (check-off a x base lim off (fx+ vk 1))))))
+
+;; Test all offsets in offs across one r-st==1 periodic slice (including tail-only entries).
+(def- check-slice-offs ((a sp/CsrMatrix) (x f64-vec) (base i64) (lim i64) (offs (list i64))) -> bool
+  (or (null offs)
+      (and (check-off a x base lim (car offs) 0)
+           (check-slice-offs a x base lim (cdr offs)))))
+
+;; Critical offset list spanning vector edges, 256-lane tmp wraps, and tail-only entries [na, na+4].
+(def- crit-offs ((na i64)) -> (list i64)
+  (list 0 1 7 8 (fx- na 9) (fx- na 8) (fx- na 1) na (fx+ na 1) (fx+ na 2) (fx+ na 3) (fx+ na 4)
+        255 256 257))
+
+;; Forgery sweep hitting par8 (nnz >= 32768), exact top/bot edge coords (k1 = ka+3, in-n = w-3),
+;; row-1 isolated periodic forgery, and ap/ai mutations in r-st==1 slices.
+(def- sweep-rst1-hw ((h i64) (w i64)) -> bool
+  (match (sp/csr-poisson-2d h w)
+    ((r/Err _) nil)
+    ((r/Ok a)
+     (let* ((ap (sp/csrmatrix-indptr a)) (ai (sp/csrmatrix-indices a)) (ad (sp/csrmatrix-data a))
+            (nr (sp/csrmatrix-nrows a)) (nc (sp/csrmatrix-ncols a)) (x (probe-x nr))
+            (in-n (fx- w 3))
+            (k-top 3) (na-top (fx* in-n 4))
+            (r-bot (fx- nr w)) (k-bot (fx+ (i32-vec-ref ap r-bot) 3)) (na-bot (fx* in-n 4))
+            (k-r1 (fx+ (i32-vec-ref ap w) 4)) (na-r1 (fx* in-n 5))
+            (alt-ai (lambda ((p i64)) -> i64 (let ((c (i32-vec-ref ai p))) (if (fx= c 0) 1 (fx- c 1)))))
+            (ok-ai (and (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-top 2) (funcall alt-ai (fx+ k-top 2))) ad) x)
+                        (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-r1 3) (funcall alt-ai (fx+ k-r1 3))) ad) x)
+                        (forged-spmv-ok? (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k-bot 2) (funcall alt-ai (fx+ k-bot 2))) ad) x)))
+            (ok-ap (and (forged-spmv-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap 2 (fx+ (i32-vec-ref ap 2) 1)) ai ad) x)
+                        (forged-spmv-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ w 2) (fx+ (i32-vec-ref ap (fx+ w 2)) 1)) ai ad) x)
+                        (forged-spmv-ok? (sp/make-csrmatrix nr nc (copy-i32-set ap (fx+ r-bot 2) (fx+ (i32-vec-ref ap (fx+ r-bot 2)) 1)) ai ad) x)))
+            (ok-iso (and (forge-row1-iso-ok? a x w 1 0) (forge-row1-iso-ok? a x w 6 0) (forge-row1-iso-ok? a x w 6 1))))
+       (and (forged-spmv-ok? a x)
+            (check-slice-offs a x k-top (fx+ na-top 4) (crit-offs na-top))
+            (check-slice-offs a x k-r1 (fx+ na-r1 5) (crit-offs na-r1))
+            (check-slice-offs a x k-bot (fx+ na-bot 4) (crit-offs na-bot))
+            ok-ai ok-ap ok-iso)))))
+
+;; Run sweep-rst1-hw across all (h, w) pairs covering w >= 18 and nnz >= 32,768.
+(def- sweep-rst1-list ((ps (list (pair i64 i64)))) -> bool
+  (or (null ps) (and (sweep-rst1-hw (car (car ps)) (cdr (car ps))) (sweep-rst1-list (cdr ps)))))
+
+;; Interior 5-way tile boundary forgery checks (ap, ai, ad) on valid grid2d-cand-w dimensions (w >= 18).
+(def- check-tile-hw ((h i64) (w i64)) -> bool
+  (match (sp/csr-poisson-2d h w)
+    ((r/Err _) nil)
+    ((r/Ok a)
+     (let* ((ap (sp/csrmatrix-indptr a)) (ai (sp/csrmatrix-indices a)) (ad (sp/csrmatrix-data a))
+            (nr (sp/csrmatrix-nrows a)) (nc (sp/csrmatrix-ncols a)) (x (probe-x nr))
+            (mid-r (fx/ nr 2)) (k0 (i32-vec-ref ap mid-r))
+            (k-end (i32-vec-ref ap (fx- nr (fx+ w 1))))
+            (fa-ad0 (sp/make-csrmatrix nr nc ap ai (copy-f64-set ad (fx+ (i32-vec-ref ap w) 1) (forge-val (f64-vec-ref ad (fx+ (i32-vec-ref ap w) 1)) 0))))
+            (fa-adm (sp/make-csrmatrix nr nc ap ai (copy-f64-set ad (fx+ k0 2) (forge-val (f64-vec-ref ad (fx+ k0 2)) 0))))
+            (fa-ade (sp/make-csrmatrix nr nc ap ai (copy-f64-set ad (fx+ k-end 1) (forge-val (f64-vec-ref ad (fx+ k-end 1)) 0))))
+            (alt-c (let ((c (i32-vec-ref ai (fx+ k0 2)))) (if (fx= c 0) 1 (fx- c 1))))
+            (fa-ai (sp/make-csrmatrix nr nc ap (copy-i32-set ai (fx+ k0 2) alt-c) ad))
+            (fa-ap (sp/make-csrmatrix nr nc (copy-i32-set ap mid-r (fx+ (i32-vec-ref ap mid-r) 1)) ai ad)))
+       (and (forged-spmv-ok? a x) (forged-spmv-ok? fa-ad0 x) (forged-spmv-ok? fa-adm x)
+            (forged-spmv-ok? fa-ade x) (forged-spmv-ok? fa-ai x) (forged-spmv-ok? fa-ap x))))))
+
+;; Run check-tile-hw across all (h, w) tile-boundary pairs (incl. tile=624 at 633x22 and tile=24 at 100x142).
+(def- check-tile-hs ((ps (list (pair i64 i64)))) -> bool
+  (or (null ps) (and (check-tile-hw (car (car ps)) (cdr (car ps))) (check-tile-hs (cdr ps)))))
+
+;; Asymmetric grid determinism: csr-spmv and csr-spmv-par match naive CSR oracle bit-for-bit.
+(def- check-asym-grids ((ps (list (pair i64 i64)))) -> bool
+  (or (null ps)
+      (let ((h (car (car ps))) (w (cdr (car ps))))
+        (match (sp/csr-poisson-2d h w)
+          ((r/Err _) nil)
+          ((r/Ok a)
+           (let ((x (probe-x (sp/csrmatrix-nrows a))))
+             (and (forged-spmv-ok? a x) (check-asym-grids (cdr ps)))))))))
+
+;; Run all PR #36 grid2d adversarial forgery, tile-boundary, and asymmetric determinism checks.
+(def- run-grid2d-adversarial () -> bool !io
+  (let* ((ok-r1 (sweep-rst1-list (list (cons 305 22) (cons 105 66) (cons 103 67) (cons 54 130) (cons 50 142))))
+         (ok-tiles (check-tile-hs (list (cons 4 22) (cons 5 22) (cons 6 22) (cons 7 22) (cons 8 22)
+                                        (cons 27 22) (cons 28 22) (cons 32 22) (cons 33 22)
+                                        (cons 627 22) (cons 632 22) (cons 633 22) (cons 100 142))))
+         (ok-asym (check-asym-grids (list (cons 3 3) (cons 4 18) (cons 18 4) (cons 32 270) (cons 270 32)))))
+    (print (cat "  grid2d-adv: r-st1=" (str ok-r1) " tiles=" (str ok-tiles) " asym=" (str ok-asym)))
+    (and ok-r1 ok-tiles ok-asym)))
+
+;; Runs the 56,000-case hostile fuzz and grid2d adversarial checks; any failure aborts before SCICOMP_FUZZ_OK.
 (def main () -> str !io
   (let* ((n 56000)
          (tally (fuzz-loop 0 n (i64-vec-make 21 0))))
     (report tally 0)
+    (if (not (run-grid2d-adversarial)) (error "SCICOMP_FUZZ_GRID2D_ADV_FAIL") nil)
     (print (cat "SCICOMP_FUZZ_OK cases=" (str n)))
     "SCICOMP_FUZZ_OK"))

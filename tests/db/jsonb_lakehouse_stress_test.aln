@@ -1,0 +1,380 @@
+;;; tests/db/jsonb_lakehouse_stress_test.aln -- Adversarial fuzz tests for db.jsonb and dw.lakehouse (#34)
+;;; Usage: build/alien --acr --strict-types --lib-dir lib --file tests/db/jsonb_lakehouse_stress_test.aln --run main
+;;; Oracle-verified fuzz for jsonb-set sorted in-place upsert (200-key prefix-colliding object,
+;;; empty key, quote/backslash escaping, dynamic UTF-8 multi-byte keys, forged unsorted and
+;;; non-decreasing adjacent-duplicate AJNB tag-7 payloads, and depth-32 nested updates with sibling
+;;; checks) plus dw.lakehouse catalog-index-put via real 3-node Raft appends (missing trailing
+;;; newline, prefix-colliding table names, 12x duplicate replace forcing strbuf auto-grow, and
+;;; 100 sequential appends verified against monotonic versions, manifest reopen, and line oracle).
+
+(import result :as res)
+(import db.jsonb :as jb)
+(import dw.schema :as ds)
+(import dw.format :as df)
+(import dw.lakehouse :as lh)
+(import acr_raft :as raft)
+
+;; Fail helper printing label when condition is false; returns 1 on failure, 0 on pass.
+(def- chk ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL jsonb_lakehouse_stress: " label)) 1)))
+
+;; Parse JSON into Jsonb or abort.
+(def- must-jb ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err e) (error (cat "parse failed: " (str e))))))
+
+;; Unsigned lexicographic UTF-8 byte comparison (<0, 0, >0).
+(def- u8-cmp ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) 0)
+    ((fx>= i na) -1)
+    ((fx>= i nb) 1)
+    (t
+     (let ((ca (byte a i))
+           (cb (byte b i)))
+       (cond
+         ((fx= ca cb) (u8-cmp a b (fx+ i 1) na nb))
+         ((fx< ca cb) -1)
+         (t 1))))))
+
+;; Wrapper comparing full UTF-8 byte sequences of strings a and b.
+(def- scmp ((a str) (b str)) -> i64 (u8-cmp a b 0 (len a) (len b)))
+
+;; Independent sorted-alist oracle for JSON object key -> raw JSON value string.
+(def- oracle-set ((xs (list (pair str str))) (k str) (v str) (acc (list (pair str str))))
+    -> (list (pair str str))
+  (if (null xs)
+    (reverse (cons (cons k v) acc))
+    (let* ((h (car xs)) (c (scmp k (car h))))
+      (cond ((fx< c 0) (append (reverse acc) (cons (cons k v) xs)))
+            ((fx= c 0) (append (reverse acc) (cons (cons k v) (cdr xs))))
+            (t (oracle-set (cdr xs) k v (cons h acc)))))))
+
+;; Escape ASCII quote/backslash bytes for canonical JSON key serialization (passes UTF-8 through).
+(def- push-jkey ((sb !strbuf) (k str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((b (byte k i)))
+      (cond ((fx= b 34) (push-jkey (strbuf-push-str! sb "\\\"") k (fx+ i 1) n))
+            ((fx= b 92) (push-jkey (strbuf-push-str! sb "\\\\") k (fx+ i 1) n))
+            (t (push-jkey (strbuf-push-byte! sb b) k (fx+ i 1) n))))))
+
+;; Render sorted oracle alist entries into sb as compact JSON object body.
+(def- oracle-json-lp ((xs (list (pair str str))) (first bool) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str (strbuf-push-byte! sb 125))
+    (let* ((h (car xs))
+           ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 34))
+           ((s3 !strbuf) (push-jkey s2 (car h) 0 (len (car h))))
+           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-byte! s3 34) (cat ":" (cdr h)))))
+      (oracle-json-lp (cdr xs) nil s4))))
+
+;; Serialize sorted oracle alist xs to a canonical compact JSON object string.
+(def- oracle-json ((xs (list (pair str str)))) -> str
+  (oracle-json-lp xs t (strbuf-push-byte! (strbuf-new 256) 123)))
+
+;; Build dynamic pure-ASCII-source multi-byte UTF-8 key: prefix + U+00E9 + suffix.
+(def- utf8-key ((pfx str) (sfx str)) -> str
+  (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 32) pfx))
+         ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 195) 169)))
+    (strbuf-to-str (strbuf-push-str! s1 sfx))))
+
+;; Sum AJNB key (4 + len) and raw value byte lengths across encoded (key . val) pairs.
+(def- raw-sum-kv ((kvs (list (pair str str))) (kb i64) (vb i64)) -> (pair i64 i64)
+  (if (null kvs) (cons kb vb)
+    (let ((h (car kvs)))
+      (raw-sum-kv (cdr kvs) (fx+ kb (fx+ 4 (len (car h)))) (fx+ vb (len (cdr h)))))))
+
+;; Append length-prefixed AJNB keys for kvs into sb.
+(def- raw-push-k ((sb !strbuf) (kvs (list (pair str str)))) -> !strbuf
+  (if (null kvs) sb
+    (let* ((k (car (car kvs)))
+           ((s1 !strbuf) (strbuf-push-u32! sb (len k))))
+      (raw-push-k (strbuf-push-str! s1 k) (cdr kvs)))))
+
+;; Append raw encoded AJNB value payloads for kvs into sb.
+(def- raw-push-v ((sb !strbuf) (kvs (list (pair str str)))) -> !strbuf
+  (if (null kvs) sb (raw-push-v (strbuf-push-str! sb (cdr (car kvs))) (cdr kvs))))
+
+;; Match AJNB v1 object entry layout: (u32 key_start, u32 val_start) relative to node start.
+(def- push-ajnb-tbl ((sb !strbuf) (kvs (list (pair str str))) (ko i64) (vo i64)) -> !strbuf
+  (if (null kvs) sb
+    (let* ((h (car kvs)) (kl (fx+ 4 (len (car h)))) (vl (len (cdr h)))
+           ((s1 !strbuf) (strbuf-push-u32! sb ko))
+           ((s2 !strbuf) (strbuf-push-u32! s1 vo)))
+      (push-ajnb-tbl s2 (cdr kvs) (fx+ ko kl) (fx+ vo vl)))))
+
+;; Strip the 8-byte AJNB header from each encoded value string in pairs.
+(def- enc-pairs ((pairs (list (pair str str)))) -> (list (pair str str))
+  (if (null pairs) nil
+    (let ((raw (jb/jsonb-raw (must-jb (cdr (car pairs))))))
+      (cons (cons (car (car pairs)) (sub raw 8 (len raw))) (enc-pairs (cdr pairs))))))
+
+;; Build a raw AJNB tag-7 object from arbitrary (unsorted or duplicate) (key . json-val) pairs.
+(def- forge-obj ((pairs (list (pair str str)))) -> jb/Jsonb
+  (let* ((enc-p (enc-pairs pairs))
+         (cnt (len enc-p))
+         (hdr (fx+ 9 (fxshl cnt 3)))
+         (sz (raw-sum-kv enc-p 0 0))
+         (tlen (fx+ hdr (fx+ (car sz) (cdr sz))))
+         ((sb0 !strbuf) (strbuf-new (fx+ 8 tlen)))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "AJNB"))
+         ((sb2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! sb1 1) 0) 0))
+         ((sb3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! sb2 7) tlen) cnt))
+         ((sb4 !strbuf) (push-ajnb-tbl sb3 enc-p hdr (fx+ hdr (car sz))))
+         ((sb5 !strbuf) (raw-push-k sb4 enc-p))
+         ((sb6 !strbuf) (raw-push-v sb5 enc-p)))
+    (jb/make-jsonb (strbuf-to-str sb6))))
+
+;; Build exactly 200 distinct keys (empty, prefix-colliding, quote/backslash, UTF-8, and k1..k190).
+(def- make-keys-lp ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 200) (reverse acc)
+    (let ((k (cond ((fx= i 0) "")
+                   ((fx= i 1) "a")
+                   ((fx= i 2) "a0")
+                   ((fx= i 3) "a00")
+                   ((fx= i 4) "k")
+                   ((fx= i 5) (utf8-key "caf" ""))
+                   ((fx= i 6) (utf8-key "caf" "0"))
+                   ((fx= i 7) (utf8-key "z" "x"))
+                   ((fx= i 8) "q\"k")
+                   ((fx= i 9) "b\\k")
+                   (t (cat "k" (str (fx- i 9)))))))
+      (make-keys-lp (fx+ i 1) (cons k acc)))))
+
+;; Apply one jsonb-set step and assert exact equality with the independent sorted oracle.
+(def- step-check ((j jb/Jsonb) (o (list (pair str str))) (k str) (v str) (i i64))
+    -> (res/Result (pair jb/Jsonb (list (pair str str))) str)
+  (let* ((o2 (oracle-set o k v nil))
+         (want (oracle-json o2)))
+    (match (jb/jsonb-set j (list k) (must-jb v))
+      ((res/Err e) (res/Err (cat "step " (str i) " err: " (str e))))
+      ((res/Ok j2)
+       (let ((got (jb/jsonb-to-json j2)))
+         (if (equal got want)
+           (res/Ok (cons j2 o2))
+           (res/Err (cat "step " (str i) " mismatch key=" k))))))))
+
+;; Sequentially insert all 200 colliding/escaped/UTF-8 keys, printing any step error.
+(def- fuzz-insert-lp ((ks (list str)) (j jb/Jsonb) (o (list (pair str str))) (i i64))
+    -> (res/Result (pair jb/Jsonb (list (pair str str))) str)
+  (if (null ks) (res/Ok (cons j o))
+    (match (step-check j o (car ks) (str i) i)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p) (fuzz-insert-lp (cdr ks) (car p) (cdr p) (fx+ i 1))))))
+
+;; Run deterministic overwrites and edge inserts, returning "" on pass or the failing step message.
+(def- fuzz-updates ((j jb/Jsonb) (o (list (pair str str))) (ops (list (pair str str))) (i i64)) -> str
+  (if (null ops) ""
+    (let ((p (car ops)))
+      (match (step-check j o (car p) (cdr p) i)
+        ((res/Err e) e)
+        ((res/Ok st) (fuzz-updates (car st) (cdr st) (cdr ops) (fx+ i 1)))))))
+
+;; Build nested JSON object {"n":...{"leaf":0,"sib":7}...,"root_sib":9} of depth d.
+(def- mk-deep ((d i64) (acc str)) -> str
+  (if (fx<= d 0) acc (mk-deep (fx- d 1) (cat "{\"n\":" acc ",\"sib\":" (str d) "}"))))
+
+;; Build the path ("n" ... "n" "leaf") of depth d.
+(def- mk-path ((d i64) (acc (list str))) -> (list str)
+  (if (fx<= d 0) (reverse (cons "leaf" acc)) (mk-path (fx- d 1) (cons "n" acc))))
+
+;; Build a sibling path traversing n-count "n" hops and selecting "sib".
+(def- mk-sib-path ((d i64) (acc (list str))) -> (list str)
+  (if (fx<= d 0) (reverse (cons "sib" acc)) (mk-sib-path (fx- d 1) (cons "n" acc))))
+
+;; Run all db.jsonb adversarial fuzz tests.
+(def- test-jsonb-stress () -> i64 !io
+  (let* ((keys (make-keys-lp 0 nil))
+         (ins (fuzz-insert-lp keys (must-jb "{}") nil 0))
+         (e-200
+           (match ins
+             ((res/Err e) e)
+             ((res/Ok st)
+              (let ((j (car st)) (o (cdr st)))
+                (fuzz-updates j o
+                  (list (cons "" "999") (cons "k1" "888") (cons "k10" "777") (cons "k100" "666")
+                        (cons "k99" "555") (cons "k190" "444") (cons "!" "1") (cons "k10a" "2")
+                        (cons "zz" "3") (cons (utf8-key "caf" "") "42") (cons "a000" "5")
+                        (cons "q\"k" "11") (cons "b\\k" "12") (cons "k1000" "6") (cons "k190z" "7"))
+                  200)))))
+         (ok-200 (if (equal e-200 "") t (progn (print (cat "jsonb-200 detail: " e-200)) nil)))
+         ;; Forged unsorted, unsorted-dup, and non-decreasing adjacent-dup AJNB payloads.
+         (f-uns (forge-obj (list (cons "z" "1") (cons "m" "2") (cons "" "3") (cons "a" "4"))))
+         (f-dup (forge-obj (list (cons "t" "1") (cons "t1" "2") (cons "t" "3") (cons "t" "9") (cons "a" "5"))))
+         (f-adj (forge-obj (list (cons "a" "5") (cons "t" "1") (cons "t" "9") (cons "t1" "2"))))
+         (ok-forge
+           (and (match (jb/jsonb-set f-uns (list "b") (must-jb "77"))
+                  ((res/Ok j) (equal (jb/jsonb-to-json j) "{\"\":3,\"a\":4,\"b\":77,\"m\":2,\"z\":1}"))
+                  (_ nil))
+                (match (jb/jsonb-set f-dup (list "t10") (must-jb "88"))
+                  ((res/Ok j) (equal (jb/jsonb-to-json j) "{\"a\":5,\"t\":9,\"t1\":2,\"t10\":88}"))
+                  (_ nil))
+                (match (jb/jsonb-set f-dup (list "t") (must-jb "42"))
+                  ((res/Ok j) (equal (jb/jsonb-to-json j) "{\"a\":5,\"t\":42,\"t1\":2}"))
+                  (_ nil))
+                (match (jb/jsonb-set f-adj (list "t10") (must-jb "88"))
+                  ((res/Ok j) (equal (jb/jsonb-to-json j) "{\"a\":5,\"t\":9,\"t1\":2,\"t10\":88}"))
+                  (_ nil))
+                (match (jb/jsonb-set f-adj (list "t") (must-jb "42"))
+                  ((res/Ok j) (equal (jb/jsonb-to-json j) "{\"a\":5,\"t\":42,\"t1\":2}"))
+                  (_ nil))))
+         ;; Depth-32 nested update verifying updated leaf and untouched root/mid siblings.
+         (deep (must-jb (mk-deep 32 "{\"leaf\":0,\"keep\":3}")))
+         (dpath (mk-path 32 nil))
+         (ok-deep
+           (match (jb/jsonb-set deep dpath (must-jb "12345"))
+             ((res/Ok j2)
+              (and (equal (jb/jsonb-get-path-text j2 dpath) "12345")
+                   (equal (jb/jsonb-get-path-text j2 (mk-sib-path 0 nil)) "1")
+                   (equal (jb/jsonb-get-path-text j2 (mk-sib-path 1 nil)) "2")
+                   (equal (jb/jsonb-get-path-text j2 (mk-sib-path 16 nil)) "17")
+                   (equal (jb/jsonb-get-path-text j2 (mk-sib-path 31 nil)) "32")
+                   (equal (jb/jsonb-get-path-text j2 (mk-path 32 nil)) "12345")
+                   (equal (jb/jsonb-get-path-text j2 (append (mk-path 31 nil) (list "keep"))) nil)))
+             (_ nil)))
+         (ok-keep
+           (match (jb/jsonb-set deep dpath (must-jb "12345"))
+             ((res/Ok j2)
+              (let ((leaf-obj (jb/jsonb-get-path j2 (reverse (cdr (reverse dpath))))))
+                (if (null leaf-obj) nil (equal (jb/jsonb-get-text leaf-obj "keep") "3"))))
+             (_ nil))))
+    (fx+ (chk "jsonb-200-key-oracle" ok-200)
+         (fx+ (chk "jsonb-forged-fallback" ok-forge)
+              (chk "jsonb-depth-32" (and ok-deep ok-keep))))))
+
+;; Independent naive reference oracle for catalog-index-put (splits by LF, replaces every matching tname= line).
+(def- idx-oracle-lp ((idx str) (pos i64) (n i64) (tn str) (nv str) (found bool) (sb !strbuf)) -> str
+  (if (fx>= pos n)
+    (let* (((s1 !strbuf) (if found sb (strbuf-push-str! sb (cat tn "=" nv "\n")))))
+      (strbuf-to-str s1))
+    (let* ((nl (string-find idx "\n" pos))
+           (lend (if (fx< nl 0) n nl))
+           (nxt (if (fx< lend n) (fx+ lend 1) n))
+           (line (sub idx pos lend))
+           (eqp (string-find line "=" 0))
+           (hit (and (fx> eqp 0) (equal (sub line 0 eqp) tn))))
+      (idx-oracle-lp idx nxt n tn nv (or found hit)
+                     (strbuf-push-str! sb (if hit (cat tn "=" nv "\n") (cat line "\n")))))))
+
+;; Apply naive reference line-map replacement for tname=nv on index string idx.
+(def- idx-oracle ((idx str) (tn str) (nv str)) -> str
+  (idx-oracle-lp idx 0 (len idx) tn nv nil (strbuf-new (fx+ (len idx) 64))))
+
+;; Read raw catalog index distinguishing read failure (Err) from empty index (Ok "").
+(def- raw-idx-res ((rc lh/DwRaftCatalog)) -> (res/Result str str) (!io !actors)
+  (let ((v (raft/raft-kv-get (lh/dwraftcatalog-cluster rc) "dw/catalog/index" 3000)))
+    (if (null v) (res/Err "raft-kv-get returned nil") (res/Ok v))))
+
+;; Extract first value for tname from index string.
+(def- idx-get-val ((idx str) (pos i64) (n i64) (tn str)) -> str
+  (if (fx>= pos n) ""
+    (let* ((nl (string-find idx "\n" pos))
+           (lend (if (fx< nl 0) n nl))
+           (nxt (if (fx< lend n) (fx+ lend 1) n))
+           (line (sub idx pos lend))
+           (eqp (string-find line "=" 0)))
+      (if (and (fx> eqp 0) (equal (sub line 0 eqp) tn))
+        (sub line (fx+ eqp 1) (len line))
+        (idx-get-val idx nxt n tn)))))
+
+;; True when s starts with prefix pfx.
+(def- starts-pfx? ((s str) (pfx str)) -> bool
+  (let ((pl (len pfx))) (and (fx>= (len s) pl) (equal (sub s 0 pl) pfx))))
+
+;; Verify one commit append advances version to exp-ver, updates snapshot key prefix, matches oracle, and reopens.
+(def- verify-append-ok? ((rc lh/DwRaftCatalog) (before str) (tn str) (old-hv str) (exp-ver i64)) -> bool (!io !actors)
+  (match (lh/dw-raft-commit-append! rc tn -1 (pvec-empty) (df/CODEC-LZ4))
+    ((res/Err _) nil)
+    ((res/Ok ver)
+     (match (raw-idx-res rc)
+       ((res/Err _) nil)
+       ((res/Ok after)
+        (let* ((nv (idx-get-val after 0 (len after) tn))
+               (want-pfx (cat (str exp-ver) ":" tn "/snapshots/v_" (str exp-ver) "_"))
+               (want (idx-oracle before tn nv))
+               (reopen-ok (match (lh/dw-raft-open-head rc tn)
+                            ((res/Ok p) (fx= (car p) exp-ver))
+                            ((res/Err _) nil))))
+          (and (fx= ver exp-ver) (not (equal nv old-hv)) (starts-pfx? nv want-pfx)
+               (equal after want) reopen-ok)))))))
+
+;; Seed Raft index (checking put return), run one verified append at exp-ver, and check exact oracle match.
+(def- lh-case-ok? ((rc lh/DwRaftCatalog) (seed-idx str) (tn str) (old-hv str) (exp-ver i64)) -> bool (!io !actors)
+  (let ((put-ok (raft/raft-kv-put (lh/dwraftcatalog-cluster rc) "dw/catalog/index" seed-idx 3000)))
+    (and put-ok (verify-append-ok? rc seed-idx tn old-hv exp-ver))))
+
+;; Build 12 duplicate entries (first holds real hvt, 11 short "t=0:a" lines replaced in-place forcing strbuf auto-grow).
+(def- mk-dup12 ((hvt str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 12) (strbuf-to-str (strbuf-push-str! sb "tail=0:end"))
+    (let ((val (if (fx= i 0) hvt "0:a")))
+      (mk-dup12 hvt (fx+ i 1) (strbuf-push-str! sb (cat "t=" val "\np" (str i) "=0:m\n"))))))
+
+;; Track per-table version vector (v0, v1, v2, v3) across 100 sequential appends on prefix-colliding names.
+(def- lh-seq-lp ((rc lh/DwRaftCatalog) (i i64) (vers i64-vec)) -> bool (!io !actors)
+  (if (fx>= i 100) t
+    (let* ((m (fxmod i 4))
+           (tn (cond ((fx= m 0) "t") ((fx= m 1) "t1") ((fx= m 2) "t10") (t "t100")))
+           (next-v (fx+ (i64-vec-ref vers m) 1)))
+      (match (raw-idx-res rc)
+        ((res/Err _) nil)
+        ((res/Ok before)
+         (let ((old-hv (idx-get-val before 0 (len before) tn)))
+           (and (verify-append-ok? rc before tn old-hv next-v)
+                (lh-seq-lp rc (fx+ i 1) (i64-vec-set vers m next-v)))))))))
+
+;; Run all dw.lakehouse catalog-index-put adversarial tests on a 3-node in-process Raft cluster.
+(def- test-lakehouse-stress () -> i64 (!io !actors)
+  (let* ((sc (match (ds/dw-make-schema "s"
+                      (ds/dw-pvec-from-list (list (ds/make-dwcoldef "id" (ds/DwI64) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err e) (error (ds/dw-err-msg e)))))
+         (s3 (match (lh/dw-s3-mock-start "lake-stress" "AKIASTRESS01" "secret-key-stress-2026" 1796545000 1200)
+               ((res/Ok c) c) ((res/Err e) (error (ds/dw-err-msg e)))))
+         (rc (match (lh/dw-raft-catalog-start 3 s3 3000)
+               ((res/Ok c) c) ((res/Err e) (error (ds/dw-err-msg e)))))
+         (cl (lh/dwraftcatalog-cluster rc))
+         ;; Create first table on empty index (tests create-table!, not catalog-index-put empty branch).
+         (ok-cr0 (res/ok-p (lh/dw-raft-create-table! rc "fresh" sc)))
+         (idx0 (match (raw-idx-res rc) ((res/Ok s) s) ((res/Err _) "ERR")))
+         (ok-cr0b (and (not (equal idx0 "ERR"))
+                       (starts-pfx? (idx-get-val idx0 0 (len idx0) "fresh") "0:fresh/snapshots/v_0_")))
+         (ok-cr (and (res/ok-p (lh/dw-raft-create-table! rc "t" sc))
+                     (res/ok-p (lh/dw-raft-create-table! rc "t1" sc))
+                     (res/ok-p (lh/dw-raft-create-table! rc "t10" sc))
+                     (res/ok-p (lh/dw-raft-create-table! rc "t100" sc))))
+         (base-idx (match (raw-idx-res rc) ((res/Ok s) s) ((res/Err _) "")))
+         (hvt (idx-get-val base-idx 0 (len base-idx) "t"))
+         (hvt1 (idx-get-val base-idx 0 (len base-idx) "t1"))
+         (hvt10 (idx-get-val base-idx 0 (len base-idx) "t10"))
+         (hvt100 (idx-get-val base-idx 0 (len base-idx) "t100"))
+         ;; Single line without trailing newline: t moves 0 -> 1.
+         (ok-single (lh-case-ok? rc (cat "t=" hvt) "t" hvt 1))
+         (hv-t1 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t")) ((res/Err _) "")))
+         ;; Prefix-colliding lines without trailing newline: t moves 1 -> 2, t1 moves 0 -> 1.
+         (ok-pfx (lh-case-ok? rc (cat "t100=" hvt100 "\nt10=" hvt10 "\nt1=" hvt1 "\nt=" hv-t1) "t" hv-t1 2))
+         (hv-t2 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t")) ((res/Err _) "")))
+         (ok-pfx2 (lh-case-ok? rc (cat "t=" hv-t2 "\n\nbadline\nt1=" hvt1 "\nt10=" hvt10 "\nt100=" hvt100) "t1" hvt1 1))
+         (hv-t1v1 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t1")) ((res/Err _) "")))
+         ;; 12x duplicate replace (first real head + 11 short lines forcing strbuf auto-grow): t moves 2 -> 3.
+         (ok-dup12 (lh-case-ok? rc (mk-dup12 hv-t2 0 (strbuf-new 256)) "t" hv-t2 3))
+         (hv-t3 (match (raw-idx-res rc) ((res/Ok s) (idx-get-val s 0 (len s) "t")) ((res/Err _) "")))
+         (rst-idx (cat "t=" hv-t3 "\nt1=" hv-t1v1 "\nt10=" hvt10 "\nt100=" hvt100 "\n"))
+         (ok-rst (raft/raft-kv-put cl "dw/catalog/index" rst-idx 3000))
+         (vers (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 3) 1 1))
+         (ok-100 (and ok-rst (lh-seq-lp rc 0 vers)))
+         (ok-stop (lh/dw-raft-catalog-stop rc)))
+    (fx+ (chk "lh-create-fresh" (and ok-cr0 ok-cr0b))
+         (fx+ (chk "lh-create-4" ok-cr)
+              (fx+ (chk "lh-single-no-nl" ok-single)
+                   (fx+ (chk "lh-prefix-collide" (and ok-pfx ok-pfx2))
+                        (fx+ (chk "lh-dup12-grow" ok-dup12)
+                             (fx+ (chk "lh-100-seq" ok-100)
+                                  (chk "lh-stop" ok-stop)))))))))
+
+;; Entry point for jsonb and lakehouse adversarial stress suite.
+(def main () -> i64 (!io !actors)
+  (let* ((f1 (test-jsonb-stress))
+         (f2 (test-lakehouse-stress))
+         (tot (fx+ f1 f2)))
+    (if (fx> tot 0)
+      (error (cat "JSONB_LAKEHOUSE_STRESS_FAIL " (str tot)))
+      (progn (print "JSONB_LAKEHOUSE_STRESS_OK ALL_TESTS_PASSED") 0))))
